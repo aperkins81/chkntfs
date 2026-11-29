@@ -132,6 +132,9 @@ fn plan_clear_dirty(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
 
 /// Sync $MFTMirr from $MFT for every record the mirror can hold
 /// (ntfsfix/Windows chkdsk mirror fully, not just the first 4 records).
+/// Already-planned writes (e.g. clear-dirty touching record 3) are overlaid
+/// onto the comparison so the plan catches divergence the fix itself will
+/// create.
 fn plan_sync_mftmirr(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
     let mirr_rec = match vol.read_record(MFT_MFTMIRR) {
         Ok(r) => r,
@@ -157,7 +160,18 @@ fn plan_sync_mftmirr(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
 
     let mut writes = Vec::new();
     for n in 0..mirrored_count {
-        let mft_raw = vol.read_record_raw(n)?;
+        let mut mft_raw = vol.read_record_raw(n)?;
+        // Overlay writes already planned for this record's byte range.
+        let rec_off = vol.record_offset(n)?;
+        let rec_end = rec_off + rec_size as u64;
+        for action in &plan.actions {
+            for w in &action.writes {
+                if w.offset >= rec_off && w.offset + w.new.len() as u64 <= rec_end {
+                    let start = (w.offset - rec_off) as usize;
+                    mft_raw[start..start + w.new.len()].copy_from_slice(&w.new);
+                }
+            }
+        }
         let cur = &mirr_blob_current[n as usize * rec_size..(n as usize + 1) * rec_size];
         if mft_raw != cur {
             let mft_offset = vol.record_offset(n)?;

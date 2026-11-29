@@ -19,15 +19,21 @@ Commands:
 
 ## What it checks
 
-- Boot sector sanity, primary vs. backup boot sector comparison
+- Boot sector sanity, reserved fields, checksum, primary vs. backup comparison
 - `$Volume` flags: dirty bit, chkdsk-requested bit, hibernation residue
 - `$MFT` vs. `$MFTMirr` for every record the mirror can hold
-- `$LogFile` state (empty / cleared / pending transactions)
+- `$LogFile` state via real restart-page parsing: cleared / clean /
+  pending transactions
 - Full MFT walk: record health (magic, update-sequence fixups), in-use
-  accounting, extension-record back-references
+  accounting, extension-record back-references, `$ATTRIBUTE_LIST`
+  resolution for fragmented records
+- `$UpCase` collation table and `$AttrDef` per-attribute conformance
 - Cluster accounting: every cluster referenced by every file's runlist vs.
   the `$Bitmap` — leaked clusters, cross-linked clusters
 - `$MFT`'s own `$BITMAP` vs. record in-use flags
+- Directory graph: `$FILE_NAME` parent references (orphan detection),
+  `$INDEX_ROOT`/INDX B+ tree walks (ordering, index bitmaps, reachability),
+  filename↔MFT cross-checks, MFT sequence numbers, hard-link counts
 
 `check` exits non-zero when errors are found, prints severities, and speaks
 JSON (`--json`).
@@ -79,9 +85,9 @@ cargo test
 
 ## Out of scope (for now)
 
-- Orphan reconnection into a `found.000` directory, `$Bitmap` rebuild from
-  scratch, directory index (B-tree) repair — the chkdsk deep end, tracked as
-  milestone M4.
+- Orphan *repair* (`found.000` reconnection), `$Bitmap` rebuild from
+  scratch, directory index (B-tree) reconstruction — the deep checks
+  *detect* all of these; write-side repair is milestone M4 Phase C.
 - Windows-only structures: USN journal repair, quota repair, full `$LogFile`
   transaction replay.
 

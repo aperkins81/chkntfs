@@ -227,21 +227,32 @@ impl<'a> IndexBlockView<'a> {
     }
 }
 
-/// Find the $I30 index attributes of a directory record. Directory index
-/// attributes are NAMED "$I30" (layout.h INDEX_ROOT doc).
-pub fn i30_of<'a>(rec: &'a MftRecord) -> Result<Option<(Attribute<'a>, Option<Attribute<'a>>)>> {
-    let root = rec
-        .find_attrs(types::INDEX_ROOT)?
-        .into_iter()
-        .find(|a| a.name == "$I30");
+/// Find the $I30 index attributes of a directory across its base and
+/// extension records. Directory index attributes are NAMED "$I30".
+pub fn i30_of<'a>(records: &'a [MftRecord]) -> Result<Option<(Attribute<'a>, Option<Attribute<'a>>)>> {
+    let mut root = None;
+    let mut alloc = None;
+    for rec in records {
+        if root.is_none() {
+            root = rec
+                .find_attrs(types::INDEX_ROOT)?
+                .into_iter()
+                .find(|a| a.name == "$I30");
+        }
+        if alloc.is_none() {
+            alloc = rec
+                .find_attrs(types::INDEX_ALLOCATION)?
+                .into_iter()
+                .find(|a| a.name == "$I30");
+        }
+        if root.is_some() {
+            break;
+        }
+    }
     if root.is_none() {
         return Ok(None);
     }
-    let alloc = rec
-        .find_attrs(types::INDEX_ALLOCATION)?
-        .into_iter()
-        .find(|a| a.name == "$I30");
-    Ok(root.map(|r| (r, alloc)))
+    Ok(Some((root.unwrap(), alloc)))
 }
 
 #[derive(Debug, Clone)]
@@ -261,54 +272,86 @@ impl DirEntry {
     }
 }
 
+/// Records holding this file's attributes: the base record plus any
+/// extension records referenced by $ATTRIBUTE_LIST entries
+/// (spec: layout.h ATTR_LIST_ENTRY — type+0, length+4, name_len+6,
+/// name_ofs+7, lowest_vcn+8, mft_reference+16).
+pub fn file_record_numbers(vol: &NtfsVolume, base: &MftRecord) -> Vec<u64> {
+    let mut nums = vec![base.number];
+    let attr_list = match base.find_attr(types::ATTRIBUTE_LIST) {
+        Ok(Some(a)) => a,
+        _ => return nums,
+    };
+    let blob = match vol.read_attr_data_all(&attr_list) {
+        Ok(b) => b,
+        Err(_) => return nums,
+    };
+    let mut pos = 0usize;
+    while pos + 24 <= blob.len() {
+        let len = u16::from_le_bytes(blob[pos + 4..pos + 6].try_into().unwrap()) as usize;
+        if len < 24 || pos + len > blob.len() {
+            break;
+        }
+        let mref = u64::from_le_bytes(blob[pos + 16..pos + 24].try_into().unwrap());
+        let rec = mref & 0x0000_FFFF_FFFF_FFFF;
+        if !nums.contains(&rec) {
+            nums.push(rec);
+        }
+        pos += len;
+    }
+    nums
+}
+
 /// Walk a directory's B+ tree, emitting each file entry (key FILE_NAME).
+/// `records` holds the base MFT record first, followed by any extension
+/// records found via $ATTRIBUTE_LIST (large/fragmented directories keep
+/// their index attributes in extension records).
 /// Reports structural violations through the returned list; never panics on
 /// malformed data (bounded by visited set and depth).
 pub fn walk_directory_index(
     vol: &NtfsVolume,
-    dir_rec: &MftRecord,
+    records: &[MftRecord],
     upcase: &UpCase,
     findings: &mut Vec<String>,
 ) -> Vec<DirEntry> {
     let mut names = Vec::new();
-    let (root_attr, alloc_attr) = match i30_of(dir_rec) {
+    let dir_number = records[0].number;
+    let (root_attr, alloc_attr) = match i30_of(records) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
-            findings.push(format!(
-                "directory record {} has no $INDEX_ROOT/$I30",
-                dir_rec.number
-            ));
+            findings.push(format!("directory record {dir_number} has no $INDEX_ROOT/$I30"));
             return names;
         }
         Err(e) => {
-            findings.push(format!("record {}: {e}", dir_rec.number));
+            findings.push(format!("record {dir_number}: {e}"));
             return names;
         }
     };
-    let root_data = match dir_rec.resident_data(&root_attr) {
+    // $INDEX_ROOT is always resident; find the record holding it.
+    let root_data = match root_attr.record.resident_data(&root_attr) {
         Ok(d) => d,
-        Err(e) => {
-            findings.push(format!("record {}: $INDEX_ROOT is not resident ({e})", dir_rec.number));
+        Err(_) => {
+            findings.push(format!("record {dir_number}: $INDEX_ROOT is not resident"));
             return names;
         }
     };
     let root = match IndexRoot::parse(root_data) {
         Ok(r) => r,
         Err(e) => {
-            findings.push(format!("record {}: {e}", dir_rec.number));
+            findings.push(format!("record {dir_number}: {e}"));
             return names;
         }
     };
     if root.attr_type != types::FILE_NAME {
         findings.push(format!(
-            "record {} $I30 indexes attribute type {:#010x}, not $FILE_NAME",
-            dir_rec.number, root.attr_type
+            "record {dir_number} $I30 indexes attribute type {:#010x}, not $FILE_NAME",
+            root.attr_type
         ));
     }
     if root.collation_rule != 1 && root.attr_type == types::FILE_NAME {
         findings.push(format!(
-            "record {} $I30 collation rule is {}, not COLLATION_FILE_NAME(1)",
-            dir_rec.number, root.collation_rule
+            "record {dir_number} $I30 collation rule is {}, not COLLATION_FILE_NAME(1)",
+            root.collation_rule
         ));
     }
 
@@ -319,7 +362,7 @@ pub fn walk_directory_index(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                findings.push(format!("record {} index root: {e}", dir_rec.number));
+                findings.push(format!("record {} index root: {e}", dir_number));
                 return names;
             }
         };
@@ -334,12 +377,12 @@ pub fn walk_directory_index(
             Err(e) => {
                 findings.push(format!(
                     "record {} index root entry at {:#x}: {e}",
-                    dir_rec.number, entry.offset
+                    dir_number, entry.offset
                 ));
                 continue;
             }
         };
-        check_order(upcase, &mut prev_key, &de.fname, dir_rec.number, entry.offset, findings);
+        check_order(upcase, &mut prev_key, &de.fname, dir_number, entry.offset, findings);
         names.push(de);
     }
 
@@ -350,7 +393,7 @@ pub fn walk_directory_index(
             None => {
                 findings.push(format!(
                     "record {} $I30 marked LARGE_INDEX but has no $INDEX_ALLOCATION",
-                    dir_rec.number
+                    dir_number
                 ));
                 return names;
             }
@@ -359,16 +402,20 @@ pub fn walk_directory_index(
         if !block_size.is_power_of_two() || block_size < 512 {
             findings.push(format!(
                 "record {} index block size {block_size} invalid",
-                dir_rec.number
+                dir_number
             ));
             return names;
         }
-        // Index allocation bitmap (named $I30 $BITMAP on the dir record).
-        let bitmap_bits = dir_rec
-            .find_attrs(types::BITMAP)
-            .ok()
-            .and_then(|v| v.into_iter().find(|a| a.name == "$I30"))
-            .and_then(|a| vol.read_attr_data_all(&a).ok())
+        // Index allocation bitmap (named $I30 $BITMAP, possibly in an
+        // extension record of the directory).
+        let bitmap_bits = records
+            .iter()
+            .find_map(|rec| {
+                rec.find_attrs(types::BITMAP)
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|a| a.name == "$I30"))
+                    .and_then(|a| vol.read_attr_data_all(&a).ok())
+            })
             .map(|blob| {
                 let mut bits = std::collections::HashSet::new();
                 for (i, byte) in blob.iter().enumerate() {
@@ -388,7 +435,7 @@ pub fn walk_directory_index(
             if !visited.insert(vcn) {
                 findings.push(format!(
                     "record {} index: VCN {vcn} referenced more than once",
-                    dir_rec.number
+                    dir_number
                 ));
                 continue;
             }
@@ -396,7 +443,7 @@ pub fn walk_directory_index(
             if depth_guard > 65536 {
                 findings.push(format!(
                     "record {} index walk exceeded 65536 blocks",
-                    dir_rec.number
+                    dir_number
                 ));
                 break;
             }
@@ -404,14 +451,14 @@ pub fn walk_directory_index(
                 if !bits.contains(&vcn) {
                     findings.push(format!(
                         "record {} index: VCN {vcn} referenced but not set in $I30 $BITMAP",
-                        dir_rec.number
+                        dir_number
                     ));
                 }
             }
             let block = match read_index_block(vol, alloc, vcn, block_size) {
                 Ok(b) => b,
                 Err(e) => {
-                    findings.push(format!("record {} index block {vcn}: {e}", dir_rec.number));
+                    findings.push(format!("record {} index block {vcn}: {e}", dir_number));
                     continue;
                 }
             };
@@ -419,7 +466,7 @@ pub fn walk_directory_index(
             if view.block_vcn() != vcn {
                 findings.push(format!(
                     "record {} index block claims VCN {} but referenced as {vcn}",
-                    dir_rec.number,
+                    dir_number,
                     view.block_vcn()
                 ));
             }
@@ -430,7 +477,7 @@ pub fn walk_directory_index(
                     Err(e) => {
                         findings.push(format!(
                             "record {} index block {vcn}: {e}",
-                            dir_rec.number
+                            dir_number
                         ));
                         break;
                     }
@@ -446,7 +493,7 @@ pub fn walk_directory_index(
                     Err(e) => {
                         findings.push(format!(
                             "record {} index block {} entry at {:#x}: {e}",
-                            dir_rec.number,
+                            dir_number,
                             vcn,
                             entry.offset
                         ));
@@ -457,7 +504,7 @@ pub fn walk_directory_index(
                     upcase,
                     &mut prev_key,
                     &de.fname,
-                    dir_rec.number,
+                    dir_number,
                     entry.offset,
                     findings,
                 );
@@ -467,7 +514,7 @@ pub fn walk_directory_index(
     } else if let Some(_alloc) = &alloc_attr {
         findings.push(format!(
             "record {} has $INDEX_ALLOCATION but $I30 is marked small",
-            dir_rec.number
+            dir_number
         ));
     }
 

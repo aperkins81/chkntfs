@@ -616,7 +616,9 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         );
     }
 
-    // Pass 1: collect record info + attribute conformance.
+    // Pass 1: collect record info + attribute conformance. Records are keyed
+    // by their BASE MFT record; extension records ($ATTRIBUTE_LIST fragments)
+    // merge into the base so directory analysis sees the whole file.
     #[derive(Debug, Default)]
     struct RecInfo {
         is_dir: bool,
@@ -627,6 +629,9 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
     }
     let total = vol.mft_record_count();
     let mut recs: std::collections::HashMap<u64, RecInfo> =
+        std::collections::HashMap::new();
+    // extent record -> base record, for translating references.
+    let mut base_of: std::collections::HashMap<u64, u64> =
         std::collections::HashMap::new();
     // number of verified index entries (in parent directories) pointing at
     // each record — collected separately to keep `recs` immutable while
@@ -643,13 +648,23 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         if !rec.is_in_use() {
             continue;
         }
-        let mut info = RecInfo {
-            is_dir: rec.is_directory(),
-            in_use: true,
-            sequence: rec.sequence_number(),
-            link_count: u16::from_le_bytes(rec.raw[18..20].try_into().unwrap()),
-            names: Vec::new(),
+        let base = if rec.base_record_number() != 0 && rec.base_record_number() < total {
+            rec.base_record_number()
+        } else {
+            n
         };
+        if base != n {
+            base_of.insert(n, base);
+        }
+        let entry = recs.entry(base).or_default();
+        entry.in_use = true;
+        if rec.is_directory() {
+            entry.is_dir = true;
+        }
+        if n == base {
+            entry.sequence = rec.sequence_number();
+            entry.link_count = u16::from_le_bytes(rec.raw[18..20].try_into().unwrap());
+        }
         for attr in rec.attributes() {
             let attr = match attr {
                 Ok(a) => a,
@@ -673,7 +688,7 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                     Err(_) => continue,
                 };
                 match crate::filename::FileNameAttr::parse(data) {
-                    Ok(fname) => info.names.push(fname),
+                    Ok(fname) => entry.names.push(fname),
                     Err(e) => rep.push(
                         Severity::Error,
                         "filename.unparseable",
@@ -682,7 +697,6 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                 }
             }
         }
-        recs.insert(n, info);
     }
     if attrdef_issues > 8 {
         rep.push(
@@ -692,11 +706,14 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         );
     }
 
-    // B1: parent-reference validation (orphan candidates).
+    // B1: parent-reference validation (orphan candidates). References to
+    // extension records are translated to their base record first.
     let mut orphan_candidates = 0usize;
     for (n, info) in &recs {
         for fname in &info.names {
-            match recs.get(&fname.parent_record) {
+            let parent_key =
+                base_of.get(&fname.parent_record).copied().unwrap_or(fname.parent_record);
+            match recs.get(&parent_key) {
                 None => {
                     if fname.parent_record >= total {
                         rep.push(
@@ -757,20 +774,37 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         if !info.is_dir {
             continue;
         }
-        let rec = match vol.read_record(*n) {
+        // n is the base record; gather extension records via $ATTRIBUTE_LIST.
+        let base_rec = match vol.read_record(*n) {
             Ok(r) => r,
             Err(_) => continue,
         };
+        let mut records = vec![base_rec];
+        for num in crate::index::file_record_numbers(vol, &records[0]) {
+            if num != *n {
+                if let Ok(r) = vol.read_record(num) {
+                    records.push(r);
+                }
+            }
+        }
         let mut findings: Vec<String> = Vec::new();
-        let entries = crate::index::walk_directory_index(vol, &rec, &upcase, &mut findings);
+        let entries = crate::index::walk_directory_index(vol, &records, &upcase, &mut findings);
         for f in findings {
-            rep.push(Severity::Error, "index.structure", format!("record {n}: {f}"));
+            // Windows sometimes leaves a remnant $INDEX_ALLOCATION behind on
+            // small indexes; drivers tolerate it, so keep that as a warning.
+            let sev = if f.contains("marked small") {
+                Severity::Warn
+            } else {
+                Severity::Error
+            };
+            rep.push(sev, "index.structure", format!("record {n}: {f}"));
         }
 
         // Every entry must point back at a live record with a matching name.
         for de in &entries {
             index_entries_checked += 1;
-            match recs.get(&de.record) {
+            let target_key = base_of.get(&de.record).copied().unwrap_or(de.record);
+            match recs.get(&target_key) {
                 None => {
                     rep.push(
                         Severity::Error,
@@ -805,7 +839,9 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                         );
                     }
                     let has_match = target.names.iter().any(|f| {
-                        f.parent_record == *n && f.name_units == de.fname.name_units
+                        let claimed_parent =
+                            base_of.get(&f.parent_record).copied().unwrap_or(f.parent_record);
+                        claimed_parent == *n && f.name_units == de.fname.name_units
                     });
                     if !has_match {
                         rep.push(
@@ -818,7 +854,7 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                         );
                         cross_errors += 1;
                     } else {
-                        *back_refs.entry(de.record).or_insert(0) += 1;
+                        *back_refs.entry(target_key).or_insert(0) += 1;
                     }
                 }
             }
@@ -828,10 +864,13 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         // present in the index (this is the classic orphan detection).
         for (m, minfo) in &recs {
             for fname in &minfo.names {
-                if fname.parent_record == *n {
+                let claimed_parent =
+                    base_of.get(&fname.parent_record).copied().unwrap_or(fname.parent_record);
+                if claimed_parent == *n {
                     let present = entries
                         .iter()
-                        .any(|de| de.record == *m && de.fname.name_units == fname.name_units);
+                        .any(|de| base_of.get(&de.record).copied().unwrap_or(de.record) == *m
+                            && de.fname.name_units == fname.name_units);
                     if !present {
                         rep.push(
                             Severity::Error,

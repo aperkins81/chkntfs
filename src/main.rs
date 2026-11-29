@@ -143,26 +143,37 @@ fn cmd_fix(path: &std::path::Path, yes: bool, force: bool, dry_run: bool) -> Res
         Err(e) => return Err(e.into()),
     };
 
+    let plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
+
     // Pre-fix check: never clear the dirty flag over other real errors.
+    // Structural fixes that are unconditionally safe (boot restore,
+    // $MFTMirr re-sync) may still proceed.
     let report = check::run_check(&vol)?;
     let other_errors: Vec<_> = report
         .findings
         .iter()
         .filter(|f| f.severity == check::Severity::Error && f.code != "volume.dirty")
         .collect();
-    if !other_errors.is_empty() && !force {
-        println!("refusing to fix: the volume has structural errors a dirty-flag clear cannot repair:");
+    let plans_clear_dirty = plan.actions.iter().any(|a| a.code == "clear-dirty");
+    if !other_errors.is_empty() && plans_clear_dirty && !force {
+        println!("refusing to clear the dirty flag: the volume has structural errors a dirty-flag clear cannot repair:");
         for e in &other_errors {
             println!("  [{}] {}", e.code, e.message);
         }
         println!(
             "\nThese require Windows chkdsk (or attach the disk to a Windows machine).\n\
-             Re-run with --force to apply only the safe structural fixes anyway."
+             Structural fixes (boot sector, $MFTMirr) can still be applied with --force."
         );
         std::process::exit(2);
     }
+    if !other_errors.is_empty() && !plans_clear_dirty {
+        println!(
+            "note: the volume has {} structural error(s) beyond what chkntfs repairs; \
+             applying only the safe structural fixes",
+            other_errors.len()
+        );
+    }
 
-    let plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
     fix::print_plan(&plan, true);
     if plan.is_empty() {
         return Ok(());
