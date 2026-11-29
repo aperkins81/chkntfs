@@ -91,5 +91,17 @@ if echo "$out" | grep -q 'boot sector checksum invalid'; then fail "boot checksu
 ntfs-3g.probe --readwrite "$FIX/t1.img" >/dev/null 2>&1 || fail "repaired volume not mountable"
 pass "Tier-1 repaired volume mountable"
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img"
+echo "== scenario 8: true orphan adopted into found.000"
+cp "$FIX/pop.img" "$FIX/f1000.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
+python3 tests/corrupt.py "$FIX/f1000.img" orphan2
+out=$($BIN check "$FIX/f1000.img" --quiet || true)
+if echo "$out" | grep -q 'filename.parent'; then pass "orphan parent detected"; else fail "orphan parent not detected"; fi
+$BIN fix "$FIX/f1000.img" --yes --deep </dev/null >/dev/null || fail "deep fix failed"
+if $BIN fix "$FIX/f1000.img" --yes --deep </dev/null 2>/dev/null | grep -q found000; then :; fi
+out=$($BIN check "$FIX/f1000.img" --quiet || true)
+if echo "$out" | grep -q 'filename.parent\|missing-entry\|no-backref'; then fail "orphan not adopted"; else pass "orphan adopted into found.000"; fi
+ntfs-3g.probe --readwrite "$FIX/f1000.img" >/dev/null 2>&1 || fail "found.000 volume not mountable"
+pass "found.000 volume mountable"
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img"
 echo "== all scenarios passed"

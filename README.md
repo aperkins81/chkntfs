@@ -34,6 +34,12 @@ Commands:
 - Directory graph: `$FILE_NAME` parent references (orphan detection),
   `$INDEX_ROOT`/INDX B+ tree walks (ordering, index bitmaps, reachability),
   filename↔MFT cross-checks, MFT sequence numbers, hard-link counts
+- `$STANDARD_INFORMATION` presence and timestamp sanity
+- View indexes: `$Secure` `$SDH`/`$SII` (with security-id cross-checks),
+  `$ObjId` `$O`, `$Quota` `$Q`, `$Reparse` `$R` per-index collation
+- USN change journal reporting; extended attribute (`$EA`) chain validation
+- Compressed file data: compression units are actually decompressed and
+  verified (libntfs-3g `ntfs_decompress` port)
 
 `check` exits non-zero when errors are found, prints severities, and speaks
 JSON (`--json`).
@@ -46,6 +52,17 @@ JSON (`--json`).
 | sync `$MFTMirr` | copies divergent records from `$MFT`, byte-for-byte, like chkdsk.exe does |
 | reset `$LogFile` | only when the journal is not already empty |
 | restore boot sector | primary destroyed -> recover from backup (and vice versa) |
+| fix boot checksum | Windows-style checksum at 0x52, primary + backup |
+| reconstruct lost index blocks | rebuild a directory's lost INDX block from the children that still claim it, USA fixups applied |
+| insert/replace index entries | missing entries inserted at the collation-correct leaf position; corrupted keys replaced; dangling crash-garbage entries removed |
+| complete interrupted renames | sync index entry ↔ `$FILE_NAME` parent both directions |
+| found.000 adoption | genuine orphans (invalid parent, no entry anywhere) get a new `found.000` directory in the root |
+| `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
+| link counts | MFT record link count repaired to match `$FILE_NAME` count |
+| `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
+
+Deep repairs live behind `fix --deep`; everything is dry-run by default and
+`--yes` is required to write.
 
 Safety properties:
 
@@ -85,10 +102,10 @@ cargo test
 
 ## Out of scope (for now)
 
-- Orphan *repair* (`found.000` reconnection), `$Bitmap` rebuild from
-  scratch, directory index (B-tree) reconstruction — the deep checks
-  *detect* all of these; write-side repair is milestone M4 Phase C.
-- Windows-only structures: USN journal repair, quota repair, full `$LogFile`
+- B-tree node splits: orphan insertion into a *full* leaf declines cleanly
+  (found.000 keeps a resident index by design); a splitting insert is the
+  remaining chkdsk primitive.
+- Windows-only semantics: USN journal repair, quota repair, full `$LogFile`
   transaction replay.
 
 ## License

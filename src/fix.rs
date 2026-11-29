@@ -673,6 +673,50 @@ fn deep_missing_entry_insert(
             }
         }
 
+        // Remove dangling entries: crash garbage whose target record has no
+        // $FILE_NAME claiming this directory under the entry's name. Legit
+        // entries are kept when (record, name) matches a child's claim.
+        let claimed: std::collections::HashSet<(u64, Vec<u16>)> = children
+            .iter()
+            .map(|c| (c.record, c.fname.name_units.clone()))
+            .collect();
+        for view in leaf_views.iter_mut() {
+            let entries_offset =
+                u32::from_le_bytes(view[24..28].try_into().unwrap()) as usize + 24;
+            let mut pos = entries_offset;
+            loop {
+                let index_length =
+                    u32::from_le_bytes(view[28..32].try_into().unwrap()) as usize;
+                let end = 24 + index_length;
+                if pos + 16 > end {
+                    break;
+                }
+                let len = u16::from_le_bytes(view[pos + 8..pos + 10].try_into().unwrap()) as usize;
+                let flags = u16::from_le_bytes(view[pos + 12..pos + 14].try_into().unwrap());
+                if len < 16 || len % 8 != 0 || pos + len > end {
+                    break; // structural: leave to the checker to report
+                }
+                if flags & crate::index::IE_END != 0 {
+                    break;
+                }
+                let key_len = u16::from_le_bytes(view[pos + 10..pos + 12].try_into().unwrap()) as usize;
+                let record = u64::from_le_bytes(view[pos..pos + 8].try_into().unwrap())
+                    & 0x0000_FFFF_FFFF_FFFF;
+                let kept = (pos + 16 + key_len <= view.len())
+                    && crate::filename::FileNameAttr::parse(&view[pos + 16..pos + 16 + key_len])
+                        .map(|f| claimed.contains(&(record, f.name_units)))
+                        .unwrap_or(true); // unparseable: do not remove
+                if kept {
+                    pos += len;
+                } else if crate::index::remove_entry_in_block_view(view, pos, len).is_ok() {
+                    // entries shifted left; re-scan at the same position
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+
         // Write back every modified leaf (USA transform, whole-block write).
         for (i, (vcn, disk_off, _)) in leaves.iter().enumerate() {
             let modified = leaf_views[i] != leaves[i].2;
@@ -757,7 +801,429 @@ fn insert_sorted_in_view(
         .map_err(|e| e.to_string())
 }
 
-/// Choose the leaf whose key range brackets `name`: the leaf after which
+/// Build the found.000 directory MFT record (raw, USA-transformed) with the
+/// given orphans' entries already inside its resident index. Returns None on
+/// layout overflow.
+fn build_found000_record(
+    vol: &NtfsVolume,
+    sorted: &[&ChildName],
+    new_record: u64,
+    root_ref: u64,
+) -> Option<Vec<u8>> {
+    let (c_time, d_time, m_time, a_time) = crate::stdinfo::file_name_times(&sorted[0].key);
+    let name_units: Vec<u16> = "found.000".encode_utf16().collect();
+    let record_size = vol.mft_record_size() as usize;
+    let sector_size = vol.boot.bytes_per_sector as usize;
+
+    let mut rec = vec![0u8; record_size];
+    rec[0..4].copy_from_slice(b"FILE");
+    let usa_ofs = 0x30usize;
+    let usa_count = record_size / sector_size + 1;
+    rec[4..6].copy_from_slice(&(usa_ofs as u16).to_le_bytes());
+    rec[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+    rec[16..18].copy_from_slice(&1u16.to_le_bytes()); // sequence number
+    rec[18..20].copy_from_slice(&1u16.to_le_bytes()); // link count
+    let mut used = ((usa_ofs + 2 * usa_count) + 7) & !7;
+    rec[20..22].copy_from_slice(&(used as u16).to_le_bytes());
+    rec[22..24].copy_from_slice(&3u16.to_le_bytes()); // in use + directory
+    rec[28..32].copy_from_slice(&(record_size as u32).to_le_bytes());
+
+    // $STANDARD_INFORMATION (48 bytes).
+    let mut si = vec![0u8; 48];
+    for (o, v) in [(0usize, c_time), (8, d_time), (16, m_time), (24, a_time)] {
+        si[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    si[32..36].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    used = try_put_attr(&mut rec, used, types::STANDARD_INFORMATION, "", 1, &si).ok()?;
+
+    // $FILE_NAME "found.000" with parent = root.
+    let fn_len = 0x42 + name_units.len() * 2;
+    let mut fn_content = vec![0u8; fn_len];
+    fn_content[0..8].copy_from_slice(&root_ref.to_le_bytes());
+    for (o, v) in [(8usize, c_time), (0x10, d_time), (0x18, m_time), (0x20, a_time)] {
+        fn_content[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn_content[0x38..0x3C].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    fn_content[0x40] = name_units.len() as u8;
+    fn_content[0x41] = 0x01; // Windows namespace
+    for (i, u) in name_units.iter().enumerate() {
+        fn_content[0x42 + i * 2..0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    used = try_put_attr(&mut rec, used, types::FILE_NAME, "", 2, &fn_content).ok()?;
+
+    // $INDEX_ROOT "$I30": sorted entries + end marker, small (resident).
+    let found_ref = new_record | (1u64 << 48);
+    let mut entries_bytes = Vec::new();
+    for child in sorted {
+        // Entry references the CHILD record, with the child's sequence.
+        let child_ref = child.record | ((child.sequence as u64) << 48);
+        entries_bytes.extend_from_slice(&build_dir_entry(child_ref, &child.key));
+    }
+    entries_bytes.extend_from_slice(&[0u8; 0x10]); // end marker
+    let el = entries_bytes.len();
+    entries_bytes[el - 8..el - 6].copy_from_slice(&0x10u16.to_le_bytes());
+    entries_bytes[el - 4..el - 2].copy_from_slice(&crate::index::IE_END.to_le_bytes());
+
+    let clusters_per_block = (4096usize / vol.bytes_per_cluster() as usize).max(1) as u8;
+    let mut ir = Vec::new();
+    ir.extend_from_slice(&types::FILE_NAME.to_le_bytes());
+    ir.extend_from_slice(&1u32.to_le_bytes()); // COLLATION_FILE_NAME
+    ir.extend_from_slice(&4096u32.to_le_bytes());
+    ir.push(clusters_per_block);
+    ir.extend_from_slice(&[0u8; 3]);
+    ir.extend_from_slice(&0x10u32.to_le_bytes()); // entries_offset from IH
+    ir.extend_from_slice(&((0x10 + el) as u32).to_le_bytes()); // index_length
+    ir.extend_from_slice(&((0x10 + el) as u32).to_le_bytes()); // allocated_size
+    ir.extend_from_slice(&0u16.to_le_bytes()); // SMALL_INDEX
+    ir.extend_from_slice(&[0u8; 2]);
+    // Entries begin immediately after the INDEX_HEADER: content offset
+    // 16 (IH start) + entries_offset 0x10 = 32. No padding.
+    ir.extend_from_slice(&entries_bytes);
+    used = try_put_attr(&mut rec, used, types::INDEX_ROOT, "$I30", 3, &ir).ok()?;
+
+    rec[used..used + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    used += 4;
+    rec[24..28].copy_from_slice(&(((used + 7) & !7) as u32).to_le_bytes());
+    rec[40..42].copy_from_slice(&4u16.to_le_bytes());
+
+    crate::index::apply_usa_transform(&mut rec, vol.boot.bytes_per_sector).ok()?;
+    Some(rec)
+}
+
+/// General orphan adoption (chkdsk's found.000): for children whose parent
+/// reference is invalid AND no live index entry anywhere carries their name,
+/// create a `found.000` directory in the root and adopt them into it.
+/// Bounded v1: the directory's index stays resident (fits a handful of
+/// entries); declines cleanly when out of room instead of splitting nodes.
+fn deep_found000(
+    vol: &NtfsVolume,
+    plan: &mut FixPlan,
+    scan: &VolumeScan,
+    upcase: &crate::upcase::UpCase,
+) -> Result<()> {
+    let total = vol.mft_record_count();
+
+    // 1. Live entries by name (for the "no entry anywhere" condition).
+    let mut entries_by_name: std::collections::HashMap<Vec<u16>, usize> =
+        std::collections::HashMap::new();
+    for (dir, (_, is_dir, in_use)) in &scan.records {
+        if !*is_dir || !*in_use {
+            continue;
+        }
+        let Ok(base_rec) = vol.read_record(*dir) else { continue };
+        let mut records = vec![base_rec];
+        for num in crate::index::file_record_numbers(vol, &records[0]) {
+            if num != *dir && num < total {
+                if let Ok(r) = vol.read_record(num) {
+                    records.push(r);
+                }
+            }
+        }
+        let mut noop = Vec::new();
+        for de in crate::index::walk_directory_index(vol, &records, upcase, &mut noop) {
+            *entries_by_name.entry(de.fname.name_units.clone()).or_insert(0) += 1;
+        }
+    }
+
+    // 2. Collect target orphans: invalid parent AND no entry anywhere.
+    let mut orphans: Vec<&ChildName> = Vec::new();
+    for children in scan.children.values() {
+        for child in children {
+            let parent_key = scan
+                .base_of
+                .get(&child.fname.parent_record)
+                .copied()
+                .unwrap_or(child.fname.parent_record);
+            let parent_ok = child.fname.parent_record < total
+                && scan
+                    .records
+                    .get(&parent_key)
+                    .map(|(_, is_dir, in_use)| *is_dir && *in_use)
+                    .unwrap_or(false);
+            if parent_ok {
+                continue;
+            }
+            let named_anywhere = entries_by_name
+                .get(&child.fname.name_units)
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            if !named_anywhere {
+                orphans.push(child);
+            }
+        }
+    }
+    if orphans.is_empty() {
+        return Ok(());
+    }
+
+    // 3. Allocate a free zeroed MFT record via $MFT's resident $BITMAP.
+    let mft_rec = vol.read_record(0)?;
+    let bitmap_attr = match mft_rec
+        .find_attrs(types::BITMAP)
+        .ok()
+        .and_then(|v| v.into_iter().find(|a| a.name.is_empty()))
+    {
+        Some(a) => a,
+        None => {
+            println!("note: found.000 adoption skipped (no $MFT $BITMAP)");
+            return Ok(());
+        }
+    };
+    let bitmap = match vol.read_attr_data_all(&bitmap_attr) {
+        Ok(b) => b,
+        Err(_) => {
+            println!("note: found.000 adoption skipped ($MFT $BITMAP unreadable)");
+            return Ok(());
+        }
+    };
+    let mut free_record = None;
+    'search: for byte_i in 0..bitmap.len() {
+        for bit in 0..8 {
+            let rec_num = byte_i as u64 * 8 + bit as u64;
+            if rec_num < 16 || rec_num >= total {
+                continue;
+            }
+            if bitmap[byte_i] & (1 << bit) == 0 {
+                free_record = Some(rec_num);
+                break 'search;
+            }
+        }
+    }
+    let Some(new_record) = free_record else {
+        println!("note: found.000 adoption skipped (no free zeroed MFT record)");
+        return Ok(());
+    };
+
+    // 4. Build the record (declines cleanly on overflow).
+    let mut sorted = orphans.clone();
+    sorted.sort_by(|a, b| upcase.collate_names(&a.fname.name_units, &b.fname.name_units));
+    let root_rec = vol.read_record(5)?;
+    let root_ref = 5u64 | ((root_rec.sequence_number() as u64) << 48);
+    let record_size = vol.mft_record_size() as usize;
+    let raw_record = match build_found000_record(vol, &sorted, new_record, root_ref) {
+        Some(r) => r,
+        None => {
+            println!("note: found.000 adoption skipped (record layout overflow)");
+            return Ok(());
+        }
+    };
+
+    // 5. Plan writes: the record, $MFT $BITMAP bit, orphan parent refs.
+    let found_ref = new_record | (1u64 << 48);
+    let mut writes = vec![PlannedWrite {
+        offset: vol.record_offset(new_record)?,
+        old: vec![0u8; record_size],
+        new: raw_record,
+        live_source: None,
+    }];
+    let byte_i = (new_record / 8) as usize;
+    let bit = new_record % 8;
+    // Locate the bitmap byte on disk: resident inside record 0, or in the
+    // bitmap attribute's own clusters.
+    let bmp_abs = match &bitmap_attr.data {
+        crate::attr::AttrData::Resident(_) => {
+            let content_ofs = u16::from_le_bytes(
+                mft_rec.raw[bitmap_attr.offset + 20..bitmap_attr.offset + 22]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            vol.record_offset(0)? + (bitmap_attr.offset + content_ofs) as u64 + byte_i as u64
+        }
+        crate::attr::AttrData::NonResident { runlist, .. } => {
+            let cluster = vol.bytes_per_cluster();
+            let vcn = byte_i as u64 / cluster;
+            match crate::runlist::vcn_to_lcn(runlist, vcn) {
+                Some((Some(lcn), run_off)) => {
+                    (lcn + run_off) * cluster + (byte_i as u64 % cluster)
+                }
+                _ => {
+                    println!("note: $MFT $BITMAP byte outside allocation; bit not set");
+                    vol.record_offset(new_record)? // still write the record below
+                }
+            }
+        }
+    };
+    writes.push(PlannedWrite {
+        offset: bmp_abs,
+        old: vec![bitmap[byte_i]],
+        new: vec![bitmap[byte_i] | (1 << bit)],
+        live_source: None,
+    });
+    for child in &sorted {
+        writes.push(PlannedWrite {
+            offset: child.content_offset,
+            old: child.fname.parent_ref.to_le_bytes().to_vec(),
+            new: found_ref.to_le_bytes().to_vec(),
+            live_source: None,
+        });
+    }
+    plan.actions.push(FixAction {
+        code: "found000-adopt".into(),
+        description: format!(
+            "create found.000 (record {new_record}) in the root and adopt {} orphan(s): {}",
+            sorted.len(),
+            sorted
+                .iter()
+                .map(|c| format!("{:?}", c.fname.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        writes,
+    });
+
+    // 6. Insert found.000's own entry into the root directory's leaf.
+    let mut root_records = vec![root_rec];
+    for num in crate::index::file_record_numbers(vol, &root_records[0]) {
+        if num != 5 && num < total {
+            if let Ok(r) = vol.read_record(num) {
+                root_records.push(r);
+            }
+        }
+    }
+    let (root_attr, alloc_attr) = match crate::index::i30_of(&root_records) {
+        Ok(Some(p)) => p,
+        _ => {
+            println!("note: found.000 created but not inserted into the root index");
+            return Ok(());
+        }
+    };
+    let root_data = match root_records.iter().find_map(|r| r.resident_data(&root_attr).ok()) {
+        Some(d) => d,
+        None => return Ok(()),
+    };
+    let root_index = match crate::index::IndexRoot::parse(root_data) {
+        Ok(r) => r,
+        Err(_) => return Ok(()),
+    };
+    if root_index.flags() & crate::index::IH_LARGE == 0 {
+        println!("note: root index is small; found.000 entry not inserted");
+        return Ok(());
+    }
+    let Some(alloc) = alloc_attr else {
+        println!("note: root has no $INDEX_ALLOCATION; found.000 entry not inserted");
+        return Ok(());
+    };
+    let block_size = root_index.index_block_size as usize;
+    let mut leaves: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+    let mut queue = Vec::new();
+    for entry in root_index.entries() {
+        if let Ok(e) = entry {
+            if let Some(v) = e.child_vcn() {
+                queue.push(v);
+            }
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut clean = true;
+    while let Some(vcn) = queue.pop() {
+        if !visited.insert(vcn) {
+            clean = false;
+            break;
+        }
+        match crate::index::read_index_block(vol, &alloc, vcn, block_size) {
+            Ok((view, off)) => {
+                let mut internal = false;
+                for entry in crate::index::IndexBlockView::new(&view, off).entries() {
+                    if let Ok(e) = entry {
+                        if let Some(v) = e.child_vcn() {
+                            queue.push(v);
+                            internal = true;
+                        }
+                    }
+                }
+                if !internal {
+                    leaves.push((vcn, off, view));
+                }
+            }
+            Err(_) => {
+                clean = false;
+                break;
+            }
+        }
+    }
+    if !clean {
+        println!("note: root index damaged; found.000 entry not inserted");
+        return Ok(());
+    }
+    let views: Vec<Vec<u8>> = leaves.iter().map(|(_, _, v)| v.clone()).collect();
+    let name_units: Vec<u16> = "found.000".encode_utf16().collect();
+    let Some(target) = find_bracket_leaf(&views, &name_units, upcase) else {
+        println!("note: no bracket leaf; found.000 entry not inserted");
+        return Ok(());
+    };
+    let (vcn, disk_off, view) = &leaves[target];
+    let mut modified = view.clone();
+    let fn_content = {
+        let (c_time, d_time, m_time, a_time) = crate::stdinfo::file_name_times(&sorted[0].key);
+        let mut k = vec![0u8; 0x42 + name_units.len() * 2];
+        k[0..8].copy_from_slice(&root_ref.to_le_bytes());
+        for (o, v) in [(8usize, c_time), (0x10, d_time), (0x18, m_time), (0x20, a_time)] {
+            k[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        k[0x38..0x3C].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        k[0x40] = name_units.len() as u8;
+        k[0x41] = 0x01;
+        for (i, u) in name_units.iter().enumerate() {
+            k[0x42 + i * 2..0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        k
+    };
+    let entry = build_dir_entry(found_ref, &fn_content);
+    if insert_sorted_in_view(&mut modified, &entry, &name_units, upcase).is_err() {
+        println!("note: root leaf full; found.000 entry not inserted (dir still created)");
+        return Ok(());
+    }
+    let mut raw = modified;
+    if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
+        println!("note: USA transform failed for found.000 entry insert");
+        return Ok(());
+    }
+    plan.actions.push(FixAction {
+        code: "found000-entry".into(),
+        description: format!("insert found.000 into the root index (block VCN {vcn})"),
+        writes: vec![PlannedWrite {
+            offset: *disk_off,
+            old: view.clone(),
+            new: raw,
+            live_source: None,
+        }],
+    });
+
+    Ok(())
+}
+
+/// Write one attribute (header + content) at `off` in an MFT record under
+/// construction. Resident, 8-aligned. Returns the next free offset.
+fn try_put_attr(
+    rec: &mut [u8],
+    off: usize,
+    type_id: u32,
+    name: &str,
+    id: u16,
+    content: &[u8],
+) -> std::result::Result<usize, ()> {
+    let name_units: Vec<u16> = name.encode_utf16().collect();
+    let name_ofs = 24usize;
+    let content_ofs = (name_ofs + name_units.len() * 2 + 7) & !7;
+    let len = (content_ofs + content.len() + 7) & !7;
+    if off + len > rec.len() {
+        return Err(());
+    }
+    rec[off..off + 4].copy_from_slice(&type_id.to_le_bytes());
+    rec[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    rec[off + 8] = 0; // resident
+    rec[off + 9] = name_units.len() as u8;
+    rec[off + 10..off + 12].copy_from_slice(&(name_ofs as u16).to_le_bytes());
+    rec[off + 14..off + 16].copy_from_slice(&id.to_le_bytes());
+    for (i, u) in name_units.iter().enumerate() {
+        rec[off + name_ofs + i * 2..off + name_ofs + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    rec[off + 16..off + 20].copy_from_slice(&(content.len() as u32).to_le_bytes());
+    rec[off + 20..off + 22].copy_from_slice(&(content_ofs as u16).to_le_bytes());
+    rec[off + content_ofs..off + content_ofs + content.len()].copy_from_slice(content);
+    Ok(off + len)
+}
 /// `name` sorts after the previous leaf's maximum. For typical trees this
 /// scans leaf first/last keys; ties fall to the first candidate.
 fn find_bracket_leaf(
@@ -798,10 +1264,15 @@ pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
     deep_lost_index_blocks(vol, plan, &scan, &upcase)?;
     deep_orphan_entry_sync(vol, plan, &scan)?;
     deep_missing_entry_insert(vol, plan, &scan, &upcase)?;
+    deep_found000(vol, plan, &scan, &upcase)?;
     deep_link_counts(vol, plan, &scan)?;
     deep_si_timestamps(vol, plan, &scan)?;
     deep_bitmap_repair(vol, plan)?;
     deep_boot_checksum(vol, plan)?;
+    // found.000 may have modified $MFT's $BITMAP inside record 0, which is
+    // mirrored: re-run the mirror planner (it overlays planned writes and
+    // stays quiet when already in sync).
+    plan_sync_mftmirr(vol, plan)?;
     Ok(())
 }
 

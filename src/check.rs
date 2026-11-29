@@ -751,6 +751,15 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                                 fname.name, fname.parent_record
                             ),
                         );
+                    } else {
+                        rep.push(
+                            Severity::Error,
+                            "filename.parent-free",
+                            format!(
+                                "record {n} ({:?}) references parent {}, which is not in use — orphan",
+                                fname.name, fname.parent_record
+                            ),
+                        );
                     }
                     orphan_candidates += 1;
                 }

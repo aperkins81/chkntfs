@@ -210,6 +210,64 @@ def main():
                 off += ln
             raise SystemExit("bitmap run not decoded")
 
+        elif mode == "orphan2":
+            # Create a true found.000-class orphan: the entry for "file5.txt"
+            # loses both its name and its target (mft_ref -> record 0), and
+            # the file's $FILE_NAME parent points at a free record.
+            f.seek(rec0_off + 5 * 1024)  # placeholder; real offsets computed below
+            f.seek(0)
+            img = bytearray(f.read())
+            pos = img.find(b"INDX", rec0_off + 16 * rec_size)
+            victim_entry = None
+            victim_name = "file5.txt".encode("utf-16-le")
+            while pos >= 0:
+                entries_off = struct.unpack_from("<I", img, pos + 24)[0]
+                entry = pos + 24 + entries_off
+                while True:
+                    ln = struct.unpack_from("<H", img, entry + 8)[0]
+                    key_len = struct.unpack_from("<H", img, entry + 10)[0]
+                    flags = struct.unpack_from("<H", img, entry + 12)[0]
+                    if ln < 0x10:
+                        break
+                    if not (flags & 0x0002) and key_len >= 0x42:
+                        name_len = img[entry + 16 + 0x40]
+                        if img[entry + 16 + 0x42:entry + 16 + 0x42 + name_len * 2] == victim_name:
+                            victim_entry = entry
+                            break
+                    entry += ln
+                if victim_entry:
+                    break
+                pos = img.find(b"INDX", pos + 1)
+            if not victim_entry:
+                raise SystemExit("entry for file5.txt not found")
+            e = victim_entry
+            # Corrupt the entry: name byte + mft_ref -> record 0.
+            img[e + 16 + 0x42] ^= 0xFF
+            struct.pack_into("<Q", img, e, 0)
+            # Find file5.txt's record via its $FILE_NAME across the MFT.
+            for n in range(16, 2048):
+                off = rec0_off + n * rec_size
+                if img[off:off + 4] != b"FILE" or not (img[off + 22] & 0x01):
+                    continue
+                aoff = u16(img, off + 20 - rec0_off + rec0_off) if False else struct.unpack_from("<H", img, off + 20)[0]
+                p = off + aoff
+                while p + 16 <= off + rec_size:
+                    t = struct.unpack_from("<I", img, p)[0]
+                    ln = struct.unpack_from("<I", img, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0):
+                        break
+                    if t == 0x30:  # $FILE_NAME
+                        coff = struct.unpack_from("<H", img, p + 20)[0]
+                        name_len = img[p + coff + 0x40]
+                        if img[p + coff + 0x42:p + coff + 0x42 + name_len * 2] == victim_name:
+                            struct.pack_into("<Q", img, p + coff, 600)
+                            f.seek(0)
+                            f.write(img)
+                            print(f"record {n} + its index entry orphaned (found.000 class)")
+                            return
+                    p += ln
+            raise SystemExit("file5.txt record not found")
+
         raise SystemExit(f"unknown mode {mode}")
 
 if __name__ == "__main__":
