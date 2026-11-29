@@ -128,6 +128,30 @@ def main():
                 entry += ln
             raise SystemExit("no index entry with a FILE_NAME key found")
 
+        elif mode == "lost-indx":
+            # Destroy the first INDX block that contains a real entry
+            # (simulates a lost index block after a crash: 0xA5 filler).
+            f.seek(0)
+            img = bytearray(f.read())
+            pos = img.find(b"INDX", rec0_off + 16 * rec_size)
+            while pos >= 0:
+                entries_off = struct.unpack_from("<I", img, pos + 24)[0]
+                entry = pos + 24 + entries_off
+                ln = struct.unpack_from("<H", img, entry + 8)[0]
+                key_len = struct.unpack_from("<H", img, entry + 10)[0]
+                flags = struct.unpack_from("<H", img, entry + 12)[0]
+                if not (flags & 0x0002) and key_len >= 0x44:
+                    alloc = struct.unpack_from("<I", img, pos + 0x20)[0]
+                    bs = alloc + 0x18
+                    for i in range(pos, pos + bs):
+                        img[i] = 0xA5
+                    f.seek(0)
+                    f.write(img)
+                    print(f"INDX block at byte {pos} ({bs} bytes) destroyed (0xA5 filler)")
+                    return
+                pos = img.find(b"INDX", pos + 1)
+            raise SystemExit("no INDX block with a real entry found")
+
         raise SystemExit(f"unknown mode {mode}")
 
 if __name__ == "__main__":

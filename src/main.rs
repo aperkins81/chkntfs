@@ -50,6 +50,10 @@ enum Cmd {
         /// Actually write repairs (without this, chkntfs only plans them)
         #[arg(long)]
         yes: bool,
+        /// Include deep repairs: lost index-block reconstruction, interrupted
+        /// rename completion, link-count repair
+        #[arg(long)]
+        deep: bool,
         /// Apply repairs even if other structural errors remain (dangerous)
         #[arg(long)]
         force: bool,
@@ -67,9 +71,10 @@ fn main() -> Result<()> {
         Cmd::Fix {
             device,
             yes,
+            deep,
             force,
             dry_run,
-        } => cmd_fix(&device, yes, force, dry_run),
+        } => cmd_fix(&device, yes, deep, force, dry_run),
     }
 }
 
@@ -132,7 +137,7 @@ fn cmd_check(path: &std::path::Path, quiet: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_fix(path: &std::path::Path, yes: bool, force: bool, dry_run: bool) -> Result<()> {
+fn cmd_fix(path: &std::path::Path, yes: bool, deep: bool, force: bool, dry_run: bool) -> Result<()> {
     let vol = match NtfsVolume::open(path) {
         Ok(v) => v,
         Err(crate::error::NtfsError::BadOem { .. } | crate::error::NtfsError::BadBootSig { .. }) => {
@@ -143,7 +148,10 @@ fn cmd_fix(path: &std::path::Path, yes: bool, force: bool, dry_run: bool) -> Res
         Err(e) => return Err(e.into()),
     };
 
-    let plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
+    let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
+    if deep {
+        fix::plan_deep_fixes(&vol, &mut plan)?;
+    }
 
     // Pre-fix check: never clear the dirty flag over other real errors.
     // Structural fixes that are unconditionally safe (boot restore,

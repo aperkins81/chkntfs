@@ -31,6 +31,8 @@ pub struct IndexEntry<'a> {
     pub raw: &'a [u8],
     /// Byte offset of this entry within the containing index.
     pub offset: usize,
+    /// Absolute on-disk byte offset of this entry's first byte (for repairs).
+    pub disk_offset: u64,
 }
 
 impl<'a> IndexEntry<'a> {
@@ -84,21 +86,25 @@ impl<'a> IndexEntry<'a> {
 
 /// Iterate entries of an index header region (INDEX_ROOT content or a fixed
 /// INDX block). Returns entries until (and including) the end marker.
+/// `disk_base` is the absolute byte offset where `data` starts on disk.
 pub struct EntryIter<'a> {
     data: &'a [u8],
     offset: usize,
     limit: usize,
+    disk_base: u64,
 }
 
 pub fn entries_in<'a>(
     data: &'a [u8],
     entries_offset: usize,
     index_length: usize,
+    disk_base: u64,
 ) -> EntryIter<'a> {
     EntryIter {
         data,
         offset: entries_offset,
         limit: index_length.min(data.len()),
+        disk_base,
     }
 }
 
@@ -111,6 +117,7 @@ impl<'a> Iterator for EntryIter<'a> {
         let e = IndexEntry {
             raw: &self.data[self.offset..self.limit],
             offset: self.offset,
+            disk_offset: self.disk_base + self.offset as u64,
         };
         let len = e.length() as usize;
         if len < 0x10 || len % 8 != 0 || self.offset + len > self.limit {
@@ -135,6 +142,8 @@ pub struct IndexRoot<'a> {
     pub collation_rule: u32,
     pub index_block_size: u32,
     pub clusters_per_index_block: i8,
+    /// Absolute disk byte offset of `data`.
+    pub disk_offset: u64,
 }
 
 impl<'a> IndexRoot<'a> {
@@ -148,6 +157,7 @@ impl<'a> IndexRoot<'a> {
             index_block_size: u32::from_le_bytes(data[8..12].try_into().unwrap()),
             clusters_per_index_block: data[12] as i8,
             data,
+            disk_offset: 0,
         })
     }
     pub fn header(&self) -> &'a [u8] {
@@ -166,17 +176,17 @@ impl<'a> IndexRoot<'a> {
         u16::from_le_bytes(self.header()[12..14].try_into().unwrap()) as u32
     }
     pub fn entries(&self) -> EntryIter<'a> {
-        entries_in(self.data, self.entries_offset(), self.index_length())
+        entries_in(self.data, self.entries_offset(), self.index_length(), self.disk_offset)
     }
 }
 
-/// Read and fix up one INDX block by VCN.
+/// Read and fix up one INDX block by VCN. Returns (fixed_up_block, disk_offset).
 pub fn read_index_block(
     vol: &NtfsVolume,
     alloc: &Attribute<'_>,
     vcn: u64,
     index_block_size: usize,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, u64)> {
     let cluster = vol.bytes_per_cluster() as usize;
     let (lcn, run_off) = vcn_to_lcn(
         match &alloc.data {
@@ -201,17 +211,19 @@ pub fn read_index_block(
     }
     mst::apply_usa_fixups(&mut buf, vol.boot.bytes_per_sector, &format!("INDX vcn {vcn}"))
         .map_err(NtfsError::Parse)?;
-    Ok(buf)
+    Ok((buf, byte_off))
 }
 
 /// Parsed view over a fixed-up INDX block body (after the 24-byte header).
 pub struct IndexBlockView<'a> {
     pub raw: &'a [u8],
+    /// Absolute disk byte offset of this block.
+    pub disk_offset: u64,
 }
 
 impl<'a> IndexBlockView<'a> {
-    pub fn new(raw: &'a [u8]) -> Self {
-        Self { raw }
+    pub fn new(raw: &'a [u8], disk_offset: u64) -> Self {
+        Self { raw, disk_offset }
     }
     pub fn block_vcn(&self) -> u64 {
         u64::from_le_bytes(self.raw[16..24].try_into().unwrap())
@@ -223,7 +235,7 @@ impl<'a> IndexBlockView<'a> {
         24 + u32::from_le_bytes(self.raw[28..32].try_into().unwrap()) as usize
     }
     pub fn entries(&self) -> EntryIter<'a> {
-        entries_in(self.raw, self.entries_offset(), self.index_length())
+        entries_in(self.raw, self.entries_offset(), self.index_length(), self.disk_offset)
     }
 }
 
@@ -260,15 +272,28 @@ pub struct DirEntry {
     pub fname: FileNameAttr,
     pub record: u64,
     pub sequence: u16,
+    /// Absolute on-disk byte offset of this entry (for Phase C repairs).
+    pub disk_offset: u64,
+    /// Base MFT record of the directory whose index holds this entry.
+    pub dir: u64,
 }
 
 impl DirEntry {
-    fn from_entry(entry: &IndexEntry<'_>) -> Result<Self> {
+    fn from_entry(entry: &IndexEntry<'_>, dir: u64) -> Result<Self> {
         Ok(Self {
             fname: entry.file_name()?,
             record: entry.record_number(),
             sequence: entry.sequence(),
+            disk_offset: entry.disk_offset,
+            dir,
         })
+    }
+
+    /// The 8-byte MFT reference at this entry's start, as currently on disk.
+    pub fn mft_ref_bytes(&self) -> Vec<u8> {
+        (self.record | ((self.sequence as u64) << 48))
+            .to_le_bytes()
+            .to_vec()
     }
 }
 
@@ -342,6 +367,22 @@ pub fn walk_directory_index(
             return names;
         }
     };
+    // Absolute disk offset of the INDEX_ROOT content (for Phase C repairs):
+    // record offset + attribute header offset + resident content offset.
+    let content_ofs =
+        u16::from_le_bytes(root_attr.record.raw[root_attr.offset + 20..root_attr.offset + 22].try_into().unwrap()) as usize;
+    let mut root = root;
+    match vol.record_offset(root_attr.record.number) {
+        Ok(rec_off) => {
+            root.disk_offset = rec_off + (root_attr.offset + content_ofs) as u64;
+        }
+        Err(_) => {
+            findings.push(format!(
+                "record {dir_number}: cannot locate $INDEX_ROOT's record on disk"
+            ));
+            return names;
+        }
+    }
     if root.attr_type != types::FILE_NAME {
         findings.push(format!(
             "record {dir_number} $I30 indexes attribute type {:#010x}, not $FILE_NAME",
@@ -372,7 +413,7 @@ pub fn walk_directory_index(
         if entry.is_end() {
             break;
         }
-        let de = match DirEntry::from_entry(&entry) {
+        let de = match DirEntry::from_entry(&entry, dir_number) {
             Ok(f) => f,
             Err(e) => {
                 findings.push(format!(
@@ -455,14 +496,14 @@ pub fn walk_directory_index(
                     ));
                 }
             }
-            let block = match read_index_block(vol, alloc, vcn, block_size) {
+            let (block, block_disk_off) = match read_index_block(vol, alloc, vcn, block_size) {
                 Ok(b) => b,
                 Err(e) => {
                     findings.push(format!("record {} index block {vcn}: {e}", dir_number));
                     continue;
                 }
             };
-            let view = IndexBlockView::new(&block);
+            let view = IndexBlockView::new(&block, block_disk_off);
             if view.block_vcn() != vcn {
                 findings.push(format!(
                     "record {} index block claims VCN {} but referenced as {vcn}",
@@ -488,7 +529,7 @@ pub fn walk_directory_index(
                 if entry.is_end() {
                     break;
                 }
-                let de = match DirEntry::from_entry(&entry) {
+                let de = match DirEntry::from_entry(&entry, dir_number) {
                     Ok(f) => f,
                     Err(e) => {
                         findings.push(format!(
@@ -539,4 +580,78 @@ fn check_order(
         }
     }
     *prev_key = Some(fname.clone());
+}
+
+/// Build a complete INDX leaf block (Phase C: lost-block reconstruction).
+/// `entries` are (mft_ref, key_bytes) pairs, MUST already be sorted by
+/// COLLATION_FILE_NAME order. USA fixups are applied last so the block
+/// reads back cleanly. Layout mirrors libntfs-3g: INDX header at 0,
+/// USA at 0x28, INDEX_HEADER at 0x18, entries 8-byte aligned after the USA.
+pub fn build_leaf_indx_block(
+    vcn: u64,
+    block_size: usize,
+    sector_size: u16,
+    entries: &[(u64, Vec<u8>)],
+    usn: u16,
+) -> Result<Vec<u8>> {
+    let sector_size = usize::from(sector_size);
+    if block_size < 0x40 || !block_size.is_power_of_two() || block_size % sector_size != 0 {
+        return Err(NtfsError::Parse(format!("invalid index block size {block_size}")));
+    }
+    let usa_count = block_size / sector_size + 1;
+    let usa_ofs = 0x28usize;
+    let mut first_entry = usa_ofs + 2 * usa_count;
+    first_entry = (first_entry + 7) & !7;
+    let hdr_len = 0x18usize;
+
+    let mut block = vec![0u8; block_size];
+    block[0..4].copy_from_slice(b"INDX");
+    block[4..6].copy_from_slice(&(usa_ofs as u16).to_le_bytes());
+    block[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+    block[8..16].copy_from_slice(&0u64.to_le_bytes()); // lsn (fresh)
+    block[16..24].copy_from_slice(&vcn.to_le_bytes()); // index_block_vcn
+    // INDEX_HEADER
+    let entries_rel = (first_entry - hdr_len) as u32;
+    block[0x18..0x1C].copy_from_slice(&entries_rel.to_le_bytes());
+    block[0x20..0x24].copy_from_slice(&((block_size - hdr_len) as u32).to_le_bytes());
+    block[0x24..0x26].copy_from_slice(&0u16.to_le_bytes()); // LEAF_NODE
+
+    let mut pos = first_entry;
+    for (mft_ref, key) in entries {
+        if key.len() > 0xFFFF || key.len() > block_size - 0x40 {
+            return Err(NtfsError::Parse("index entry key too large".into()));
+        }
+        let entry_len = (16 + key.len() + 7) & !7;
+        if pos + entry_len + 0x10 > block_size {
+            return Err(NtfsError::Parse(format!(
+                "reconstructed index overflows block (need {entry_len} more bytes at {pos})"
+            )));
+        }
+        block[pos..pos + 8].copy_from_slice(&mft_ref.to_le_bytes());
+        block[pos + 8..pos + 10].copy_from_slice(&(entry_len as u16).to_le_bytes());
+        block[pos + 10..pos + 12].copy_from_slice(&(key.len() as u16).to_le_bytes());
+        // ie_flags 0 (no child), reserved 0
+        block[pos + 16..pos + 16 + key.len()].copy_from_slice(key);
+        pos += entry_len;
+    }
+    // end marker
+    block[pos..pos + 8].copy_from_slice(&0u64.to_le_bytes());
+    block[pos + 8..pos + 10].copy_from_slice(&0x10u16.to_le_bytes());
+    block[pos + 12..pos + 14].copy_from_slice(&IE_END.to_le_bytes());
+    pos += 0x10;
+
+    // index_length: everything from INDEX_HEADER to end of entries
+    block[0x1C..0x20].copy_from_slice(&((pos - hdr_len) as u32).to_le_bytes());
+
+    // Apply USA: entry 0 = USN, entry i+1 = saved tail bytes of sector i;
+    // then write the USN over each sector's last two bytes.
+    block[usa_ofs..usa_ofs + 2].copy_from_slice(&usn.to_le_bytes());
+    for i in 0..(usa_count - 1) {
+        let tail = i * sector_size + sector_size - 2;
+        let saved = u16::from_le_bytes(block[tail..tail + 2].try_into().unwrap());
+        block[usa_ofs + 2 * (i + 1)..usa_ofs + 2 * (i + 1) + 2]
+            .copy_from_slice(&saved.to_le_bytes());
+        block[tail..tail + 2].copy_from_slice(&usn.to_le_bytes());
+    }
+    Ok(block)
 }

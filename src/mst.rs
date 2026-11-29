@@ -7,7 +7,7 @@
 //! two bytes must equal the USN on disk and are replaced by the array value
 //! after validation.
 
-use crate::error::{NtfsError, Result};
+use crate::error::NtfsError;
 
 /// Apply update-sequence fixups in place. `label` names the record kind for
 /// error messages (e.g. "MFT record 12", "INDX block vcn 5").

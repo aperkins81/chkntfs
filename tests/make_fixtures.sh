@@ -47,6 +47,11 @@ python3 tests/corrupt.py "$FIX/orphan.img" parent-ref
 out=$($BIN check "$FIX/orphan.img" --quiet || true)
 if echo "$out" | grep -q 'parent-notdir'; then pass "orphan parent detected"; else fail "orphan parent not detected"; fi
 if echo "$out" | grep -q 'index.no-backref\|index.missing-entry'; then pass "orphan cross-check fired"; else fail "orphan cross-check missing"; fi
+$BIN fix "$FIX/orphan.img" --yes --deep </dev/null >/dev/null || fail "deep fix failed"
+out=$($BIN check "$FIX/orphan.img" --quiet || true)
+if echo "$out" | grep -q 'parent-notdir\|no-backref\|missing-entry'; then fail "orphan not repaired by deep fix"; else pass "orphan repaired by interrupted-rename sync"; fi
+ntfs-3g.probe --readwrite "$FIX/orphan.img" >/dev/null 2>&1 || fail "repaired volume not mountable"
+pass "orphan-repaired volume mountable"
 
 echo "== scenario 5: corrupted index entry key"
 cp "$FIX/pop.img" "$FIX/key.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
@@ -54,5 +59,17 @@ python3 tests/corrupt.py "$FIX/key.img" index-key
 out=$($BIN check "$FIX/key.img" --quiet || true)
 if echo "$out" | grep -q 'index\.'; then pass "index corruption detected"; else fail "index corruption not detected"; fi
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img"
+echo "== scenario 6: lost index block (deep reconstruction)"
+cp "$FIX/pop.img" "$FIX/lostblk.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
+python3 tests/corrupt.py "$FIX/lostblk.img" lost-indx
+out=$($BIN check "$FIX/lostblk.img" --quiet || true)
+if echo "$out" | grep -q 'magic is not INDX'; then pass "lost index block detected"; else fail "lost index block not detected"; fi
+if echo "$out" | grep -q 'index.missing-entry'; then pass "block orphans detected"; else fail "block orphans not detected"; fi
+$BIN fix "$FIX/lostblk.img" --yes --deep </dev/null >/dev/null || fail "deep fix failed"
+out=$($BIN check "$FIX/lostblk.img" --quiet || true)
+if echo "$out" | grep -q 'magic is not INDX\|missing-entry'; then fail "lost block not reconstructed"; else pass "lost index block reconstructed"; fi
+ntfs-3g.probe --readwrite "$FIX/lostblk.img" >/dev/null 2>&1 || fail "reconstructed volume not mountable"
+pass "reconstructed volume mountable"
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img"
 echo "== all scenarios passed"
