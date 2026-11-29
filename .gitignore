@@ -1,2 +1,3 @@
 /target
 tests/fixtures/*.img
+tests/fixtures/base.img
