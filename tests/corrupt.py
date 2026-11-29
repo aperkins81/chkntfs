@@ -152,6 +152,64 @@ def main():
                 pos = img.find(b"INDX", pos + 1)
             raise SystemExit("no INDX block with a real entry found")
 
+        elif mode == "si-time":
+            # Zero the $STANDARD_INFORMATION timestamps of the first user
+            # file (simulates interrupted write; chkdsk restores from $FILE_NAME).
+            for n in range(16, 2048):
+                f.seek(rec0_off + n * rec_size)
+                rec = bytearray(f.read(rec_size))
+                if rec[0:4] != b"FILE" or not (rec[22] & 0x01):
+                    continue
+                off = u16(rec, 20)
+                while off + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, off)[0]
+                    ln = struct.unpack_from("<I", rec, off + 4)[0]
+                    if t in (0xFFFFFFFF, 0):
+                        break
+                    if t == 0x10:  # $STANDARD_INFORMATION
+                        coff = u16(rec, off + 20)
+                        for i in range(32):
+                            rec[off + coff + i] = 0
+                        f.seek(rec0_off + n * rec_size)
+                        f.write(rec)
+                        print(f"record {n}: $STANDARD_INFORMATION timestamps zeroed")
+                        return
+                    off += ln
+            raise SystemExit("no $STANDARD_INFORMATION found to corrupt")
+
+        elif mode == "bitmap-leak":
+            # Clear the first set bit of $Bitmap (cluster 0, used by $Boot):
+            # the cluster stays referenced by files but becomes unallocated.
+            f.seek(rec0_off + 6 * rec_size)
+            rec6 = bytearray(f.read(rec_size))
+            off = u16(rec6, 20)
+            while off + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec6, off)[0]
+                ln = struct.unpack_from("<I", rec6, off + 4)[0]
+                if t in (0xFFFFFFFF, 0):
+                    raise SystemExit("$Bitmap $DATA not found")
+                if t == 0x80 and rec6[off + 9] == 0 and rec6[off + 8] != 0:
+                    # non-resident unnamed $DATA: decode first run
+                    rofs = struct.unpack_from("<H", rec6, off + 32)[0]
+                    hdr = rec6[off + rofs]
+                    lsz, osz = hdr & 0x0F, hdr >> 4
+                    length = 0
+                    for i in range(lsz):
+                        length |= rec6[off + rofs + 1 + i] << (8 * i)
+                    lcn = 0
+                    for i in range(osz):
+                        lcn |= rec6[off + rofs + 1 + lsz + i] << (8 * i)
+                    byte_off = lcn * cluster
+                    f.seek(byte_off)
+                    b = bytearray(f.read(1))
+                    b[0] &= 0xFE  # clear bit 0 (cluster 0)
+                    f.seek(byte_off)
+                    f.write(b)
+                    print(f"$Bitmap cluster-0 allocation bit cleared at byte {byte_off}")
+                    return
+                off += ln
+            raise SystemExit("bitmap run not decoded")
+
         raise SystemExit(f"unknown mode {mode}")
 
 if __name__ == "__main__":

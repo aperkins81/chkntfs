@@ -11,6 +11,7 @@ mod logfile;
 mod mft;
 mod mst;
 mod runlist;
+mod stdinfo;
 mod upcase;
 mod volume;
 

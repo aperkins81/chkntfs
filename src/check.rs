@@ -665,6 +665,8 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
             entry.sequence = rec.sequence_number();
             entry.link_count = u16::from_le_bytes(rec.raw[18..20].try_into().unwrap());
         }
+        let mut has_si = false;
+        let mut fname_raws: Vec<Vec<u8>> = Vec::new();
         for attr in rec.attributes() {
             let attr = match attr {
                 Ok(a) => a,
@@ -687,6 +689,7 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                     Ok(d) => d,
                     Err(_) => continue,
                 };
+                fname_raws.push(data.to_vec());
                 match crate::filename::FileNameAttr::parse(data) {
                     Ok(fname) => entry.names.push(fname),
                     Err(e) => rep.push(
@@ -694,6 +697,30 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                         "filename.unparseable",
                         format!("record {n}: $FILE_NAME unreadable: {e}"),
                     ),
+                }
+            }
+            if attr.type_id == types::STANDARD_INFORMATION && !attr.non_resident {
+                has_si = true;
+            }
+        }
+        // $STANDARD_INFORMATION presence + timestamp sanity (base records only).
+        if n == base {
+            if !has_si {
+                rep.push(
+                    Severity::Error,
+                    "stdinfo.missing",
+                    format!("record {n} has no $STANDARD_INFORMATION attribute"),
+                );
+            } else if let Ok(Some(si)) = crate::stdinfo::StandardInfo::of_record(&rec) {
+                for raw in &fname_raws {
+                    if let Some(msg) = si.timestamp_issue(raw) {
+                        rep.push(
+                            Severity::Warn,
+                            "stdinfo.times",
+                            format!("record {n}: {msg}"),
+                        );
+                        break;
+                    }
                 }
             }
         }

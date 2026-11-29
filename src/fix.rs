@@ -509,13 +509,511 @@ fn deep_link_counts(vol: &NtfsVolume, plan: &mut FixPlan, scan: &VolumeScan) -> 
     Ok(())
 }
 
-/// Plan deep repairs (Phase C). Requires the volume to open read-only.
+/// Insert index entries for children that claim this directory but are
+/// missing from an *intact* tree, and replace entries whose key was
+/// corrupted (same target record, wrong name). Directories with structural
+/// damage are skipped (deep_lost_index_blocks handles those).
+fn deep_missing_entry_insert(
+    vol: &NtfsVolume,
+    plan: &mut FixPlan,
+    scan: &VolumeScan,
+    upcase: &crate::upcase::UpCase,
+) -> Result<()> {
+    let total = vol.mft_record_count();
+    for (dir, children) in &scan.children {
+        let (_, is_dir, in_use) = match scan.records.get(dir) {
+            Some(v) if v.1 && v.2 => *v,
+            _ => continue,
+        };
+        if !is_dir {
+            continue;
+        }
+        let base_rec = vol.read_record(*dir)?;
+        let mut records = vec![base_rec];
+        for num in crate::index::file_record_numbers(vol, &records[0]) {
+            if num != *dir && num < total {
+                if let Ok(r) = vol.read_record(num) {
+                    records.push(r);
+                }
+            }
+        }
+        let (root_attr, alloc_attr) = match crate::index::i30_of(&records) {
+            Ok(Some(p)) => p,
+            _ => continue,
+        };
+        let root_data = match records.iter().find_map(|r| r.resident_data(&root_attr).ok()) {
+            Some(d) => d,
+            None => continue,
+        };
+        let root = match crate::index::IndexRoot::parse(root_data) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if root.flags() & crate::index::IH_LARGE == 0 {
+            continue; // resident-root insert not supported (rare, needs record resize)
+        }
+        let alloc = match &alloc_attr {
+            Some(a) => a,
+            None => continue,
+        };
+        let block_size = root.index_block_size as usize;
+
+        // Full tree walk: collect leaves; bail on any structural error.
+        let mut leaves: Vec<(u64, u64, Vec<u8>)> = Vec::new(); // (vcn, disk_off, view)
+        let mut present_keys: std::collections::HashSet<(u64, Vec<u16>)> =
+            std::collections::HashSet::new();
+        let mut by_record: std::collections::HashMap<u64, (u64, usize, usize)> =
+            std::collections::HashMap::new(); // record -> (leaf idx, entry offset, entry len)
+        let mut queue: Vec<u64> = Vec::new();
+        for entry in root.entries() {
+            if let Ok(e) = entry {
+                if let Some(v) = e.child_vcn() {
+                    queue.push(v);
+                }
+                if !e.is_end() {
+                    if let Ok(f) = e.file_name() {
+                        present_keys.insert((e.record_number(), f.name_units.clone()));
+                    }
+                }
+            }
+        }
+        let mut visited = std::collections::HashSet::new();
+        let mut clean = true;
+        while let Some(vcn) = queue.pop() {
+            if !visited.insert(vcn) {
+                clean = false;
+                break;
+            }
+            let (view, disk_off) =
+                match crate::index::read_index_block(vol, alloc, vcn, block_size) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        clean = false;
+                        break;
+                    }
+                };
+            let mut internal = false;
+            for entry in crate::index::IndexBlockView::new(&view, disk_off).entries() {
+                let e = match entry {
+                    Ok(e) => e,
+                    Err(_) => {
+                        clean = false;
+                        break;
+                    }
+                };
+                if let Some(v) = e.child_vcn() {
+                    queue.push(v);
+                    internal = true;
+                }
+                if !e.is_end() {
+                    if let Ok(f) = e.file_name() {
+                        present_keys.insert((e.record_number(), f.name_units.clone()));
+                    }
+                }
+            }
+            if !internal && clean {
+                // leaf: index entries for replace-lookup
+                let leaf_idx = leaves.len();
+                for entry in crate::index::IndexBlockView::new(&view, disk_off).entries() {
+                    if let Ok(e) = entry {
+                        if !e.is_end() {
+                                by_record
+                                    .entry(e.record_number())
+                                    .or_insert((leaf_idx as u64, e.offset as usize, e.length() as usize));
+                        }
+                    }
+                }
+                leaves.push((vcn, disk_off, view));
+            }
+            if !clean {
+                break;
+            }
+        }
+        if !clean || leaves.is_empty() {
+            continue; // damaged tree: rebuild handles it, or we decline
+        }
+
+        // Mutable leaf views: apply planned modifications, write once each.
+        let mut leaf_views: Vec<Vec<u8>> = leaves
+            .iter()
+            .map(|(_, _, view)| view.clone())
+            .collect();
+
+        for child in children {
+            if present_keys.contains(&(child.record, child.fname.name_units.clone())) {
+                continue; // already present
+            }
+            let entry_bytes = build_dir_entry(
+                child.record | ((child.sequence as u64) << 48),
+                &child.key,
+            );
+            if let Some(&(leaf_idx, at, len)) = by_record.get(&child.record) {
+                // Corrupted key: replace the stale entry in place.
+                let view = &mut leaf_views[leaf_idx as usize];
+                if crate::index::remove_entry_in_block_view(view, at, len).is_err() {
+                    continue;
+                }
+                match insert_sorted_in_view(view, &entry_bytes, &child.fname.name_units, upcase) {
+                    Ok(()) => {}
+                    Err(_) => continue,
+                }
+            } else {
+                // Missing entry: descend to the bracketing leaf and insert.
+                let target = match find_bracket_leaf(&leaf_views, &child.fname.name_units, upcase)
+                {
+                    Some(i) => i,
+                    None => continue,
+                };
+                let view = &mut leaf_views[target];
+                if insert_sorted_in_view(view, &entry_bytes, &child.fname.name_units, upcase)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+        }
+
+        // Write back every modified leaf (USA transform, whole-block write).
+        for (i, (vcn, disk_off, _)) in leaves.iter().enumerate() {
+            let modified = leaf_views[i] != leaves[i].2;
+            if !modified {
+                continue;
+            }
+            let mut raw = leaf_views[i].clone();
+            if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
+                continue;
+            }
+            plan.actions.push(FixAction {
+                code: "insert-index-entry".into(),
+                description: format!(
+                    "directory {dir}: update index block VCN {vcn} with missing/corrected entries"
+                ),
+                writes: vec![PlannedWrite {
+                    offset: *disk_off,
+                    old: {
+                        let mut o = vec![0u8; block_size];
+                        let _ = vol.disk.read_exact_at(&mut o, *disk_off);
+                        o
+                    },
+                    new: raw,
+                    live_source: None,
+                }],
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Build one directory index entry (leaf, no child): mft_ref, length,
+/// key_length, flags=0, then the raw FILE_NAME key, 8-byte aligned.
+fn build_dir_entry(mft_ref: u64, key: &[u8]) -> Vec<u8> {
+    let len = (16 + key.len() + 7) & !7;
+    let mut e = vec![0u8; len];
+    e[0..8].copy_from_slice(&mft_ref.to_le_bytes());
+    e[8..10].copy_from_slice(&(len as u16).to_le_bytes());
+    e[10..12].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    e[16..16 + key.len()].copy_from_slice(key);
+    e
+}
+
+/// Insert an entry into a leaf view at the collation-correct position
+/// (before the first entry with a greater key, or before the end marker).
+fn insert_sorted_in_view(
+    view: &mut [u8],
+    entry: &[u8],
+    name: &[u16],
+    upcase: &crate::upcase::UpCase,
+) -> std::result::Result<(), String> {
+    let entries_offset = u32::from_le_bytes(view[24..28].try_into().unwrap()) as usize + 24;
+    let index_length = u32::from_le_bytes(view[28..32].try_into().unwrap()) as usize;
+    let end = 24 + index_length;
+    let mut insert_at = end;
+    let mut pos = entries_offset;
+    while pos + 16 <= end {
+        let len = u16::from_le_bytes(view[pos + 8..pos + 10].try_into().unwrap()) as usize;
+        if len < 16 {
+            return Err("malformed entry during insert".into());
+        }
+        let flags = u16::from_le_bytes(view[pos + 12..pos + 14].try_into().unwrap());
+        if flags & crate::index::IE_END != 0 {
+            insert_at = pos;
+            break;
+        }
+        let key_len = u16::from_le_bytes(view[pos + 10..pos + 12].try_into().unwrap()) as usize;
+        if pos + 16 + key_len <= view.len() {
+            if let Ok(f) =
+                crate::filename::FileNameAttr::parse(&view[pos + 16..pos + 16 + key_len])
+            {
+                if upcase.collate_names(name, &f.name_units) == std::cmp::Ordering::Less {
+                    insert_at = pos;
+                    break;
+                }
+            }
+        }
+        pos += len;
+    }
+    crate::index::insert_entry_in_block_view(view, insert_at, entry)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Choose the leaf whose key range brackets `name`: the leaf after which
+/// `name` sorts after the previous leaf's maximum. For typical trees this
+/// scans leaf first/last keys; ties fall to the first candidate.
+fn find_bracket_leaf(
+    leaves: &[Vec<u8>],
+    name: &[u16],
+    upcase: &crate::upcase::UpCase,
+) -> Option<usize> {
+    if leaves.is_empty() {
+        return None;
+    }
+    // Find the first leaf whose first key sorts greater than `name`; the
+    // bracketing leaf is the one before it (or the last leaf if none).
+    let mut chosen = leaves.len() - 1;
+    for (i, view) in leaves.iter().enumerate() {
+        let entries_offset = u32::from_le_bytes(view[24..28].try_into().unwrap()) as usize + 24;
+        let index_length = u32::from_le_bytes(view[28..32].try_into().unwrap()) as usize;
+        let end = 24 + index_length;
+        if entries_offset + 16 > end {
+            continue;
+        }
+        let key_len = u16::from_le_bytes(view[entries_offset + 10..entries_offset + 12].try_into().unwrap()) as usize;
+        if entries_offset + 16 + key_len <= view.len() {
+            if let Ok(f) = crate::filename::FileNameAttr::parse(
+                &view[entries_offset + 16..entries_offset + 16 + key_len],
+            ) {
+                if upcase.collate_names(name, &f.name_units) == std::cmp::Ordering::Less {
+                    chosen = i.saturating_sub(1);
+                    break;
+                }
+            }
+        }
+    }
+    Some(chosen)
+}
 pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
     let upcase = crate::upcase::UpCase::load(vol)?;
     let scan = scan_children(vol)?;
     deep_lost_index_blocks(vol, plan, &scan, &upcase)?;
     deep_orphan_entry_sync(vol, plan, &scan)?;
+    deep_missing_entry_insert(vol, plan, &scan, &upcase)?;
     deep_link_counts(vol, plan, &scan)?;
+    deep_si_timestamps(vol, plan, &scan)?;
+    deep_bitmap_repair(vol, plan)?;
+    deep_boot_checksum(vol, plan)?;
+    Ok(())
+}
+
+/// Fix the boot sector checksum (primary + backup): the 32-bit value at
+/// offset 0x52 must make the wrapping sum of all 128 u32 words zero.
+fn deep_boot_checksum(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
+    let raw = &vol.boot.raw;
+    let sum: u32 = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .fold(0u32, u32::wrapping_add);
+    if sum == 0 {
+        return Ok(()); // already valid
+    }
+    // Compute checksum over all bytes with the field zeroed; the needed
+    // value T = -S. The field sits UNALIGNED at 0x52 (inside words 20/21),
+    // so its bytes carry placement weights: byte 0x52 -> 2^16, 0x53 -> 2^24,
+    // 0x54 -> 2^0, 0x55 -> 2^8. Storing T's halves at those weights makes
+    // the plain 128-word sum exactly zero.
+    let mut zeroed = raw.clone();
+    zeroed[0x52..0x56].fill(0);
+    let s: u32 = zeroed
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .fold(0u32, u32::wrapping_add);
+    let t = s.wrapping_neg();
+    let checksum_bytes = [
+        ((t >> 16) & 0xFF) as u8,
+        ((t >> 24) & 0xFF) as u8,
+        (t & 0xFF) as u8,
+        ((t >> 8) & 0xFF) as u8,
+    ];
+
+    let primary_off = 0u64;
+    let backup_off = vol.disk.size.saturating_sub(512);
+    let mut writes = vec![PlannedWrite {
+        offset: primary_off + 0x52,
+        old: raw[0x52..0x56].to_vec(),
+        new: checksum_bytes.to_vec(),
+        live_source: None,
+    }];
+    let mut backup = vec![0u8; 512];
+    if vol.disk.read_exact_at(&mut backup, backup_off).is_ok()
+        && &backup[3..11] == b"NTFS    "
+    {
+        writes.push(PlannedWrite {
+            offset: backup_off + 0x52,
+            old: backup[0x52..0x56].to_vec(),
+            new: checksum_bytes.to_vec(),
+            live_source: None,
+        });
+    }
+    plan.actions.push(FixAction {
+        code: "fix-boot-checksum".into(),
+        description: format!(
+            "write valid boot sector checksum {t:#010x} at offset 0x52 (primary + backup)"
+        ),
+        writes,
+    });
+    Ok(())
+}
+
+/// Set-only $Bitmap repair: every cluster referenced by in-use files must be
+/// marked allocated. Never frees anything (reservations we cannot see, like
+/// the MFT zone, may legitimately be set). Refuses on any double-referenced
+/// or out-of-volume reference.
+fn deep_bitmap_repair(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
+    // Counting reference set (double references -> refuse).
+    let mut counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let total_clusters = vol.boot.total_clusters();
+    let total = vol.mft_record_count();
+    for n in 0..total {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !rec.is_in_use() {
+            continue;
+        }
+        for attr in rec.attributes().flatten() {
+            if let crate::attr::AttrData::NonResident { runlist, .. } = &attr.data {
+                for run in runlist {
+                    if let Some(lcn) = run.lcn {
+                        if lcn + run.length > total_clusters {
+                            println!("note: $Bitmap repair skipped (out-of-range reference in record {n})");
+                            return Ok(());
+                        }
+                        for c in lcn..lcn + run.length {
+                            *counts.entry(c).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if counts.values().any(|&c| c > 1) {
+        println!("note: $Bitmap repair skipped (double-referenced clusters present)");
+        return Ok(());
+    }
+
+    // Read the bitmap and compute corrected bytes.
+    let rec = vol.read_record(6)?;
+    let attr = match rec.find_attr(types::DATA)? {
+        Some(a) => a,
+        None => return Ok(()),
+    };
+    let blob = vol.read_attr_data_all(&attr)?;
+    let cluster_size = vol.bytes_per_cluster();
+    let mut new_blob = blob.clone();
+    let mut changed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for &c in counts.keys() {
+        let byte = (c / 8) as usize;
+        let bit = c % 8;
+        if byte < blob.len() && blob[byte] & (1 << bit) == 0 {
+            new_blob[byte] |= 1 << bit;
+            changed.insert(byte);
+        }
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    // Group consecutive changed bytes into writes, mapping blob offsets to
+    // disk offsets through the runlist.
+    let runlist = match &attr.data {
+        crate::attr::AttrData::NonResident { runlist, .. } => runlist.clone(),
+        _ => return Ok(()),
+    };
+    let mut writes = Vec::new();
+    let mut it = changed.iter().peekable();
+    while let Some(&start) = it.next() {
+        let mut end = start;
+        while let Some(&&next) = it.peek() {
+            if next == end + 1 {
+                end = next;
+                it.next();
+            } else {
+                break;
+            }
+        }
+        let vcn_start = start as u64 / cluster_size;
+        let vcn_end = end as u64 / cluster_size;
+        if vcn_start != vcn_end {
+            continue; // span across runs: handled per-run below is complex; skip
+        }
+        if let Some((Some(lcn), _)) = crate::runlist::vcn_to_lcn(&runlist, vcn_start) {
+            let disk_off = lcn * cluster_size + (start as u64 % cluster_size);
+            writes.push(PlannedWrite {
+                offset: disk_off,
+                old: blob[start..=end].to_vec(),
+                new: new_blob[start..=end].to_vec(),
+                live_source: None,
+            });
+        }
+    }
+    if writes.is_empty() {
+        return Ok(());
+    }
+    plan.actions.push(FixAction {
+        code: "repair-bitmap".into(),
+        description: format!(
+            "mark {} referenced-but-unallocated cluster bit(s) in $Bitmap (set-only; never frees)",
+            changed.len() * 8
+        ),
+        writes,
+    });
+    Ok(())
+}
+
+/// Sync $STANDARD_INFORMATION timestamps from $FILE_NAME when SI times are
+/// zero while the name carries real times (chkdsk parity).
+fn deep_si_timestamps(vol: &NtfsVolume, plan: &mut FixPlan, scan: &VolumeScan) -> Result<()> {
+    for children in scan.children.values() {
+        for child in children {
+            let rec = match vol.read_record(child.record) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let si_attr = match crate::stdinfo::si_attribute(&rec) {
+                Some(a) => a,
+                None => continue,
+            };
+            let si_raw = match rec.resident_data(&si_attr) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let si = match crate::stdinfo::StandardInfo::parse(si_raw) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if si.timestamp_issue(&child.key).is_none() {
+                continue;
+            }
+            let content_ofs = u16::from_le_bytes(
+                rec.raw[si_attr.offset + 20..si_attr.offset + 22].try_into().unwrap(),
+            ) as usize;
+            let synced = crate::stdinfo::sync_si_from_filename(si_raw, &child.key);
+            let rec_off = vol.record_offset(child.record)?;
+            plan.actions.push(FixAction {
+                code: "sync-si-times".into(),
+                description: format!(
+                    "record {}: copy $FILE_NAME timestamps into zeroed $STANDARD_INFORMATION",
+                    child.record
+                ),
+                writes: vec![PlannedWrite {
+                    offset: rec_off + (si_attr.offset + content_ofs) as u64,
+                    old: si_raw.to_vec(),
+                    new: synced,
+                    live_source: None,
+                }],
+            });
+        }
+    }
     Ok(())
 }
 

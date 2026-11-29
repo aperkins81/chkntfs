@@ -53,11 +53,16 @@ if echo "$out" | grep -q 'parent-notdir\|no-backref\|missing-entry'; then fail "
 ntfs-3g.probe --readwrite "$FIX/orphan.img" >/dev/null 2>&1 || fail "repaired volume not mountable"
 pass "orphan-repaired volume mountable"
 
-echo "== scenario 5: corrupted index entry key"
+echo "== scenario 5: corrupted index entry key (deep repair)"
 cp "$FIX/pop.img" "$FIX/key.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
 python3 tests/corrupt.py "$FIX/key.img" index-key
 out=$($BIN check "$FIX/key.img" --quiet || true)
 if echo "$out" | grep -q 'index\.'; then pass "index corruption detected"; else fail "index corruption not detected"; fi
+$BIN fix "$FIX/key.img" --yes --deep </dev/null >/dev/null || fail "deep fix failed"
+out=$($BIN check "$FIX/key.img" --quiet || true)
+if echo "$out" | grep -q 'index\.\|ordering'; then fail "corrupted key not repaired"; else pass "corrupted index key repaired in place"; fi
+ntfs-3g.probe --readwrite "$FIX/key.img" >/dev/null 2>&1 || fail "repaired volume not mountable"
+pass "key-repaired volume mountable"
 
 echo "== scenario 6: lost index block (deep reconstruction)"
 cp "$FIX/pop.img" "$FIX/lostblk.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
@@ -71,5 +76,20 @@ if echo "$out" | grep -q 'magic is not INDX\|missing-entry'; then fail "lost blo
 ntfs-3g.probe --readwrite "$FIX/lostblk.img" >/dev/null 2>&1 || fail "reconstructed volume not mountable"
 pass "reconstructed volume mountable"
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img"
+echo "== scenario 7: SI timestamps, bitmap leak, boot checksum (Tier 1)"
+cp "$FIX/pop.img" "$FIX/t1.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
+python3 tests/corrupt.py "$FIX/t1.img" si-time
+python3 tests/corrupt.py "$FIX/t1.img" bitmap-leak
+out=$($BIN check "$FIX/t1.img" --quiet || true)
+if echo "$out" | grep -q 'stdinfo.times'; then pass "zeroed SI timestamps detected"; else fail "SI timestamp issue not detected"; fi
+if echo "$out" | grep -q 'cluster.crosslinked'; then pass "bitmap leak detected"; else fail "bitmap leak not detected"; fi
+$BIN fix "$FIX/t1.img" --yes --deep </dev/null >/dev/null || fail "deep fix failed"
+out=$($BIN check "$FIX/t1.img" || true)
+if echo "$out" | grep -q 'stdinfo.times'; then fail "SI timestamps not repaired"; else pass "SI timestamps restored from \$FILE_NAME"; fi
+if echo "$out" | grep -q 'cluster.crosslinked'; then fail "bitmap not repaired"; else pass "bitmap allocation bit restored"; fi
+if echo "$out" | grep -q 'boot sector checksum invalid'; then fail "boot checksum not repaired"; else pass "boot checksum written valid"; fi
+ntfs-3g.probe --readwrite "$FIX/t1.img" >/dev/null 2>&1 || fail "repaired volume not mountable"
+pass "Tier-1 repaired volume mountable"
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img"
 echo "== all scenarios passed"

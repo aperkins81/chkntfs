@@ -582,6 +582,65 @@ fn check_order(
     *prev_key = Some(fname.clone());
 }
 
+/// Apply the USA transformation for writing a block to disk: save each
+/// sector's last two (current, i.e. real data) bytes into the USA and write
+/// the USN over them. Inverse of `mst::apply_usa_fixups`. Uses the block's
+/// own USA header (usa_ofs/usa_count at +4/+6) and existing USN.
+pub fn apply_usa_transform(block: &mut [u8], sector_size: u16) -> Result<()> {
+    let sector_size = usize::from(sector_size);
+    let usa_ofs = u16::from_le_bytes(block[4..6].try_into().unwrap()) as usize;
+    let usa_count = u16::from_le_bytes(block[6..8].try_into().unwrap()) as usize;
+    if usa_count < 1 || usa_ofs + 2 * usa_count > block.len() || block.len() % sector_size != 0
+    {
+        return Err(NtfsError::Parse("invalid USA header for transform".into()));
+    }
+    let usn = u16::from_le_bytes(block[usa_ofs..usa_ofs + 2].try_into().unwrap());
+    for i in 0..(usa_count - 1) {
+        let tail = i * sector_size + sector_size - 2;
+        let saved = u16::from_le_bytes(block[tail..tail + 2].try_into().unwrap());
+        block[usa_ofs + 2 * (i + 1)..usa_ofs + 2 * (i + 1) + 2].copy_from_slice(&saved.to_le_bytes());
+        block[tail..tail + 2].copy_from_slice(&usn.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Insert an entry into an INDX block's entries region (fixup-applied view).
+/// `insert_at` is the block-relative byte offset where the entry belongs;
+/// bytes shift right and index_length is updated. Returns the new end offset.
+pub fn insert_entry_in_block_view(block: &mut [u8], insert_at: usize, entry: &[u8]) -> Result<usize> {
+    let entries_offset = u32::from_le_bytes(block[24..28].try_into().unwrap()) as usize + 24;
+    let index_length = u32::from_le_bytes(block[28..32].try_into().unwrap()) as usize;
+    let allocated = u32::from_le_bytes(block[32..36].try_into().unwrap()) as usize;
+    let end = 24 + index_length;
+    if insert_at < entries_offset || insert_at > end {
+        return Err(NtfsError::Parse("insert position outside entries region".into()));
+    }
+    if index_length + entry.len() > allocated {
+        return Err(NtfsError::Parse("index block has no room for entry".into()));
+    }
+    // Shift the tail right.
+    block.copy_within(insert_at..end, insert_at + entry.len());
+    block[insert_at..insert_at + entry.len()].copy_from_slice(entry);
+    let new_index_length = index_length + entry.len();
+    block[28..32].copy_from_slice(&(new_index_length as u32).to_le_bytes());
+    Ok(24 + new_index_length)
+}
+
+/// Remove an entry from an INDX block's entries region (fixup-applied view):
+/// bytes shift left, index_length shrinks. The removed bytes are lost from
+/// the tail (caller re-serializes with USA transform).
+pub fn remove_entry_in_block_view(block: &mut [u8], at: usize, len: usize) -> Result<()> {
+    let index_length = u32::from_le_bytes(block[28..32].try_into().unwrap()) as usize;
+    let end = 24 + index_length;
+    if at + len > end {
+        return Err(NtfsError::Parse("entry to remove outside entries region".into()));
+    }
+    block.copy_within(at + len..end, at);
+    let new_index_length = index_length - len;
+    block[28..32].copy_from_slice(&(new_index_length as u32).to_le_bytes());
+    Ok(())
+}
+
 /// Build a complete INDX leaf block (Phase C: lost-block reconstruction).
 /// `entries` are (mft_ref, key_bytes) pairs, MUST already be sorted by
 /// COLLATION_FILE_NAME order. USA fixups are applied last so the block
