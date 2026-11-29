@@ -66,13 +66,11 @@ pub fn decode(data: &[u8]) -> Result<Vec<Run>> {
         }
         pos += off_size;
 
-        let is_sparse = off_size > 0 && delta == -1;
+        // Per the NTFS data-runs spec: an omitted offset field (offset size 0)
+        // means the run is unmapped/sparse — $BadClus/$BAD uses this encoding.
+        let is_sparse = (off_size > 0 && delta == -1) || off_size == 0;
         if !is_sparse {
-            lcn = if off_size == 0 {
-                lcn // no offset field: same LCN continues (unusual, but spec'd)
-            } else {
-                lcn + delta
-            };
+            lcn += delta;
         }
 
         let run_lcn = if is_sparse {

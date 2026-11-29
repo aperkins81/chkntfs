@@ -148,7 +148,8 @@ impl NtfsVolume {
                             break;
                         }
                         if let Some(lcn) = run.lcn {
-                            let src = lcn * cluster_size as u64;
+                            // Advance the source LCN within the run.
+                            let src = (lcn + (vcn - run.vcn)) * cluster_size as u64;
                             let dst = vcn as usize * cluster_size;
                             let n = cluster_size.min(out.len() - dst.min(out.len()));
                             if dst < out.len() {
