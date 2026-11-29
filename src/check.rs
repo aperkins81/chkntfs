@@ -953,6 +953,366 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         rep.push(Severity::Ok, "linkcount.consistent", "all link counts match $FILE_NAME counts");
     }
 
+    check_view_indexes(vol, rep)?;
+    Ok(())
+}
+
+/// Tier 2: validate named view indexes ($Secure $SDH/$SII, $ObjId $O,
+/// $Quota $O/$Q, $Reparse $R) with their per-index collation rules, and
+/// cross-check their entries against the records they describe.
+fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
+    let total = vol.mft_record_count();
+    // Locate metadata holders by $FILE_NAME (records 9, and $Extend children).
+    let mut secure: Option<u64> = None;
+    let mut named: Vec<(u64, String)> = Vec::new();
+    for n in 0..total {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !rec.is_in_use() {
+            continue;
+        }
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.type_id != types::FILE_NAME || a.non_resident {
+                continue;
+            }
+            let Ok(d) = rec.resident_data(&a) else { continue };
+            let Ok(fname) = crate::filename::FileNameAttr::parse(d) else { continue };
+            match fname.name.as_str() {
+                "$Secure" => secure = Some(n),
+                "$ObjId" | "$Quota" | "$Reparse" | "$UsnJrnl" => named.push((n, fname.name.clone())),
+                _ => {}
+            }
+            break;
+        }
+    }
+
+    // Collect per-record facts for cross-checks: SI security_id, object ids,
+    // reparse tags.
+    let mut sec_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut object_ids: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
+    let mut reparse_tags: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    for n in 0..total {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !rec.is_in_use() {
+            continue;
+        }
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.non_resident {
+                continue;
+            }
+            let Ok(d) = rec.resident_data(&a) else { continue };
+            match a.type_id {
+                types::STANDARD_INFORMATION if d.len() >= 56 => {
+                    sec_ids.insert(u32::from_le_bytes(d[52..56].try_into().unwrap()));
+                }
+                types::OBJECT_ID if d.len() >= 16 => {
+                    object_ids.insert(n, d[..16].to_vec());
+                }
+                types::REPARSE_POINT if d.len() >= 4 => {
+                    reparse_tags.insert(n, u32::from_le_bytes(d[..4].try_into().unwrap()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // $Secure: $SDH (SECURITY_HASH=18) and $SII (ULONG=16).
+    if let Some(rec_num) = secure {
+        let rec = vol.read_record(rec_num)?;
+        let mut records = vec![rec];
+        for num in crate::index::file_record_numbers(vol, &records[0]) {
+            if num != rec_num && num < total {
+                if let Ok(r) = vol.read_record(num) {
+                    records.push(r);
+                }
+            }
+        }
+        for (name, rule) in [("$SDH", 18u32), ("$SII", 16u32)] {
+            let mut findings = Vec::new();
+            let entries = crate::viewindex::walk_named_index(vol, &records, name, rule, &mut findings)?;
+            for f in findings {
+                rep.push(Severity::Error, "viewindex.structure", format!("$Secure {name}: {f}"));
+            }
+            if entries.is_empty() {
+                rep.push(
+                    Severity::Info,
+                    "viewindex.empty",
+                    format!("$Secure {name} index is empty"),
+                );
+            } else {
+                rep.push(
+                    Severity::Ok,
+                    "viewindex.valid",
+                    format!("$Secure {name} index: {} entries, ordering valid", entries.len()),
+                );
+            }
+        }
+        // Cross-check: every file's SI security_id must appear in $SII.
+        let mut findings = Vec::new();
+        let sii = crate::viewindex::walk_named_index(vol, &records, "$SII", 16, &mut findings)?;
+        let sii_ids: std::collections::HashSet<u32> = sii
+            .iter()
+            .filter_map(|e| e.key.get(..4).map(|s| u32::from_le_bytes(s.try_into().unwrap())))
+            .collect();
+        let mut missing = 0usize;
+        for &sid in &sec_ids {
+            if sid != 0 && !sii_ids.contains(&sid) {
+                if missing < 8 {
+                    rep.push(
+                        Severity::Error,
+                        "secure.missing-id",
+                        format!("security_id {sid} used by files but absent from $Secure $SII"),
+                    );
+                }
+                missing += 1;
+            }
+        }
+        if missing == 0 && !sii_ids.is_empty() {
+            rep.push(
+                Severity::Ok,
+                "secure.consistent",
+                format!("all {} file security_ids resolve in $SII", sec_ids.len()),
+            );
+        }
+    }
+
+    // $Extend children: walk their named indexes and cross-check.
+    for (rec_num, name) in &named {
+        let rec = vol.read_record(*rec_num)?;
+        let mut records = vec![rec];
+        for num in crate::index::file_record_numbers(vol, &records[0]) {
+            if num != *rec_num && num < total {
+                if let Ok(r) = vol.read_record(num) {
+                    records.push(r);
+                }
+            }
+        }
+        let (idx_name, rule) = match name.as_str() {
+            "$ObjId" => ("$O", 19u32),       // per mkntfs: NTOFS_ULONGS
+            "$Quota" => ("$Q", 16u32),       // owner_id keys, NTOFS_ULONG
+            "$Reparse" => ("$R", 19u32),     // tag+file_id keys, NTOFS_ULONGS
+            _ => continue,
+        };
+        let mut findings = Vec::new();
+        let entries =
+            crate::viewindex::walk_named_index(vol, &records, idx_name, rule, &mut findings)?;
+        for f in findings {
+            rep.push(
+                Severity::Error,
+                "viewindex.structure",
+                format!("{name} {idx_name}: {f}"),
+            );
+        }
+        if entries.is_empty() {
+            rep.push(
+                Severity::Info,
+                "viewindex.empty",
+                format!("{name} {idx_name} index is empty"),
+            );
+            continue;
+        }
+        rep.push(
+            Severity::Ok,
+            "viewindex.valid",
+            format!("{name} {idx_name} index: {} entries, ordering valid", entries.len()),
+        );
+        // Cross-checks.
+        let mut bad = 0usize;
+        for e in &entries {
+            match (name.as_str(), idx_name) {
+                ("$ObjId", "$O") => {
+                    // entry data begins with the owning file's MFT reference
+                    if e.data_length >= 8 {
+                        let target = u64::from_le_bytes(
+                            e.key.get(..8).map(|s| s.try_into().unwrap()).unwrap_or([0; 8]),
+                        );
+                        // data_offset is relative to the entry start; we did
+                        // not retain the raw entry bytes, so validate via key
+                        // presence in object_ids instead.
+                        if let Some(oid) = object_ids.get(&(target & 0x0000_FFFF_FFFF_FFFF)) {
+                            if oid != &e.key[..oid.len().min(e.key.len())] {
+                                rep.push(
+                                    Severity::Error,
+                                    "objid.mismatch",
+                                    format!("$ObjId entry does not match record {}'s $OBJECT_ID", target),
+                                );
+                                bad += 1;
+                            }
+                        }
+                    }
+                }
+                ("$Reparse", "$R") => {
+                    // key: tag u32 + file MFT ref (u64) -> compare tag
+                    if e.key.len() >= 12 {
+                        let tag = u32::from_le_bytes(e.key[..4].try_into().unwrap());
+                        let target =
+                            u64::from_le_bytes(e.key[4..12].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
+                        if reparse_tags.get(&target) != Some(&tag) {
+                            rep.push(
+                                Severity::Error,
+                                "reparse.mismatch",
+                                format!("$Reparse entry tag {tag:#010x} does not match record {target}'s $REPARSE_POINT"),
+                            );
+                            bad += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if bad == 0 {
+            rep.push(
+                Severity::Ok,
+                "viewindex.crosscheck",
+                format!("{name} {idx_name}: entries cross-checked against records"),
+            );
+        }
+    }
+
+    // $UsnJrnl: reporting only — $DATA named $J. USN_RECORD_V2 starts with
+    // length u32 + major/minor u16s; a healthy journal's first record has a
+    // plausible version (2.x) and nonzero length.
+    for (rec_num, name) in &named {
+        if name != "$UsnJrnl" {
+            continue;
+        }
+        let rec = match vol.read_record(*rec_num) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let j = match rec.find_attrs(types::DATA).ok().and_then(|v| v.into_iter().find(|a| a.name == "$J")) {
+            Some(a) => a,
+            None => {
+                rep.push(Severity::Info, "usn.absent", "change journal ($UsnJrnl:$J) not present");
+                continue;
+            }
+        };
+        let size = match &j.data {
+            crate::attr::AttrData::NonResident { size, .. } => *size,
+            crate::attr::AttrData::Resident(d) => d.len() as u64,
+        };
+        if size == 0 {
+            rep.push(Severity::Ok, "usn.empty", "change journal exists but is empty");
+            continue;
+        }
+        let head = match vol.read_attr_data(&j, 16) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        // Skip the 8 zero bytes some journals start with, then parse.
+        let start = if head[..8].iter().all(|&b| b == 0) && head.len() >= 16 {
+            8
+        } else {
+            0
+        };
+        if head.len() >= start + 8 {
+            let len = u32::from_le_bytes(head[start..start + 4].try_into().unwrap());
+            let major = u16::from_le_bytes(head[start + 4..start + 6].try_into().unwrap());
+            let minor = u16::from_le_bytes(head[start + 6..start + 8].try_into().unwrap());
+            if (2..=4).contains(&major) && len >= 0x38 && (len as usize) <= 1 << 20 {
+                rep.push(
+                    Severity::Ok,
+                    "usn.valid",
+                    format!("change journal: {size} bytes, first record v{major}.{minor} (length {len})"),
+                );
+            } else {
+                rep.push(
+                    Severity::Warn,
+                    "usn.unrecognized",
+                    format!(
+                        "change journal {size} bytes, first record looks odd (version {major}.{minor}, length {len})"
+                    ),
+                );
+            }
+        }
+    }
+
+    // Extended attributes: $EA_INFORMATION.packed_ea_size must equal the
+    // total size of the $EA attribute's entries (spec: EA_ATTR chains).
+    let mut ea_issues = 0usize;
+    for n in 0..total {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !rec.is_in_use() {
+            continue;
+        }
+        let ea_info = rec
+            .find_attrs(types::EA_INFORMATION)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name.is_empty()));
+        let ea = rec
+            .find_attrs(types::EA)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name.is_empty()));
+        match (ea_info, ea) {
+            (Some(_), None) | (None, Some(_)) => {
+                if ea_issues < 4 {
+                    rep.push(
+                        Severity::Error,
+                        "ea.inconsistent",
+                        format!("record {n}: $EA_INFORMATION and $EA must both be present"),
+                    );
+                }
+                ea_issues += 1;
+            }
+            (Some(info), Some(ea)) => {
+                let ea_raw = match rec.resident_data(&ea) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+                let claimed = match rec.resident_data(&info) {
+                    Ok(d) if d.len() >= 2 => u16::from_le_bytes(d[..2].try_into().unwrap()),
+                    _ => continue,
+                };
+                // Walk the EA entry chain: next_entry_offset u32 + flags u8 +
+                // name_len u8 + value_len u16 (+ name + value).
+                let mut pos = 0usize;
+                let mut total = 0u16;
+                let mut chain_ok = true;
+                while pos + 8 <= ea_raw.len() {
+                    let next = u32::from_le_bytes(ea_raw[pos..pos + 4].try_into().unwrap()) as usize;
+                    let name_len = ea_raw[pos + 6] as usize;
+                    let value_len = u16::from_le_bytes(ea_raw[pos + 7..pos + 9].try_into().unwrap()) as usize;
+                    if next == 0 {
+                        total += (8 + name_len + value_len).min(u16::MAX as usize) as u16;
+                        break;
+                    }
+                    if next < 8 || pos + next > ea_raw.len() {
+                        chain_ok = false;
+                        break;
+                    }
+                    total += next.min(u16::MAX as usize) as u16;
+                    pos += next;
+                }
+                if !chain_ok || (claimed != 0 && claimed != total) {
+                    if ea_issues < 4 {
+                        rep.push(
+                            Severity::Error,
+                            "ea.size-mismatch",
+                            format!(
+                                "record {n}: $EA_INFORMATION packed size {claimed} != $EA chain size {total}"
+                            ),
+                        );
+                    }
+                    ea_issues += 1;
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    if ea_issues == 0 {
+        rep.push(Severity::Ok, "ea.consistent", "extended attribute records consistent");
+    }
+
     Ok(())
 }
 

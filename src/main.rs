@@ -13,6 +13,7 @@ mod mst;
 mod runlist;
 mod stdinfo;
 mod upcase;
+mod viewindex;
 mod volume;
 
 use anyhow::Result;
