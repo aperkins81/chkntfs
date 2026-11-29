@@ -1273,33 +1273,46 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                     Ok(d) if d.len() >= 2 => u16::from_le_bytes(d[..2].try_into().unwrap()),
                     _ => continue,
                 };
-                // Walk the EA entry chain: next_entry_offset u32 + flags u8 +
-                // name_len u8 + value_len u16 (+ name + value).
+                // Walk the EA chain with libntfs-3g semantics (ea.c
+                // ntfs_ea_inconsistent): entries advance by a 4-aligned
+                // next_entry_offset to the exact end of the buffer; the name
+                // is NUL-terminated; packed size sums 5 + name + value.
                 let mut pos = 0usize;
-                let mut total = 0u16;
+                let mut total = 0u32;
                 let mut chain_ok = true;
-                while pos + 8 <= ea_raw.len() {
-                    let next = u32::from_le_bytes(ea_raw[pos..pos + 4].try_into().unwrap()) as usize;
-                    let name_len = ea_raw[pos + 6] as usize;
-                    let value_len = u16::from_le_bytes(ea_raw[pos + 7..pos + 9].try_into().unwrap()) as usize;
-                    if next == 0 {
-                        total += (8 + name_len + value_len).min(u16::MAX as usize) as u16;
-                        break;
-                    }
-                    if next < 8 || pos + next > ea_raw.len() {
+                while pos < ea_raw.len() {
+                    if pos + 8 > ea_raw.len() {
                         chain_ok = false;
                         break;
                     }
-                    total += next.min(u16::MAX as usize) as u16;
-                    pos += next;
+                    let next = u32::from_le_bytes(ea_raw[pos..pos + 4].try_into().unwrap()) as usize;
+                    let name_len = ea_raw[pos + 5] as usize;
+                    let value_len =
+                        u16::from_le_bytes(ea_raw[pos + 6..pos + 8].try_into().unwrap()) as usize;
+                    let nextoffs = pos + next;
+                    let content_end = pos + 8 + name_len + 1 + value_len;
+                    let ok = next > 0
+                        && nextoffs <= ea_raw.len()
+                        && nextoffs % 4 == 0
+                        && name_len > 0
+                        && content_end <= nextoffs
+                        && content_end + 3 >= nextoffs
+                        && ea_raw.get(pos + 8 + name_len) == Some(&0);
+                    if !ok {
+                        chain_ok = false;
+                        break;
+                    }
+                    total += 5 + name_len as u32 + value_len as u32;
+                    pos = nextoffs;
                 }
-                if !chain_ok || (claimed != 0 && claimed != total) {
+                if !chain_ok || claimed != total as u16 {
                     if ea_issues < 4 {
                         rep.push(
                             Severity::Error,
                             "ea.size-mismatch",
                             format!(
-                                "record {n}: $EA_INFORMATION packed size {claimed} != $EA chain size {total}"
+                                "record {n}: $EA chain {} but $EA_INFORMATION packed size is {claimed}",
+                                if chain_ok { format!("packs to {total}") } else { "is malformed".into() }
                             ),
                         );
                     }
