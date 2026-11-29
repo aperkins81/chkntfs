@@ -954,6 +954,95 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
     }
 
     check_view_indexes(vol, rep)?;
+    check_compressed_data(vol, rep)?;
+    Ok(())
+}
+
+/// Tier 3: verify compressed file data — every compression unit of every
+/// compressed attribute must classify (sparse / stored / compressed) and,
+/// when compressed, decompress cleanly. Bounded to the first 64 units per
+/// file so a check stays fast on huge archives.
+fn check_compressed_data(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
+    let total = vol.mft_record_count();
+    let mut checked = 0usize;
+    let mut errors = 0usize;
+    let max_units_per_file = 64usize;
+    for n in 0..total {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !rec.is_in_use() {
+            continue;
+        }
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            let crate::attr::AttrData::NonResident {
+                runlist,
+                initialized,
+                compression_unit,
+                ..
+            } = &a.data
+            else {
+                continue;
+            };
+            if *compression_unit == 0 {
+                continue; // not a compressed stream
+            }
+            let unit_bytes = crate::compress::unit_size_bytes(vol.bytes_per_cluster(), *compression_unit) as usize;
+            if unit_bytes == 0 {
+                continue;
+            }
+            let unit_clusters = (unit_bytes as u64 / vol.bytes_per_cluster()).max(1);
+            let init_bytes = *initialized;
+            if init_bytes == 0 {
+                continue;
+            }
+            let mut unit_vcn = 0u64;
+            let mut units_done = 0usize;
+            while unit_vcn * vol.bytes_per_cluster() < init_bytes
+                && units_done < max_units_per_file
+            {
+                let out_start = unit_vcn * vol.bytes_per_cluster();
+                let expected = unit_bytes.min((init_bytes - out_start) as usize);
+                match crate::compress::verify_unit(
+                    vol,
+                    runlist,
+                    unit_vcn,
+                    unit_clusters,
+                    unit_bytes,
+                    expected,
+                ) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        if errors < 8 {
+                            rep.push(
+                                Severity::Error,
+                                "compress.bad-unit",
+                                format!(
+                                    "record {n} attribute {} unit at VCN {unit_vcn}: {e}",
+                                    a.type_name()
+                                ),
+                            );
+                        }
+                        errors += 1;
+                    }
+                }
+                checked += 1;
+                unit_vcn += unit_clusters;
+                units_done += 1;
+            }
+        }
+    }
+    if errors == 0 && checked > 0 {
+        rep.push(
+            Severity::Ok,
+            "compress.consistent",
+            format!("{checked} compression unit(s) decoded successfully"),
+        );
+    } else if checked == 0 {
+        // No compressed streams on this volume: nothing to say.
+    }
     Ok(())
 }
 

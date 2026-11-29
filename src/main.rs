@@ -2,6 +2,7 @@ mod attr;
 mod attrdef;
 mod boot;
 mod check;
+mod compress;
 mod disk;
 mod error;
 mod filename;
