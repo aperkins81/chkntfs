@@ -97,6 +97,13 @@ fn plan_clear_dirty(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
             wanted: "$VOLUME_INFORMATION",
             record: MFT_VOLUME,
         })?;
+    if attr.non_resident {
+        // libntfs's ntfs_volume_write_flags() refuses non-resident
+        // $VOLUME_INFORMATION (volume.c); mirror that refusal here.
+        return Err(crate::error::NtfsError::Parse(
+            "$VOLUME_INFORMATION must be resident; refusing to patch flags".into(),
+        ));
+    }
     let content_ofs = u16::from_le_bytes(
         rec.raw[attr.offset + 20..attr.offset + 22].try_into().unwrap(),
     ) as usize;
