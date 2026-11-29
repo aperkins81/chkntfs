@@ -3,6 +3,7 @@ mod boot;
 mod check;
 mod disk;
 mod error;
+mod fix;
 mod mft;
 mod runlist;
 mod volume;
@@ -40,12 +41,15 @@ enum Cmd {
     /// Repair problems found on the volume
     Fix {
         device: PathBuf,
-        /// Show what would be fixed without writing
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        dry_run: bool,
-        /// Actually write repairs (requires confirmation otherwise)
+        /// Actually write repairs (without this, chkntfs only plans them)
         #[arg(long)]
         yes: bool,
+        /// Apply repairs even if other structural errors remain (dangerous)
+        #[arg(long)]
+        force: bool,
+        /// Do not write anything even if combined with --yes
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -56,9 +60,10 @@ fn main() -> Result<()> {
         Cmd::Check { device, quiet, json } => cmd_check(&device, quiet, json),
         Cmd::Fix {
             device,
-            dry_run,
             yes,
-        } => cmd_fix(&device, dry_run, yes),
+            force,
+            dry_run,
+        } => cmd_fix(&device, yes, force, dry_run),
     }
 }
 
@@ -121,7 +126,72 @@ fn cmd_check(path: &std::path::Path, quiet: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_fix(path: &std::path::Path, dry_run: bool, yes: bool) -> Result<()> {
-    let _ = (path, dry_run, yes);
-    anyhow::bail!("fix is not implemented yet (milestone M3)")
+fn cmd_fix(path: &std::path::Path, yes: bool, force: bool, dry_run: bool) -> Result<()> {
+    let vol = match NtfsVolume::open(path) {
+        Ok(v) => v,
+        Err(crate::error::NtfsError::BadOem { .. } | crate::error::NtfsError::BadBootSig { .. }) => {
+            println!("primary boot sector is not a valid NTFS boot sector; attempting backup recovery");
+            fix::repair_boot_from_backup(path, !yes)?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    // Pre-fix check: never clear the dirty flag over other real errors.
+    let report = check::run_check(&vol)?;
+    let other_errors: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == check::Severity::Error && f.code != "volume.dirty")
+        .collect();
+    if !other_errors.is_empty() && !force {
+        println!("refusing to fix: the volume has structural errors a dirty-flag clear cannot repair:");
+        for e in &other_errors {
+            println!("  [{}] {}", e.code, e.message);
+        }
+        println!(
+            "\nThese require Windows chkdsk (or attach the disk to a Windows machine).\n\
+             Re-run with --force to apply only the safe structural fixes anyway."
+        );
+        std::process::exit(2);
+    }
+
+    let plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
+    fix::print_plan(&plan, true);
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let apply = yes && !dry_run;
+    if !apply {
+        println!("\ndry-run: nothing written (pass --yes to apply)");
+        return Ok(());
+    }
+
+    // Confirm interactively if attached to a terminal.
+    if std::io::IsTerminal::is_terminal(&mut std::io::stdin()) {
+        use std::io::Write;
+        print!("apply these repairs to {}? [y/N] ", vol.disk.path.display());
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !line.trim().eq_ignore_ascii_case("y") {
+            println!("aborted");
+            return Ok(());
+        }
+    }
+
+    let vol_rw = NtfsVolume::open_rw(path)?;
+    let written = fix::apply_plan(&vol_rw, &plan)?;
+    println!("wrote {} bytes", written);
+    let vol = NtfsVolume::open(path)?;
+    fix::verify(&vol)?;
+    if !report_verify_clean(&vol)? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn report_verify_clean(vol: &NtfsVolume) -> Result<bool> {
+    let rep = check::run_check(vol)?;
+    Ok(!rep.has_errors)
 }

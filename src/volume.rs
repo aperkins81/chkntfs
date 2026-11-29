@@ -32,7 +32,15 @@ pub struct NtfsVolume {
 impl NtfsVolume {
     /// Open read-only and parse the boot sector + $MFT layout.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let disk = Disk::open_ro(path)?;
+        Self::with_disk(Disk::open_ro(path)?)
+    }
+
+    /// Open read-write (fix mode only).
+    pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
+        Self::with_disk(Disk::open_rw(path)?)
+    }
+
+    fn with_disk(disk: Disk) -> Result<Self> {
         let mut boot_raw = vec![0u8; 512];
         disk.read_exact_at(&mut boot_raw, 0)?;
         let boot = BootSector::parse(boot_raw)?;
