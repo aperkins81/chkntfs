@@ -75,6 +75,59 @@ def main():
             print("primary boot sector destroyed")
             return
 
+        elif mode == "parent-ref":
+            # Flip the first user file's $FILE_NAME parent to record 0 ($MFT),
+            # which is not a directory: creates an orphan + missing-entry pair.
+            for n in range(16, 2048):
+                f.seek(rec0_off + n * rec_size)
+                rec = bytearray(f.read(rec_size))
+                if rec[0:4] != b"FILE" or not (rec[22] & 0x01):
+                    continue
+                off = u16(rec, 20)
+                while off + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, off)[0]
+                    ln = struct.unpack_from("<I", rec, off + 4)[0]
+                    if t in (0xFFFFFFFF, 0):
+                        break
+                    if t == 0x30:  # $FILE_NAME
+                        coff = u16(rec, off + 20)
+                        # parent ref at off+coff, low 48 bits: set to record 0
+                        struct.pack_into("<Q", rec, off + coff, 0x0000)
+                        f.seek(rec0_off + n * rec_size)
+                        f.write(rec)
+                        print(f"record {n}: $FILE_NAME parent flipped to record 0 (orphan)")
+                        return
+                    off += ln
+            raise SystemExit("no $FILE_NAME found to corrupt")
+
+        elif mode == "index-key":
+            # Corrupt a name byte in the first real (non-END) index entry
+            # key of the first INDX block found after the MFT.
+            f.seek(0)
+            img = bytearray(f.read())
+            pos = img.find(b"INDX", rec0_off + 16 * rec_size)  # after MFT records
+            if pos < 0:
+                raise SystemExit("no INDX block found")
+            entries_off = struct.unpack_from("<I", img, pos + 24)[0]
+            # entries_offset is counted from the INDEX_HEADER (block+24)
+            entry = pos + 24 + entries_off
+            while entry + 16 <= len(img):
+                ln = struct.unpack_from("<H", img, entry + 8)[0]
+                key_len = struct.unpack_from("<H", img, entry + 10)[0]
+                flags = struct.unpack_from("<H", img, entry + 12)[0]
+                if ln < 0x10:
+                    raise SystemExit("malformed index entry while walking")
+                if not (flags & 0x0002) and key_len >= 0x44:
+                    # name is at key (entry+16) + 0x42; flip one byte in the
+                    # sector body (never a USA tail at these offsets)
+                    img[entry + 16 + 0x42] ^= 0xFF
+                    f.seek(0)
+                    f.write(img)
+                    print(f"INDX block at byte {pos}: entry at {entry} key name corrupted")
+                    return
+                entry += ln
+            raise SystemExit("no index entry with a FILE_NAME key found")
+
         raise SystemExit(f"unknown mode {mode}")
 
 if __name__ == "__main__":

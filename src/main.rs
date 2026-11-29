@@ -1,11 +1,17 @@
 mod attr;
+mod attrdef;
 mod boot;
 mod check;
 mod disk;
 mod error;
+mod filename;
 mod fix;
+mod index;
+mod logfile;
 mod mft;
+mod mst;
 mod runlist;
+mod upcase;
 mod volume;
 
 use anyhow::Result;
@@ -105,7 +111,7 @@ fn cmd_check(path: &std::path::Path, quiet: bool, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         for f in &report.findings {
-            if quiet && f.severity < check::Severity::Warn {
+            if quiet && f.severity > check::Severity::Warn {
                 continue;
             }
             println!("[{:7}] {}: {}", f.severity.label(), f.code, f.message);

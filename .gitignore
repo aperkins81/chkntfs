@@ -1,3 +1,4 @@
 /target
 tests/fixtures/*.img
 tests/fixtures/base.img
+tests/fixtures/pop.img

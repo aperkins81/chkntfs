@@ -79,11 +79,62 @@ pub fn run_check(vol: &NtfsVolume) -> Result<CheckReport> {
     check_mft_mirror(vol, &mut rep)?;
     check_logfile(vol, &mut rep)?;
     check_mft_scan(vol, &mut rep)?;
+    check_deep(vol, &mut rep)?;
     Ok(rep)
 }
 
-/// Boot sector sanity + primary/backup comparison.
+/// Boot sector sanity + primary/backup comparison + spec hardening
+/// (reserved fields must be zero; the 32-bit checksum at 0x52 must make the
+/// sum of all 512-byte words equal zero — spec: bootsect.c).
 fn check_boot(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
+    // Reserved-field validation (layout.h NTFS_BOOT_SECTOR).
+    let raw = &vol.boot.raw;
+    let le16 = |o: usize| u16::from_le_bytes(raw[o..o + 2].try_into().unwrap());
+    let le32 = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let mut reserved_issues = Vec::new();
+    if le16(0x0E) != 0 {
+        reserved_issues.push(format!("reserved sectors {:#06x} != 0", le16(0x0E)));
+    }
+    if raw[0x10..0x15].iter().any(|&x| x != 0) {
+        reserved_issues.push("bytes 0x10..0x15 not zero".into());
+    }
+    if le16(0x16) != 0 {
+        reserved_issues.push(format!("unused u16 at 0x16 is {:#06x}", le16(0x16)));
+    }
+    if le32(0x20) != 0 {
+        reserved_issues.push(format!("unused u32 at 0x20 is {:#010x}", le32(0x20)));
+    }
+    if reserved_issues.is_empty() {
+        rep.push(Severity::Ok, "boot.reserved", "boot sector reserved fields are clean");
+    } else {
+        rep.push(
+            Severity::Warn,
+            "boot.reserved",
+            format!("boot sector reserved fields violate spec: {}", reserved_issues.join("; ")),
+        );
+    }
+
+    // Checksum: sum of all 128 u32 words must be 0 (checksum included),
+    // computed modulo 2^32 — wraparound is the mechanism, not an error.
+    let sum: u32 = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .fold(0u32, u32::wrapping_add);
+    if sum == 0 {
+        rep.push(Severity::Ok, "boot.checksum", "boot sector checksum valid");
+    } else {
+        // Linux does not validate this checksum (libntfs bootsect.c) and
+        // mkntfs never writes one; Windows chkdsk does validate it.
+        rep.push(
+            Severity::Warn,
+            "boot.checksum",
+            format!(
+                "boot sector checksum invalid (word sum {sum:#010x}); \
+                 common on mkntfs-formatted volumes, Windows chkdsk verifies this field"
+            ),
+        );
+    }
+
     // Per the NTFS layout, the backup boot sector is the last sector of the
     // *device*. Some formatters (mkntfs) reserve the final sector so the
     // volume's total_sectors is one less than the device holds — check both
@@ -222,55 +273,41 @@ fn check_mft_mirror(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
     Ok(())
 }
 
-/// $LogFile basic sanity: size and page magic.
+/// $LogFile classification via real restart-page parsing (spec: logfile.h).
 fn check_logfile(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
-    let rec = match vol.read_record(2) {
-        Ok(r) => r,
+    match crate::logfile::inspect(vol) {
+        Ok(info) => match info.state {
+            crate::logfile::JournalState::Cleared => rep.push(
+                Severity::Ok,
+                "logfile.cleared",
+                format!("$LogFile size {} bytes: {}", info.size, info.details),
+            ),
+            crate::logfile::JournalState::Clean => rep.push(
+                Severity::Ok,
+                "logfile.clean",
+                format!(
+                    "$LogFile size {} bytes, restart v{}.{}, {} log clients: no pending transactions",
+                    info.size, info.version.0, info.version.1, info.log_clients
+                ),
+            ),
+            crate::logfile::JournalState::HasPendingRecords => rep.push(
+                Severity::Error,
+                "logfile.pending",
+                format!(
+                    "$LogFile size {} bytes holds restart state with {} log client(s): \
+                     transactions may be pending; full replay needs Windows chkdsk",
+                    info.size, info.log_clients
+                ),
+            ),
+            crate::logfile::JournalState::Unrecognized => rep.push(
+                Severity::Warn,
+                "logfile.unrecognized",
+                format!("$LogFile size {} bytes: {}", info.size, info.details),
+            ),
+        },
         Err(e) => {
-            rep.push(Severity::Error, "logfile.unreadable", format!("$LogFile record unreadable: {e}"));
-            return Ok(());
+            rep.push(Severity::Error, "logfile.unreadable", format!("$LogFile unreadable: {e}"));
         }
-    };
-    let data = match rec.find_attr(types::DATA)? {
-        Some(d) => d,
-        None => {
-            rep.push(Severity::Error, "logfile.missing", "$LogFile has no $DATA attribute");
-            return Ok(());
-        }
-    };
-    let size = match &data.data {
-        AttrData::NonResident { size, .. } => *size,
-        AttrData::Resident(d) => d.len() as u64,
-    };
-    if size == 0 {
-        rep.push(Severity::Error, "logfile.empty", "$LogFile is empty (expected >= 2 pages)");
-        return Ok(());
-    }
-    let head = vol.read_attr_data(&data, 16)?;
-    if head.starts_with(b"RCRD") || head.starts_with(b"RSTR") {
-        rep.push(
-            Severity::Ok,
-            "logfile.magic",
-            format!("$LogFile size {size} bytes, page magic valid"),
-        );
-    } else if head.iter().all(|&b| b == 0xFF) {
-        rep.push(
-            Severity::Ok,
-            "logfile.cleared",
-            format!("$LogFile size {size} bytes, cleared (all 0xFF, no transactions pending)"),
-        );
-    } else if head.iter().all(|&b| b == 0x00) {
-        rep.push(
-            Severity::Ok,
-            "logfile.cleared",
-            format!("$LogFile size {size} bytes, zeroed (no transactions pending)"),
-        );
-    } else {
-        rep.push(
-            Severity::Warn,
-            "logfile.magic",
-            format!("$LogFile size {size} bytes, first page magic unrecognized ({head:?})"),
-        );
     }
     Ok(())
 }
@@ -543,6 +580,313 @@ fn check_cluster_accounting(
     }
 
     let _ = MFT_VOLUME; // record numbers used in messages elsewhere
+    Ok(())
+}
+
+/// Phase A+B deep checks: $UpCase, $AttrDef conformance, parent-reference
+/// validation (orphans), directory index tree walks, and cross-checks.
+fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
+    // A1: $UpCase
+    let upcase = match crate::upcase::UpCase::load(vol) {
+        Ok(u) => u,
+        Err(e) => {
+            rep.push(Severity::Error, "upcase.unreadable", format!("$UpCase unreadable: {e}"));
+            return Ok(());
+        }
+    };
+    rep.push(
+        Severity::Ok,
+        "upcase.loaded",
+        format!("$UpCase collation table loaded ({} code units)", upcase.table.len()),
+    );
+
+    // A2: $AttrDef
+    let defs = match crate::attrdef::load(vol) {
+        Ok(d) => d,
+        Err(e) => {
+            rep.push(Severity::Error, "attrdef.unreadable", format!("$AttrDef unreadable: {e}"));
+            Vec::new()
+        }
+    };
+    if !defs.is_empty() {
+        rep.push(
+            Severity::Ok,
+            "attrdef.loaded",
+            format!("$AttrDef loaded ({} definitions)", defs.len()),
+        );
+    }
+
+    // Pass 1: collect record info + attribute conformance.
+    #[derive(Debug, Default)]
+    struct RecInfo {
+        is_dir: bool,
+        in_use: bool,
+        sequence: u16,
+        link_count: u16,
+        names: Vec<crate::filename::FileNameAttr>,
+    }
+    let total = vol.mft_record_count();
+    let mut recs: std::collections::HashMap<u64, RecInfo> =
+        std::collections::HashMap::new();
+    // number of verified index entries (in parent directories) pointing at
+    // each record — collected separately to keep `recs` immutable while
+    // walking directory indexes.
+    let mut back_refs: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    let mut attrdef_issues = 0usize;
+
+    for n in 0..total {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !rec.is_in_use() {
+            continue;
+        }
+        let mut info = RecInfo {
+            is_dir: rec.is_directory(),
+            in_use: true,
+            sequence: rec.sequence_number(),
+            link_count: u16::from_le_bytes(rec.raw[18..20].try_into().unwrap()),
+            names: Vec::new(),
+        };
+        for attr in rec.attributes() {
+            let attr = match attr {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+            if !defs.is_empty() {
+                if let Some(msg) = crate::attrdef::conformance_issue(&defs, &attr) {
+                    if attrdef_issues < 8 {
+                        rep.push(
+                            Severity::Error,
+                            "attrdef.violation",
+                            format!("record {n}: {msg}"),
+                        );
+                    }
+                    attrdef_issues += 1;
+                }
+            }
+            if attr.type_id == types::FILE_NAME && !attr.non_resident {
+                let data = match rec.resident_data(&attr) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+                match crate::filename::FileNameAttr::parse(data) {
+                    Ok(fname) => info.names.push(fname),
+                    Err(e) => rep.push(
+                        Severity::Error,
+                        "filename.unparseable",
+                        format!("record {n}: $FILE_NAME unreadable: {e}"),
+                    ),
+                }
+            }
+        }
+        recs.insert(n, info);
+    }
+    if attrdef_issues > 8 {
+        rep.push(
+            Severity::Error,
+            "attrdef.violation",
+            format!("...and {} more $AttrDef violations", attrdef_issues - 8),
+        );
+    }
+
+    // B1: parent-reference validation (orphan candidates).
+    let mut orphan_candidates = 0usize;
+    for (n, info) in &recs {
+        for fname in &info.names {
+            match recs.get(&fname.parent_record) {
+                None => {
+                    if fname.parent_record >= total {
+                        rep.push(
+                            Severity::Error,
+                            "filename.parent-oob",
+                            format!(
+                                "record {n} ({:?}) references parent {} outside the MFT",
+                                fname.name, fname.parent_record
+                            ),
+                        );
+                    }
+                    orphan_candidates += 1;
+                }
+                Some(parent) if !parent.in_use => {
+                    rep.push(
+                        Severity::Error,
+                        "filename.parent-free",
+                        format!(
+                            "record {n} ({:?}) references parent {}, which is not in use — orphan",
+                            fname.name, fname.parent_record
+                        ),
+                    );
+                    orphan_candidates += 1;
+                }
+                Some(parent) if !parent.is_dir => {
+                    rep.push(
+                        Severity::Error,
+                        "filename.parent-notdir",
+                        format!(
+                            "record {n} ({:?}) references parent {}, which is not a directory",
+                            fname.name, fname.parent_record
+                        ),
+                    );
+                }
+                Some(parent) => {
+                    if fname.parent_sequence != 0 && fname.parent_sequence != parent.sequence {
+                        rep.push(
+                            Severity::Warn,
+                            "filename.parent-stale",
+                            format!(
+                                "record {n} ({:?}) parent ref sequence {} != parent {} sequence {}",
+                                fname.name, fname.parent_sequence, fname.parent_record, parent.sequence
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if orphan_candidates == 0 {
+        rep.push(Severity::Ok, "filename.parents", "all $FILE_NAME parent references resolve to live directories");
+    }
+
+    // B2/B3: walk every directory's index, cross-check against FILE_NAMEs.
+    let mut index_entries_checked = 0usize;
+    let mut cross_errors = 0usize;
+    for (n, info) in &recs {
+        if !info.is_dir {
+            continue;
+        }
+        let rec = match vol.read_record(*n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let mut findings: Vec<String> = Vec::new();
+        let entries = crate::index::walk_directory_index(vol, &rec, &upcase, &mut findings);
+        for f in findings {
+            rep.push(Severity::Error, "index.structure", format!("record {n}: {f}"));
+        }
+
+        // Every entry must point back at a live record with a matching name.
+        for de in &entries {
+            index_entries_checked += 1;
+            match recs.get(&de.record) {
+                None => {
+                    rep.push(
+                        Severity::Error,
+                        "index.dangling",
+                        format!(
+                            "directory {n} entry {:?} points at record {} not in the MFT",
+                            de.fname.name, de.record
+                        ),
+                    );
+                    cross_errors += 1;
+                }
+                Some(target) if !target.in_use => {
+                    rep.push(
+                        Severity::Error,
+                        "index.dangling",
+                        format!(
+                            "directory {n} entry {:?} points at free record {}",
+                            de.fname.name, de.record
+                        ),
+                    );
+                    cross_errors += 1;
+                }
+                Some(target) => {
+                    if de.sequence != 0 && de.sequence != target.sequence {
+                        rep.push(
+                            Severity::Warn,
+                            "index.stale-ref",
+                            format!(
+                                "directory {n} entry {:?} sequence {} != record {} sequence {}",
+                                de.fname.name, de.sequence, de.record, target.sequence
+                            ),
+                        );
+                    }
+                    let has_match = target.names.iter().any(|f| {
+                        f.parent_record == *n && f.name_units == de.fname.name_units
+                    });
+                    if !has_match {
+                        rep.push(
+                            Severity::Error,
+                            "index.no-backref",
+                            format!(
+                                "directory {n} entry {:?}: record {} has no $FILE_NAME pointing back at {n}",
+                                de.fname.name, de.record
+                            ),
+                        );
+                        cross_errors += 1;
+                    } else {
+                        *back_refs.entry(de.record).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // Reverse direction: every FILE_NAME claiming this parent must be
+        // present in the index (this is the classic orphan detection).
+        for (m, minfo) in &recs {
+            for fname in &minfo.names {
+                if fname.parent_record == *n {
+                    let present = entries
+                        .iter()
+                        .any(|de| de.record == *m && de.fname.name_units == fname.name_units);
+                    if !present {
+                        rep.push(
+                            Severity::Error,
+                            "index.missing-entry",
+                            format!(
+                                "record {m} ({:?}) claims parent {n} but is absent from {n}'s index — orphan",
+                                fname.name
+                            ),
+                        );
+                        cross_errors += 1;
+                    }
+                }
+            }
+        }
+    }
+    if cross_errors == 0 {
+        rep.push(
+            Severity::Ok,
+            "index.consistent",
+            format!("{index_entries_checked} directory entries cross-checked, no orphans"),
+        );
+    }
+
+    // Link counts: record link_count vs number of $FILE_NAME attributes.
+    // Directories may count their own "." entry on some implementations,
+    // so allow off-by-one there.
+    let mut link_mismatches = 0usize;
+    for (n, info) in &recs {
+        let expected = info.names.len() as i32;
+        let tol = if info.is_dir { 1 } else { 0 };
+        if (info.link_count as i32 - expected).abs() > tol {
+            if link_mismatches < 8 {
+                rep.push(
+                    Severity::Warn,
+                    "linkcount.mismatch",
+                    format!(
+                        "record {n}: link count {} but {} $FILE_NAME attribute(s)",
+                        info.link_count, expected
+                    ),
+                );
+            }
+            link_mismatches += 1;
+        }
+    }
+    if link_mismatches > 8 {
+        rep.push(
+            Severity::Warn,
+            "linkcount.mismatch",
+            format!("...and {} more link count mismatches", link_mismatches - 8),
+        );
+    }
+    if link_mismatches == 0 {
+        rep.push(Severity::Ok, "linkcount.consistent", "all link counts match $FILE_NAME counts");
+    }
+
     Ok(())
 }
 

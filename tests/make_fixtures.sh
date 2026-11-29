@@ -41,5 +41,18 @@ $BIN fix "$FIX/boot.img" --yes </dev/null >/dev/null || fail "boot recovery fail
 ntfs-3g.probe --readwrite "$FIX/boot.img" >/dev/null 2>&1 || fail "boot-recovered volume not mountable"
 pass "boot sector recovered from backup"
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img"
+echo "== scenario 4: orphaned file (parent ref corruption)"
+cp "$FIX/pop.img" "$FIX/orphan.img" 2>/dev/null || { echo "pop.img fixture missing (run with populated image)"; exit 1; }
+python3 tests/corrupt.py "$FIX/orphan.img" parent-ref
+out=$($BIN check "$FIX/orphan.img" --quiet || true)
+if echo "$out" | grep -q 'parent-notdir'; then pass "orphan parent detected"; else fail "orphan parent not detected"; fi
+if echo "$out" | grep -q 'index.no-backref\|index.missing-entry'; then pass "orphan cross-check fired"; else fail "orphan cross-check missing"; fi
+
+echo "== scenario 5: corrupted index entry key"
+cp "$FIX/pop.img" "$FIX/key.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
+python3 tests/corrupt.py "$FIX/key.img" index-key
+out=$($BIN check "$FIX/key.img" --quiet || true)
+if echo "$out" | grep -q 'index\.'; then pass "index corruption detected"; else fail "index corruption not detected"; fi
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img"
 echo "== all scenarios passed"

@@ -1,0 +1,495 @@
+//! Directory index trees: $INDEX_ROOT, $INDEX_ALLOCATION (INDX blocks), and
+//! $INDEX_ENTRY parsing plus B+ tree validation.
+//!
+//! Spec (layout.h):
+//! - INDEX_ROOT (0x90): resident only; type +0, collation_rule +4,
+//!   index_block_size +8, clusters_per_index_block +12, INDEX_HEADER +16.
+//! - INDEX_HEADER: entries_offset +0, index_length +4, allocated_size +8,
+//!   flags +12 (bit 0 LARGE_INDEX).
+//! - INDEX_ENTRY: mft_ref +0, length u16 +8, key_length u16 +10,
+//!   ie_flags u16 +12 (bit 0 = has child VCN, bit 1 = end marker),
+//!   key +16, child VCN at entry end - 8 when node flag set.
+//! - INDEX_BLOCK: "INDX" + USA (like FILE records), lsn +8,
+//!   index_block_vcn +16, INDEX_HEADER +24.
+
+use crate::attr::{types, AttrData, Attribute};
+use crate::error::{NtfsError, Result};
+use crate::filename::FileNameAttr;
+use crate::mft::MftRecord;
+use crate::mst;
+use crate::runlist::vcn_to_lcn;
+use crate::upcase::UpCase;
+use crate::volume::NtfsVolume;
+use std::cmp::Ordering;
+
+pub const IE_NODE: u16 = 0x0001;
+pub const IE_END: u16 = 0x0002;
+pub const IH_LARGE: u32 = 0x0001;
+
+#[derive(Debug, Clone)]
+pub struct IndexEntry<'a> {
+    pub raw: &'a [u8],
+    /// Byte offset of this entry within the containing index.
+    pub offset: usize,
+}
+
+impl<'a> IndexEntry<'a> {
+    pub fn mft_ref(&self) -> u64 {
+        u64::from_le_bytes(self.raw[0..8].try_into().unwrap())
+    }
+    pub fn record_number(&self) -> u64 {
+        self.mft_ref() & 0x0000_FFFF_FFFF_FFFF
+    }
+    pub fn sequence(&self) -> u16 {
+        (self.mft_ref() >> 48) as u16
+    }
+    pub fn length(&self) -> u16 {
+        u16::from_le_bytes(self.raw[8..10].try_into().unwrap())
+    }
+    pub fn key_length(&self) -> u16 {
+        u16::from_le_bytes(self.raw[10..12].try_into().unwrap())
+    }
+    pub fn flags(&self) -> u16 {
+        u16::from_le_bytes(self.raw[12..14].try_into().unwrap())
+    }
+    pub fn is_end(&self) -> bool {
+        self.flags() & IE_END != 0
+    }
+    pub fn has_child(&self) -> bool {
+        self.flags() & IE_NODE != 0
+    }
+    /// The key as raw bytes (only when not an end entry).
+    pub fn key_bytes(&self) -> &'a [u8] {
+        let start = 16usize;
+        let end = (start + self.key_length() as usize).min(self.raw.len());
+        &self.raw[start..end.max(start)]
+    }
+    pub fn file_name(&self) -> Result<FileNameAttr> {
+        FileNameAttr::parse(self.key_bytes())
+    }
+    /// Child VCN (last 8 bytes of the entry) when the node flag is set.
+    pub fn child_vcn(&self) -> Option<u64> {
+        if !self.has_child() {
+            return None;
+        }
+        let len = self.length() as usize;
+        if len < 8 || len > self.raw.len() {
+            return None;
+        }
+        Some(u64::from_le_bytes(
+            self.raw[len - 8..len].try_into().unwrap(),
+        ))
+    }
+}
+
+/// Iterate entries of an index header region (INDEX_ROOT content or a fixed
+/// INDX block). Returns entries until (and including) the end marker.
+pub struct EntryIter<'a> {
+    data: &'a [u8],
+    offset: usize,
+    limit: usize,
+}
+
+pub fn entries_in<'a>(
+    data: &'a [u8],
+    entries_offset: usize,
+    index_length: usize,
+) -> EntryIter<'a> {
+    EntryIter {
+        data,
+        offset: entries_offset,
+        limit: index_length.min(data.len()),
+    }
+}
+
+impl<'a> Iterator for EntryIter<'a> {
+    type Item = Result<IndexEntry<'a>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset + 16 > self.limit {
+            return None;
+        }
+        let e = IndexEntry {
+            raw: &self.data[self.offset..self.limit],
+            offset: self.offset,
+        };
+        let len = e.length() as usize;
+        if len < 0x10 || len % 8 != 0 || self.offset + len > self.limit {
+            return Some(Err(NtfsError::Parse(format!(
+                "malformed index entry at index offset {:#x} (length {len})",
+                self.offset
+            ))));
+        }
+        let was_end = e.is_end();
+        self.offset += len;
+        // The end marker terminates iteration (its optional child VCN is
+        // surfaced through the returned entry itself).
+        let _ = was_end;
+        Some(Ok(e))
+    }
+}
+
+/// Parsed $INDEX_ROOT.
+pub struct IndexRoot<'a> {
+    pub data: &'a [u8],
+    pub attr_type: u32,
+    pub collation_rule: u32,
+    pub index_block_size: u32,
+    pub clusters_per_index_block: i8,
+}
+
+impl<'a> IndexRoot<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
+        if data.len() < 32 {
+            return Err(NtfsError::Parse("$INDEX_ROOT too short".into()));
+        }
+        Ok(Self {
+            attr_type: u32::from_le_bytes(data[0..4].try_into().unwrap()),
+            collation_rule: u32::from_le_bytes(data[4..8].try_into().unwrap()),
+            index_block_size: u32::from_le_bytes(data[8..12].try_into().unwrap()),
+            clusters_per_index_block: data[12] as i8,
+            data,
+        })
+    }
+    pub fn header(&self) -> &'a [u8] {
+        &self.data[16..]
+    }
+    pub fn entries_offset(&self) -> usize {
+        16 + u32::from_le_bytes(self.header()[0..4].try_into().unwrap()) as usize
+    }
+    pub fn index_length(&self) -> usize {
+        16 + u32::from_le_bytes(self.header()[4..8].try_into().unwrap()) as usize
+    }
+    pub fn allocated_size(&self) -> usize {
+        u32::from_le_bytes(self.header()[8..12].try_into().unwrap()) as usize
+    }
+    pub fn flags(&self) -> u32 {
+        u16::from_le_bytes(self.header()[12..14].try_into().unwrap()) as u32
+    }
+    pub fn entries(&self) -> EntryIter<'a> {
+        entries_in(self.data, self.entries_offset(), self.index_length())
+    }
+}
+
+/// Read and fix up one INDX block by VCN.
+pub fn read_index_block(
+    vol: &NtfsVolume,
+    alloc: &Attribute<'_>,
+    vcn: u64,
+    index_block_size: usize,
+) -> Result<Vec<u8>> {
+    let cluster = vol.bytes_per_cluster() as usize;
+    let (lcn, run_off) = vcn_to_lcn(
+        match &alloc.data {
+            AttrData::NonResident { runlist, .. } => runlist,
+            _ => return Err(NtfsError::Parse("index allocation is resident".into())),
+        },
+        vcn,
+    )
+    .ok_or(NtfsError::Parse(format!(
+        "index block VCN {vcn} not present in $INDEX_ALLOCATION"
+    )))?;
+    let lcn = lcn
+        .ok_or(NtfsError::Parse(format!("index block VCN {vcn} is sparse")))?;
+    let byte_off = (lcn + run_off) * cluster as u64;
+    let mut buf = vec![0u8; index_block_size];
+    vol.disk.read_exact_at(&mut buf, byte_off)?;
+    if &buf[0..4] != b"INDX" {
+        return Err(NtfsError::Parse(format!(
+            "index block VCN {vcn} magic is not INDX ({:?})",
+            &buf[0..4]
+        )));
+    }
+    mst::apply_usa_fixups(&mut buf, vol.boot.bytes_per_sector, &format!("INDX vcn {vcn}"))
+        .map_err(NtfsError::Parse)?;
+    Ok(buf)
+}
+
+/// Parsed view over a fixed-up INDX block body (after the 24-byte header).
+pub struct IndexBlockView<'a> {
+    pub raw: &'a [u8],
+}
+
+impl<'a> IndexBlockView<'a> {
+    pub fn new(raw: &'a [u8]) -> Self {
+        Self { raw }
+    }
+    pub fn block_vcn(&self) -> u64 {
+        u64::from_le_bytes(self.raw[16..24].try_into().unwrap())
+    }
+    pub fn entries_offset(&self) -> usize {
+        24 + u32::from_le_bytes(self.raw[24..28].try_into().unwrap()) as usize
+    }
+    pub fn index_length(&self) -> usize {
+        24 + u32::from_le_bytes(self.raw[28..32].try_into().unwrap()) as usize
+    }
+    pub fn entries(&self) -> EntryIter<'a> {
+        entries_in(self.raw, self.entries_offset(), self.index_length())
+    }
+}
+
+/// Find the $I30 index attributes of a directory record. Directory index
+/// attributes are NAMED "$I30" (layout.h INDEX_ROOT doc).
+pub fn i30_of<'a>(rec: &'a MftRecord) -> Result<Option<(Attribute<'a>, Option<Attribute<'a>>)>> {
+    let root = rec
+        .find_attrs(types::INDEX_ROOT)?
+        .into_iter()
+        .find(|a| a.name == "$I30");
+    if root.is_none() {
+        return Ok(None);
+    }
+    let alloc = rec
+        .find_attrs(types::INDEX_ALLOCATION)?
+        .into_iter()
+        .find(|a| a.name == "$I30");
+    Ok(root.map(|r| (r, alloc)))
+}
+
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    pub fname: FileNameAttr,
+    pub record: u64,
+    pub sequence: u16,
+}
+
+impl DirEntry {
+    fn from_entry(entry: &IndexEntry<'_>) -> Result<Self> {
+        Ok(Self {
+            fname: entry.file_name()?,
+            record: entry.record_number(),
+            sequence: entry.sequence(),
+        })
+    }
+}
+
+/// Walk a directory's B+ tree, emitting each file entry (key FILE_NAME).
+/// Reports structural violations through the returned list; never panics on
+/// malformed data (bounded by visited set and depth).
+pub fn walk_directory_index(
+    vol: &NtfsVolume,
+    dir_rec: &MftRecord,
+    upcase: &UpCase,
+    findings: &mut Vec<String>,
+) -> Vec<DirEntry> {
+    let mut names = Vec::new();
+    let (root_attr, alloc_attr) = match i30_of(dir_rec) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            findings.push(format!(
+                "directory record {} has no $INDEX_ROOT/$I30",
+                dir_rec.number
+            ));
+            return names;
+        }
+        Err(e) => {
+            findings.push(format!("record {}: {e}", dir_rec.number));
+            return names;
+        }
+    };
+    let root_data = match dir_rec.resident_data(&root_attr) {
+        Ok(d) => d,
+        Err(e) => {
+            findings.push(format!("record {}: $INDEX_ROOT is not resident ({e})", dir_rec.number));
+            return names;
+        }
+    };
+    let root = match IndexRoot::parse(root_data) {
+        Ok(r) => r,
+        Err(e) => {
+            findings.push(format!("record {}: {e}", dir_rec.number));
+            return names;
+        }
+    };
+    if root.attr_type != types::FILE_NAME {
+        findings.push(format!(
+            "record {} $I30 indexes attribute type {:#010x}, not $FILE_NAME",
+            dir_rec.number, root.attr_type
+        ));
+    }
+    if root.collation_rule != 1 && root.attr_type == types::FILE_NAME {
+        findings.push(format!(
+            "record {} $I30 collation rule is {}, not COLLATION_FILE_NAME(1)",
+            dir_rec.number, root.collation_rule
+        ));
+    }
+
+    // Iterate root entries (small index: everything fits here).
+    let mut prev_key: Option<FileNameAttr> = None;
+    let mut child_vcns: Vec<u64> = Vec::new();
+    for entry in root.entries() {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                findings.push(format!("record {} index root: {e}", dir_rec.number));
+                return names;
+            }
+        };
+        if let Some(v) = entry.child_vcn() {
+            child_vcns.push(v);
+        }
+        if entry.is_end() {
+            break;
+        }
+        let de = match DirEntry::from_entry(&entry) {
+            Ok(f) => f,
+            Err(e) => {
+                findings.push(format!(
+                    "record {} index root entry at {:#x}: {e}",
+                    dir_rec.number, entry.offset
+                ));
+                continue;
+            }
+        };
+        check_order(upcase, &mut prev_key, &de.fname, dir_rec.number, entry.offset, findings);
+        names.push(de);
+    }
+
+    // Large index: walk INDX blocks.
+    if root.flags() & IH_LARGE != 0 {
+        let alloc = match &alloc_attr {
+            Some(a) => a,
+            None => {
+                findings.push(format!(
+                    "record {} $I30 marked LARGE_INDEX but has no $INDEX_ALLOCATION",
+                    dir_rec.number
+                ));
+                return names;
+            }
+        };
+        let block_size = root.index_block_size as usize;
+        if !block_size.is_power_of_two() || block_size < 512 {
+            findings.push(format!(
+                "record {} index block size {block_size} invalid",
+                dir_rec.number
+            ));
+            return names;
+        }
+        // Index allocation bitmap (named $I30 $BITMAP on the dir record).
+        let bitmap_bits = dir_rec
+            .find_attrs(types::BITMAP)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name == "$I30"))
+            .and_then(|a| vol.read_attr_data_all(&a).ok())
+            .map(|blob| {
+                let mut bits = std::collections::HashSet::new();
+                for (i, byte) in blob.iter().enumerate() {
+                    for b in 0..8 {
+                        if byte & (1 << b) != 0 {
+                            bits.insert(i as u64 * 8 + b);
+                        }
+                    }
+                }
+                bits
+            });
+
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = child_vcns;
+        let mut depth_guard = 0usize;
+        while let Some(vcn) = queue.pop() {
+            if !visited.insert(vcn) {
+                findings.push(format!(
+                    "record {} index: VCN {vcn} referenced more than once",
+                    dir_rec.number
+                ));
+                continue;
+            }
+            depth_guard += 1;
+            if depth_guard > 65536 {
+                findings.push(format!(
+                    "record {} index walk exceeded 65536 blocks",
+                    dir_rec.number
+                ));
+                break;
+            }
+            if let Some(bits) = &bitmap_bits {
+                if !bits.contains(&vcn) {
+                    findings.push(format!(
+                        "record {} index: VCN {vcn} referenced but not set in $I30 $BITMAP",
+                        dir_rec.number
+                    ));
+                }
+            }
+            let block = match read_index_block(vol, alloc, vcn, block_size) {
+                Ok(b) => b,
+                Err(e) => {
+                    findings.push(format!("record {} index block {vcn}: {e}", dir_rec.number));
+                    continue;
+                }
+            };
+            let view = IndexBlockView::new(&block);
+            if view.block_vcn() != vcn {
+                findings.push(format!(
+                    "record {} index block claims VCN {} but referenced as {vcn}",
+                    dir_rec.number,
+                    view.block_vcn()
+                ));
+            }
+            let mut prev_key: Option<FileNameAttr> = None;
+            for entry in view.entries() {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        findings.push(format!(
+                            "record {} index block {vcn}: {e}",
+                            dir_rec.number
+                        ));
+                        break;
+                    }
+                };
+                if let Some(v) = entry.child_vcn() {
+                    queue.push(v);
+                }
+                if entry.is_end() {
+                    break;
+                }
+                let de = match DirEntry::from_entry(&entry) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        findings.push(format!(
+                            "record {} index block {} entry at {:#x}: {e}",
+                            dir_rec.number,
+                            vcn,
+                            entry.offset
+                        ));
+                        continue;
+                    }
+                };
+                check_order(
+                    upcase,
+                    &mut prev_key,
+                    &de.fname,
+                    dir_rec.number,
+                    entry.offset,
+                    findings,
+                );
+                names.push(de);
+            }
+        }
+    } else if let Some(_alloc) = &alloc_attr {
+        findings.push(format!(
+            "record {} has $INDEX_ALLOCATION but $I30 is marked small",
+            dir_rec.number
+        ));
+    }
+
+    names
+}
+
+fn check_order(
+    upcase: &UpCase,
+    prev_key: &mut Option<FileNameAttr>,
+    fname: &FileNameAttr,
+    dir: u64,
+    entry_offset: usize,
+    findings: &mut Vec<String>,
+) {
+    if let Some(prev) = &prev_key {
+        match upcase.collate_file_names(prev, fname) {
+            Ordering::Greater => findings.push(format!(
+                "record {} index ordering violation at offset {:#x}: {:?} > {:?}",
+                dir, entry_offset, prev.name, fname.name
+            )),
+            _ => {}
+        }
+    }
+    *prev_key = Some(fname.clone());
+}
