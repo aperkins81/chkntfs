@@ -238,13 +238,13 @@ mod tests {
         // One uncompressed 4096-byte sub-block: hdr(0x0FFF, no compress bit).
         let mut src = Vec::new();
         src.extend_from_slice(&hdr(false, 2 + NTFS_SB_SIZE).to_le_bytes());
-        src.extend_from_slice(&(0x41u8..).take(NTFS_SB_SIZE).collect::<Vec<u8>>());
+        src.extend_from_slice(&(0..NTFS_SB_SIZE).map(|i| 0x41u8.wrapping_add(i as u8)).collect::<Vec<u8>>());
         src.push(0);
         src.push(0); // end marker
         let mut dest = vec![0u8; NTFS_SB_SIZE];
         decompress_unit(&mut dest, &src).unwrap();
         assert_eq!(dest[0], 0x41);
-        assert_eq!(dest[NTFS_SB_SIZE - 1], (0x41u16 + NTFS_SB_SIZE as u16 - 1) as u8);
+        assert_eq!(dest[NTFS_SB_SIZE - 1], 0x41u8.wrapping_add((NTFS_SB_SIZE - 1) as u8));
     }
 
     #[test]
