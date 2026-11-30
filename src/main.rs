@@ -256,6 +256,11 @@ fn cmd_fix(path: &std::path::Path, yes: bool, deep: bool, force: bool, dry_run: 
         return Ok(());
     }
 
+    println!(
+        "\nwarning: filesystem repair can destroy data; you use chkntfs at your own risk \
+         (author not responsible for data loss)"
+    );
+
     // Confirm interactively if attached to a terminal.
     if std::io::IsTerminal::is_terminal(&mut std::io::stdin()) {
         use std::io::Write;

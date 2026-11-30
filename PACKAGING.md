@@ -8,12 +8,11 @@ mount/probe volumes after repair; fixture scripts also use it.
 
 ## Prepare upstream for AUR
 
-1. Replace `CHANGE_ME` in `Cargo.toml` (`repository` / `homepage`) and in
-   `dist/aur/PKGBUILD` (`url`, Maintainer email).
-2. Create a **public** git repository (GitHub/GitLab/Codeberg — AUR needs a
-   fetchable `source=`). Cursor-hosted repos are private and are **not**
-   suitable as the AUR source URL.
-3. Commit all work on `master`/`main`, then tag the release:
+1. Create a **public** git repository at
+   `https://github.com/aperkins81/chkntfs` (AUR needs a fetchable `source=`).
+   Cursor-hosted remotes are private and are **not** suitable as the AUR
+   source URL.
+2. Commit all work on `master`/`main`, then tag the release:
 
    ```sh
    git tag -a v0.1.0 -m "chkntfs 0.1.0"
@@ -21,9 +20,9 @@ mount/probe volumes after repair; fixture scripts also use it.
    git push origin v0.1.0
    ```
 
-4. Confirm the release tarball URL works:
+3. Confirm the release tarball URL works:
 
-   `https://github.com/USER/chkntfs/archive/refs/tags/v0.1.0.tar.gz`
+   `https://github.com/aperkins81/chkntfs/archive/refs/tags/v0.1.0.tar.gz`
 
 ## Build and test the package locally
 

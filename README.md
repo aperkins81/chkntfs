@@ -8,6 +8,11 @@ usual advice "plug it into Windows and run chkdsk". chkntfs does what
 `ntfsfix` should have done — shows you exactly what is wrong with the volume,
 and fixes the safe, well-understood problems itself.
 
+> **Warning — you use this software at your own risk.** Repairing or
+> recovering filesystems can destroy data. Always keep backups and run a
+> dry-run before `fix --yes`. The author is **not responsible** for any
+> data loss, damage, or other consequences of using chkntfs.
+
 ```
 Usage: chkntfs <COMMAND>
 
@@ -154,6 +159,12 @@ cargo test
 
 See [PACKAGING.md](PACKAGING.md) for Arch/AUR/`optdepends` notes. A sample
 PKGBUILD lives in [dist/aur/PKGBUILD](dist/aur/PKGBUILD).
+
+## Disclaimer
+
+chkntfs is provided **as is**, without warranty of any kind. The author is
+not responsible for data loss, corruption, or damage resulting from its use.
+Back up important volumes before running `fix --yes`.
 
 ## License
 

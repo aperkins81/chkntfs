@@ -1,19 +1,14 @@
 # Maintainer: Andrew Perkins <aperkins81@gmail.com>
 #
-# Before first upload:
-#   1. Publish the source to a public git host and set url/source below.
-#   2. Replace CHANGE_ME placeholders.
-#   3. makepkg -s && namcap PKGBUILD chkntfs-*.pkg.tar.zst
-#   4. makepkg --printsrcinfo > .SRCINFO
-#
 # See ../../PACKAGING.md
+# After tagging v$pkgver: updpkgsums && makepkg -s && namcap ... && makepkg --printsrcinfo > .SRCINFO
 
 pkgname=chkntfs
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Linux-native NTFS checker, repair, and read-only recovery tool"
 arch=('x86_64' 'aarch64')
-url="https://github.com/CHANGE_ME/chkntfs"
+url="https://github.com/aperkins81/chkntfs"
 license=('MIT')
 depends=('gcc-libs')
 optdepends=(
