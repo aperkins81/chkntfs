@@ -1,0 +1,1094 @@
+//! File extraction from a (possibly damaged) NTFS volume.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::attr::{types, AttrData, Attribute};
+use crate::compress::{self, decompress_unit};
+use crate::error::{NtfsError, Result};
+use crate::filename::{FileNameAttr, NAME_DOS};
+use crate::mft::MftRecord;
+use crate::runlist::{self, Run};
+use crate::volume::MFT_ROOT;
+
+use super::discovery::DiscoveredLayout;
+use super::manifest::{
+    ManifestEntry, ManifestWriter, RecoverStatus, UnreadableRangeSer,
+};
+use super::reader::{RescueReader, SectorReader, UnreadableRange};
+
+/// Volume view used only for recovery — always read-only via `SectorReader`.
+pub struct RecoverVolume<R: SectorReader> {
+    pub reader: R,
+    pub bytes_per_sector: u16,
+    pub bytes_per_cluster: u64,
+    pub mft_record_size: u64,
+    pub mft_runs: Vec<Run>,
+    /// When Some, reads go through rescue semantics tracked here.
+    rescue: bool,
+}
+
+impl RecoverVolume<crate::disk::Disk> {
+    /// Open using the primary (or backup) boot sector.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let disk = crate::disk::Disk::open_ro(path)?;
+        Self::from_disk_boot(disk)
+    }
+
+    pub fn from_disk_boot(disk: crate::disk::Disk) -> Result<Self> {
+        let size = disk.size();
+        let mut boot_raw = vec![0u8; 512];
+        disk.read_exact_at(&mut boot_raw, 0)?;
+        let boot = match crate::boot::BootSector::parse(boot_raw.clone()) {
+            Ok(b) => b,
+            Err(_) => {
+                // Probe the last few 512-byte sectors for a backup boot copy.
+                // Official location is (total_sectors-1)*bps, but without a
+                // primary we don't know that — scan the tail instead.
+                let mut found = None;
+                let mut off = size.saturating_sub(512);
+                for _ in 0..8 {
+                    if disk.read_exact_at(&mut boot_raw, off).is_err() {
+                        break;
+                    }
+                    if let Ok(b) = crate::boot::BootSector::parse(boot_raw.clone()) {
+                        // Reject nonsense MFT LCNs that can't exist on this disk.
+                        let mft_off = b.mft_lcn.saturating_mul(b.bytes_per_cluster());
+                        if mft_off + 1024 < size {
+                            found = Some(b);
+                            break;
+                        }
+                    }
+                    if off < 512 {
+                        break;
+                    }
+                    off -= 512;
+                }
+                found.ok_or(NtfsError::Parse(
+                    "primary and backup boot sectors unreadable".into(),
+                ))?
+            }
+        };
+
+        let mut vol = RecoverVolume {
+            reader: disk,
+            bytes_per_sector: boot.bytes_per_sector,
+            bytes_per_cluster: boot.bytes_per_cluster(),
+            mft_record_size: boot.mft_record_size(),
+            mft_runs: Vec::new(),
+            rescue: false,
+        };
+        // Bootstrap: temporary contiguous assumption until $MFT runlist is known.
+        let mft_lcn = boot.mft_lcn;
+        let cluster = vol.bytes_per_cluster;
+        let rec_size = vol.mft_record_size;
+        vol.mft_runs = vec![Run {
+            vcn: 0,
+            lcn: Some(mft_lcn),
+            length: ((16 * rec_size) / cluster).max(1),
+        }];
+        let rec0 = vol.read_record(0)?;
+        let data = rec0
+            .find_attr(types::DATA)?
+            .ok_or(NtfsError::AttrNotFound {
+                attr: types::DATA,
+                wanted: "$MFT $DATA",
+                record: 0,
+            })?;
+        match &data.data {
+            AttrData::NonResident { runlist, .. } => vol.mft_runs = runlist.clone(),
+            AttrData::Resident(_) => {
+                return Err(NtfsError::Parse("$MFT $DATA resident".into()));
+            }
+        }
+        Ok(vol)
+    }
+}
+
+impl<R: SectorReader> RecoverVolume<R> {
+    pub fn from_discovered(reader: R, layout: DiscoveredLayout) -> Self {
+        Self {
+            reader,
+            bytes_per_sector: layout.bytes_per_sector,
+            bytes_per_cluster: layout.bytes_per_cluster,
+            mft_record_size: layout.mft_record_size,
+            mft_runs: layout.mft_runs,
+            rescue: false,
+        }
+    }
+
+    pub fn with_rescue(mut self, on: bool) -> Self {
+        self.rescue = on;
+        self
+    }
+
+    pub fn mft_record_count(&self) -> u64 {
+        let clusters = runlist::total_vcn_length(&self.mft_runs);
+        (clusters * self.bytes_per_cluster) / self.mft_record_size.max(1)
+    }
+
+    pub fn record_offset(&self, n: u64) -> Result<u64> {
+        let cluster_size = self.bytes_per_cluster;
+        let rec_size = self.mft_record_size;
+        let byte_off = n * rec_size;
+        let vcn = byte_off / cluster_size;
+        let within = byte_off % cluster_size;
+        let (lcn, run_off) = runlist::vcn_to_lcn(&self.mft_runs, vcn).ok_or(
+            NtfsError::RecordOutOfRange {
+                record: n,
+                mft_size: clusters_to_bytes(self),
+            },
+        )?;
+        match lcn {
+            Some(lcn) => Ok(lcn * cluster_size + run_off * cluster_size + within),
+            None => Err(NtfsError::Parse(format!(
+                "record {n} falls in a sparse MFT region"
+            ))),
+        }
+    }
+
+    pub fn read_record(&self, n: u64) -> Result<MftRecord> {
+        let off = self.record_offset(n)?;
+        let mut buf = vec![0u8; self.mft_record_size as usize];
+        self.reader.read_exact_at(&mut buf, off)?;
+        MftRecord::parse(buf, self.bytes_per_sector, n)
+    }
+
+    fn read_clustered(
+        &self,
+        runlist: &[Run],
+        size: u64,
+        initialized: u64,
+    ) -> Result<(Vec<u8>, Vec<UnreadableRange>)> {
+        let want = size;
+        let mut out = vec![0u8; want as usize];
+        let cluster_size = self.bytes_per_cluster as usize;
+        let mut unreadable = Vec::new();
+        let mut vcn: u64 = 0;
+        for run in runlist {
+            let run_end_vcn = run.vcn + run.length;
+            while vcn < run_end_vcn {
+                if vcn * cluster_size as u64 >= want {
+                    break;
+                }
+                if let Some(lcn) = run.lcn {
+                    let src = (lcn + (vcn - run.vcn)) * cluster_size as u64;
+                    let dst = vcn as usize * cluster_size;
+                    let n = cluster_size.min(out.len().saturating_sub(dst));
+                    if dst < out.len() && n > 0 {
+                        match self.reader.read_exact_at(&mut out[dst..dst + n], src) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                if self.rescue {
+                                    // Should not happen if reader is RescueReader;
+                                    // treat as zero-fill + partial.
+                                    out[dst..dst + n].fill(0);
+                                    unreadable.push(UnreadableRange {
+                                        offset: src,
+                                        len: n as u64,
+                                    });
+                                } else {
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                vcn += 1;
+            }
+            if vcn * cluster_size as u64 >= want {
+                break;
+            }
+        }
+        let _ = initialized;
+        Ok((out, unreadable))
+    }
+
+    fn read_compressed(
+        &self,
+        runlist: &[Run],
+        size: u64,
+        initialized: u64,
+        compression_unit: u16,
+    ) -> Result<(Vec<u8>, Vec<UnreadableRange>, bool)> {
+        let unit_bytes =
+            compress::unit_size_bytes(self.bytes_per_cluster, compression_unit) as usize;
+        if unit_bytes == 0 {
+            return Err(NtfsError::Parse("invalid compression_unit".into()));
+        }
+        let unit_clusters = (unit_bytes as u64 / self.bytes_per_cluster).max(1);
+        let mut out = vec![0u8; size as usize];
+        let mut all_unreadable = Vec::new();
+        let mut partial = false;
+        let mut unit_vcn = 0u64;
+        let init_bytes = initialized.min(size);
+        while unit_vcn * self.bytes_per_cluster < init_bytes {
+            let out_start = (unit_vcn * self.bytes_per_cluster) as usize;
+            let expected = unit_bytes.min(size as usize - out_start.min(size as usize));
+            if out_start >= out.len() {
+                break;
+            }
+            let (raw, allocated, ur) =
+                self.read_unit_raw_rescue(runlist, unit_vcn, unit_clusters)?;
+            all_unreadable.extend(ur);
+            if allocated == 0 {
+                // sparse unit — already zeros
+            } else if allocated == unit_clusters {
+                // stored uncompressed
+                let n = expected.min(raw.len()).min(out.len() - out_start);
+                out[out_start..out_start + n].copy_from_slice(&raw[..n]);
+            } else if raw.is_empty() {
+                partial = true;
+            } else {
+                let mut unit_out = vec![0u8; unit_bytes];
+                match decompress_unit(&mut unit_out, &raw) {
+                    Ok(()) => {
+                        let n = expected.min(unit_out.len()).min(out.len() - out_start);
+                        out[out_start..out_start + n].copy_from_slice(&unit_out[..n]);
+                    }
+                    Err(_) => {
+                        partial = true;
+                        let n = expected.min(raw.len()).min(out.len() - out_start);
+                        out[out_start..out_start + n].copy_from_slice(&raw[..n]);
+                    }
+                }
+            }
+            if !all_unreadable.is_empty() {
+                partial = true;
+            }
+            unit_vcn += unit_clusters;
+        }
+        Ok((out, all_unreadable, partial))
+    }
+
+    fn read_unit_raw_rescue(
+        &self,
+        runlist: &[Run],
+        unit_vcn: u64,
+        unit_clusters: u64,
+    ) -> Result<(Vec<u8>, u64, Vec<UnreadableRange>)> {
+        let cluster = self.bytes_per_cluster;
+        let mut buf = Vec::new();
+        let mut allocated = 0u64;
+        let mut unreadable = Vec::new();
+        for run in runlist {
+            if run.vcn + run.length <= unit_vcn || run.vcn >= unit_vcn + unit_clusters {
+                continue;
+            }
+            let overlap_start = unit_vcn.max(run.vcn);
+            let overlap_end = (unit_vcn + unit_clusters).min(run.vcn + run.length);
+            if let Some(lcn) = run.lcn {
+                let src = lcn * cluster + (overlap_start - run.vcn) * cluster;
+                let n = ((overlap_end - overlap_start) * cluster) as usize;
+                let mut chunk = vec![0u8; n];
+                match self.reader.read_exact_at(&mut chunk, src) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        if self.rescue {
+                            chunk.fill(0);
+                            unreadable.push(UnreadableRange {
+                                offset: src,
+                                len: n as u64,
+                            });
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+                buf.extend_from_slice(&chunk);
+                allocated += overlap_end - overlap_start;
+            }
+        }
+        Ok((buf, allocated, unreadable))
+    }
+}
+
+fn clusters_to_bytes<R: SectorReader>(vol: &RecoverVolume<R>) -> u64 {
+    runlist::total_vcn_length(&vol.mft_runs) * vol.bytes_per_cluster
+}
+
+#[derive(Debug, Clone)]
+struct NameInfo {
+    parent: u64,
+    name: String,
+}
+
+/// Options for a recovery run.
+#[derive(Debug, Clone)]
+pub struct RecoverOptions {
+    pub output: PathBuf,
+    pub rescue: bool,
+    pub hash: bool,
+    pub include: Option<String>,
+    pub max_size: Option<u64>,
+    pub dry_run: bool,
+}
+
+pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<super::manifest::RecoverStats> {
+    let disk = crate::disk::Disk::open_ro(path)?;
+    // Try boot-based open first.
+    let boot_result = (|| {
+        let d = crate::disk::Disk::open_ro(path)?;
+        RecoverVolume::from_disk_boot(d)
+    })();
+
+    match boot_result {
+        Ok(vol) => {
+            if opts.rescue {
+                let sector = vol.bytes_per_sector;
+                let layout_runs = vol.mft_runs.clone();
+                let bps = vol.bytes_per_sector;
+                let bpc = vol.bytes_per_cluster;
+                let mrs = vol.mft_record_size;
+                let disk = crate::disk::Disk::open_ro(path)?;
+                let rescue = RescueReader::new(disk, u64::from(sector));
+                let mut rvol = RecoverVolume {
+                    reader: rescue,
+                    bytes_per_sector: bps,
+                    bytes_per_cluster: bpc,
+                    mft_record_size: mrs,
+                    mft_runs: layout_runs,
+                    rescue: true,
+                };
+                let _ = &mut rvol;
+                extract_all(&rvol, opts)
+            } else {
+                extract_all(&vol, opts)
+            }
+        }
+        Err(_) => {
+            // Bootless discovery.
+            let layout = super::discovery::discover_mft(&disk)?;
+            eprintln!(
+                "boot sectors unreadable; discovered MFT at byte {} (cluster {}, record {})",
+                layout.mft_byte_offset, layout.bytes_per_cluster, layout.mft_record_size
+            );
+            if opts.rescue {
+                let rescue = RescueReader::new(disk, u64::from(layout.bytes_per_sector));
+                let vol = RecoverVolume::from_discovered(rescue, layout).with_rescue(true);
+                extract_all(&vol, opts)
+            } else {
+                let vol = RecoverVolume::from_discovered(disk, layout);
+                extract_all(&vol, opts)
+            }
+        }
+    }
+}
+
+fn extract_all<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    opts: &RecoverOptions,
+) -> anyhow::Result<super::manifest::RecoverStats> {
+    if !opts.dry_run {
+        fs::create_dir_all(&opts.output)?;
+        fs::create_dir_all(opts.output.join("lost+found"))?;
+    } else {
+        fs::create_dir_all(&opts.output)?;
+    }
+
+    let mut manifest = ManifestWriter::create(&opts.output, u64::from(vol.bytes_per_sector))?;
+    let count = vol.mft_record_count();
+
+    // Pass 1: collect names for path reconstruction.
+    let mut names: HashMap<u64, NameInfo> = HashMap::new();
+    let mut is_dir: HashSet<u64> = HashSet::new();
+    for n in 0..count {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !rec.is_in_use() || rec.is_baad {
+            continue;
+        }
+        if rec.base_record_number() != 0 && rec.base_record_number() != n {
+            continue; // extension record
+        }
+        if rec.is_directory() {
+            is_dir.insert(n);
+        }
+        if let Some(info) = best_file_name(&rec) {
+            names.insert(n, info);
+        }
+    }
+
+    // Pass 2: extract files.
+    for n in 0..count {
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(e) => {
+                // Unreadable MFT record — note only if it looked in-use from bitmap? skip.
+                let _ = e;
+                continue;
+            }
+        };
+        if !rec.is_in_use() || rec.is_baad {
+            continue;
+        }
+        if rec.base_record_number() != 0 && rec.base_record_number() != n {
+            continue;
+        }
+        if rec.is_directory() {
+            continue;
+        }
+        // Skip system metafiles (records 0..15) and $-prefixed names.
+        if n < 16 {
+            continue;
+        }
+        if let Some(ni) = names.get(&n) {
+            if ni.name.starts_with('$') {
+                continue;
+            }
+        }
+
+        let rel_path = reconstruct_path(n, &names, &is_dir);
+        if let Some(pat) = &opts.include {
+            if !glob_match(pat, &rel_path) {
+                continue;
+            }
+        }
+
+        // Reparse note (do not follow); still extract any $DATA below.
+        if let Some(tag_note) = reparse_note(vol, &rec) {
+            let entry = ManifestEntry {
+                path: rel_path.clone(),
+                mft_record: n,
+                size: 0,
+                status: RecoverStatus::Skipped,
+                stream: None,
+                sha256: None,
+                unreadable: vec![],
+                reason: Some(tag_note),
+            };
+            manifest.write_entry(&entry)?;
+        }
+
+        let streams = find_all_data_streams(vol, &rec)?;
+        if streams.is_empty() {
+            continue;
+        }
+        for (stream_name, owned) in streams {
+            let out_path = match &stream_name {
+                None => rel_path.clone(),
+                Some(s) => format!("{}:{}", rel_path, sanitize_stream_name(s)),
+            };
+            if let Some(pat) = &opts.include {
+                if !glob_match(pat, &out_path) && !glob_match(pat, &rel_path) {
+                    continue;
+                }
+            }
+            vol.reader.clear_unreadable();
+            let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts)?;
+            manifest.write_entry(&entry)?;
+        }
+    }
+
+    let (path, stats) = manifest.finish()?;
+    super::manifest::print_summary(&stats, &path);
+    Ok(stats)
+}
+
+fn extension_record_numbers<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    base: &MftRecord,
+) -> Vec<u64> {
+    let mut records = vec![base.number];
+    if let Ok(Some(alist)) = base.find_attr(types::ATTRIBUTE_LIST) {
+        if let Ok((blob, _)) = read_attr_bytes(vol, &alist) {
+            let mut pos = 0usize;
+            while pos + 24 <= blob.len() {
+                let len = u16::from_le_bytes(blob[pos + 4..pos + 6].try_into().unwrap()) as usize;
+                if len < 24 || pos + len > blob.len() {
+                    break;
+                }
+                let mref = u64::from_le_bytes(blob[pos + 16..pos + 24].try_into().unwrap());
+                let recn = mref & 0x0000_FFFF_FFFF_FFFF;
+                if !records.contains(&recn) {
+                    records.push(recn);
+                }
+                pos += len;
+            }
+        }
+    }
+    records
+}
+
+fn find_unnamed_data<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    base: &MftRecord,
+) -> Result<Option<OwnedAttr>> {
+    for (name, attr) in find_all_data_streams(vol, base)? {
+        if name.is_none() {
+            return Ok(Some(attr));
+        }
+    }
+    Ok(None)
+}
+
+/// All `$DATA` streams on a base record (unnamed + named ADS).
+fn find_all_data_streams<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    base: &MftRecord,
+) -> Result<Vec<(Option<String>, OwnedAttr)>> {
+    let mut out = Vec::new();
+    for recn in extension_record_numbers(vol, base) {
+        let rec = if recn == base.number {
+            base.clone()
+        } else {
+            match vol.read_record(recn) {
+                Ok(r) => r,
+                Err(_) => continue,
+            }
+        };
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.type_id != types::DATA {
+                continue;
+            }
+            let name = if a.name.is_empty() {
+                None
+            } else {
+                Some(a.name.clone())
+            };
+            out.push((name, OwnedAttr::from_attribute(&a)?));
+        }
+    }
+    Ok(out)
+}
+
+fn reparse_note<R: SectorReader>(vol: &RecoverVolume<R>, base: &MftRecord) -> Option<String> {
+    for recn in extension_record_numbers(vol, base) {
+        let rec = if recn == base.number {
+            base.clone()
+        } else {
+            vol.read_record(recn).ok()?
+        };
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.type_id != types::REPARSE_POINT {
+                continue;
+            }
+            let data = match &a.data {
+                AttrData::Resident(d) => d.to_vec(),
+                AttrData::NonResident { .. } => {
+                    read_attr_bytes(vol, &a).map(|(d, _)| d).unwrap_or_default()
+                }
+            };
+            if data.len() < 8 {
+                return Some("reparse point (truncated)".into());
+            }
+            let tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
+            let label = match tag {
+                0xA000_000C => "symlink",
+                0xA000_0003 => "mount point",
+                0xA000_001D => "lx symlink",
+                0x8000_0017 => "WOF",
+                _ => "unknown",
+            };
+            return Some(format!("reparse tag=0x{tag:08X} ({label})"));
+        }
+    }
+    None
+}
+
+fn sanitize_stream_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' | ':' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// Owned copy of the fields we need from an Attribute.
+struct OwnedAttr {
+    encrypted: bool,
+    compressed: bool,
+    compression_unit: u16,
+    data: OwnedAttrData,
+}
+
+enum OwnedAttrData {
+    Resident(Vec<u8>),
+    NonResident {
+        runlist: Vec<Run>,
+        size: u64,
+        initialized: u64,
+    },
+}
+
+impl OwnedAttr {
+    fn from_attribute(a: &Attribute<'_>) -> Result<Self> {
+        let data = match &a.data {
+            AttrData::Resident(d) => OwnedAttrData::Resident(d.to_vec()),
+            AttrData::NonResident {
+                runlist,
+                size,
+                initialized,
+                compression_unit,
+                ..
+            } => {
+                return Ok(Self {
+                    encrypted: a.is_encrypted(),
+                    compressed: a.is_compressed() || *compression_unit > 0,
+                    compression_unit: *compression_unit,
+                    data: OwnedAttrData::NonResident {
+                        runlist: runlist.clone(),
+                        size: *size,
+                        initialized: *initialized,
+                    },
+                });
+            }
+        };
+        Ok(Self {
+            encrypted: a.is_encrypted(),
+            compressed: false,
+            compression_unit: 0,
+            data,
+        })
+    }
+}
+
+fn read_attr_bytes<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    attr: &Attribute<'_>,
+) -> Result<(Vec<u8>, Vec<UnreadableRange>)> {
+    match &attr.data {
+        AttrData::Resident(d) => Ok((d.to_vec(), vec![])),
+        AttrData::NonResident {
+            runlist,
+            size,
+            initialized,
+            compression_unit,
+            ..
+        } => {
+            if attr.is_encrypted() {
+                return Err(NtfsError::Parse("encrypted".into()));
+            }
+            if attr.is_compressed() || *compression_unit > 0 {
+                let (data, ur, _) =
+                    vol.read_compressed(runlist, *size, *initialized, *compression_unit)?;
+                Ok((data, ur))
+            } else {
+                vol.read_clustered(runlist, *size, *initialized)
+            }
+        }
+    }
+}
+
+fn extract_owned<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    n: u64,
+    rel_path: &str,
+    stream_name: Option<String>,
+    owned: OwnedAttr,
+    opts: &RecoverOptions,
+) -> anyhow::Result<ManifestEntry> {
+    let stream = stream_name.clone();
+    if owned.encrypted {
+        return Ok(ManifestEntry {
+            path: rel_path.into(),
+            mft_record: n,
+            size: 0,
+            status: RecoverStatus::Encrypted,
+            stream,
+            sha256: None,
+            unreadable: vec![],
+            reason: Some("encrypted stream (not extracted)".into()),
+        });
+    }
+
+    let size = match &owned.data {
+        OwnedAttrData::Resident(d) => d.len() as u64,
+        OwnedAttrData::NonResident { size, .. } => *size,
+    };
+    if let Some(max) = opts.max_size {
+        if size > max {
+            return Ok(ManifestEntry {
+                path: rel_path.into(),
+                mft_record: n,
+                size,
+                status: RecoverStatus::Skipped,
+                stream,
+                sha256: None,
+                unreadable: vec![],
+                reason: Some(format!("exceeds --max-size {max}")),
+            });
+        }
+    }
+
+    if opts.dry_run {
+        return Ok(ManifestEntry {
+            path: rel_path.into(),
+            mft_record: n,
+            size,
+            status: RecoverStatus::Ok,
+            stream,
+            sha256: None,
+            unreadable: vec![],
+            reason: Some("dry-run (not extracted)".into()),
+        });
+    }
+
+    let data_result = match &owned.data {
+        OwnedAttrData::Resident(d) => Ok((d.clone(), vec![], false)),
+        OwnedAttrData::NonResident {
+            runlist,
+            size,
+            initialized,
+        } => {
+            if owned.compressed {
+                vol.read_compressed(runlist, *size, *initialized, owned.compression_unit)
+                    .map(|(d, u, p)| (d, u, p))
+            } else {
+                vol.read_clustered(runlist, *size, *initialized)
+                    .map(|(d, u)| {
+                        let partial = !u.is_empty();
+                        (d, u, partial)
+                    })
+            }
+        }
+    };
+
+    let (data, mut unreadable, mut partial) = match data_result {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(ManifestEntry {
+                path: rel_path.into(),
+                mft_record: n,
+                size,
+                status: RecoverStatus::Failed,
+                stream,
+                sha256: None,
+                unreadable: vec![],
+                reason: Some(e.to_string()),
+            });
+        }
+    };
+    unreadable.extend(vol.reader.take_unreadable());
+    if !unreadable.is_empty() {
+        partial = true;
+    }
+
+    let mut data = data;
+    if data.len() as u64 > size {
+        data.truncate(size as usize);
+    } else if (data.len() as u64) < size {
+        data.resize(size as usize, 0);
+    }
+
+    let sha = if opts.hash {
+        let mut h = Sha256::new();
+        h.update(&data);
+        Some(format!("{:x}", h.finalize()))
+    } else {
+        None
+    };
+
+    let dest = unique_path(&opts.output, rel_path);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_file_sparse(&dest, &data, &owned)?;
+
+    let status = if partial {
+        RecoverStatus::Partial
+    } else {
+        RecoverStatus::Ok
+    };
+
+    Ok(ManifestEntry {
+        path: rel_path.into(),
+        mft_record: n,
+        size,
+        status,
+        stream,
+        sha256: sha,
+        unreadable: unreadable.iter().map(UnreadableRangeSer::from).collect(),
+        reason: if partial {
+            Some("one or more sectors unreadable (zero-filled)".into())
+        } else {
+            None
+        },
+    })
+}
+
+fn write_file_sparse(path: &Path, data: &[u8], owned: &OwnedAttr) -> io::Result<()> {
+    // For sparse attributes, punch holes where runs of zeros span a full cluster —
+    // simpler approach: write the full buffer (correct content). Sparse hole
+    // preservation is best-effort via seeking over zero runs ≥ 4KiB.
+    if !matches!(owned.data, OwnedAttrData::NonResident { .. }) {
+        return fs::write(path, data);
+    }
+    let mut f = File::create(path)?;
+    let mut i = 0usize;
+    const HOLE: usize = 4096;
+    while i < data.len() {
+        if data[i] == 0 {
+            let mut j = i;
+            while j < data.len() && data[j] == 0 {
+                j += 1;
+            }
+            if j - i >= HOLE {
+                f.set_len((j) as u64)?;
+                use std::io::Seek;
+                f.seek(std::io::SeekFrom::Start(j as u64))?;
+                i = j;
+                continue;
+            }
+        }
+        // Write a contiguous non-hole (or short zero) stretch.
+        let mut j = i;
+        while j < data.len() {
+            if data[j] == 0 {
+                let mut k = j;
+                while k < data.len() && data[k] == 0 {
+                    k += 1;
+                }
+                if k - j >= HOLE {
+                    break;
+                }
+                j = k;
+            } else {
+                j += 1;
+            }
+        }
+        f.write_all(&data[i..j])?;
+        i = j;
+    }
+    Ok(())
+}
+
+fn best_file_name(rec: &MftRecord) -> Option<NameInfo> {
+    let mut best: Option<(u8, NameInfo)> = None; // prefer non-DOS
+    for attr in rec.attributes() {
+        let Ok(a) = attr else { continue };
+        if a.type_id != types::FILE_NAME {
+            continue;
+        }
+        let AttrData::Resident(d) = &a.data else {
+            continue;
+        };
+        let Ok(fnm) = FileNameAttr::parse(d) else {
+            continue;
+        };
+        if fnm.name.is_empty() {
+            continue;
+        }
+        let rank = if fnm.name_type == NAME_DOS { 0 } else { 1 };
+        let info = NameInfo {
+            parent: fnm.parent_record,
+            name: fnm.name,
+        };
+        match &best {
+            None => best = Some((rank, info)),
+            Some((r, _)) if rank > *r => best = Some((rank, info)),
+            _ => {}
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+fn reconstruct_path(
+    n: u64,
+    names: &HashMap<u64, NameInfo>,
+    is_dir: &HashSet<u64>,
+) -> String {
+    let Some(info) = names.get(&n) else {
+        return format!("lost+found/record_{n}");
+    };
+
+    let mut chain = Vec::new();
+    let mut cur = n;
+    let mut seen = HashSet::new();
+    while let Some(ni) = names.get(&cur) {
+        if !seen.insert(cur) {
+            return format!(
+                "lost+found/record_{n}.{}",
+                extension_hint(&info.name)
+            );
+        }
+        chain.push(sanitize_name(&ni.name));
+        if ni.parent == MFT_ROOT {
+            break;
+        }
+        if ni.parent == cur || !names.contains_key(&ni.parent) {
+            return format!("lost+found/{}", sanitize_name(&info.name));
+        }
+        if !is_dir.contains(&ni.parent) && ni.parent != MFT_ROOT {
+            return format!("lost+found/{}", sanitize_name(&info.name));
+        }
+        cur = ni.parent;
+    }
+    chain.reverse();
+    if chain.is_empty() {
+        return format!("lost+found/record_{n}");
+    }
+    chain.join("/")
+}
+
+fn extension_hint(name: &str) -> &str {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin")
+}
+
+fn sanitize_name(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    if s.is_empty() || s == "." || s == ".." {
+        s = format!("unnamed_{}", s.len());
+    }
+    s
+}
+
+fn unique_path(root: &Path, rel: &str) -> PathBuf {
+    let dest = root.join(rel);
+    if !dest.exists() {
+        return dest;
+    }
+    let parent = dest.parent().unwrap_or(root);
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    for i in 1..10000 {
+        let candidate = parent.join(format!("{stem}.{i}{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest
+}
+
+/// Minimal glob: `*` and `?`, matched against full relative path.
+fn glob_match(pat: &str, path: &str) -> bool {
+    fn rec(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => {
+                for i in 0..=s.len() {
+                    if rec(&p[1..], &s[i..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+            (Some(b'?'), Some(_)) => rec(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => rec(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    rec(pat.as_bytes(), path.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recover::reader::{FaultReader, RescueReader};
+
+    #[test]
+    fn sanitize_strips_slashes() {
+        assert_eq!(sanitize_name("a/b\nc"), "a_b_c");
+    }
+
+    #[test]
+    fn glob_basic() {
+        assert!(glob_match("*.txt", "foo.txt"));
+        assert!(glob_match("dir/*", "dir/a"));
+        assert!(!glob_match("*.txt", "foo.bin"));
+    }
+
+    #[test]
+    fn stream_name_sanitizes() {
+        assert_eq!(sanitize_stream_name("a:b/c"), "a_b_c");
+    }
+
+    #[test]
+    fn rescue_marks_partial_when_data_cluster_faults() {
+        let path = Path::new("tests/fixtures/pop.img");
+        if !path.exists() {
+            eprintln!("skip: pop.img not built");
+            return;
+        }
+        let disk = crate::disk::Disk::open_ro(path).unwrap();
+        let vol = RecoverVolume::from_disk_boot(
+            crate::disk::Disk::open_ro(path).unwrap(),
+        )
+        .unwrap();
+        // Find first user file with non-resident data and fault its first cluster.
+        let mut fault_off = None;
+        let count = vol.mft_record_count();
+        for n in 16..count.min(256) {
+            let Ok(rec) = vol.read_record(n) else { continue };
+            if !rec.is_in_use() || rec.is_directory() || rec.is_baad {
+                continue;
+            }
+            let Ok(Some(attr)) = find_unnamed_data(&vol, &rec) else {
+                continue;
+            };
+            let OwnedAttrData::NonResident { runlist, size, .. } = attr.data else {
+                continue;
+            };
+            if size < vol.bytes_per_cluster || runlist.is_empty() {
+                continue;
+            }
+            if let Some(lcn) = runlist[0].lcn {
+                fault_off = Some(lcn * vol.bytes_per_cluster);
+                break;
+            }
+        }
+        let fault_off = fault_off.expect("need a non-resident file in pop.img");
+        let bps = vol.bytes_per_sector;
+        let bpc = vol.bytes_per_cluster;
+        let mrs = vol.mft_record_size;
+        let runs = vol.mft_runs.clone();
+        let fault = FaultReader::new(disk, vec![(fault_off, fault_off + 512)]);
+        let rescue = RescueReader::new(fault, u64::from(bps));
+        let rvol = RecoverVolume {
+            reader: rescue,
+            bytes_per_sector: bps,
+            bytes_per_cluster: bpc,
+            mft_record_size: mrs,
+            mft_runs: runs,
+            rescue: true,
+        };
+        let out = std::env::temp_dir().join("chkntfs_rescue_test");
+        let _ = fs::remove_dir_all(&out);
+        let opts = RecoverOptions {
+            output: out.clone(),
+            rescue: true,
+            hash: false,
+            include: None,
+            max_size: None,
+            dry_run: false,
+        };
+        let stats = extract_all(&rvol, &opts).unwrap();
+        assert!(
+            stats.partial > 0,
+            "expected at least one partial file, got stats extracted={} partial={}",
+            stats.extracted,
+            stats.partial
+        );
+        // Manifest should mention unreadable ranges.
+        let man = fs::read_to_string(out.join("recover-manifest.jsonl")).unwrap();
+        assert!(man.contains("unreadable") || man.contains("partial"));
+        let _ = fs::remove_dir_all(&out);
+    }
+}

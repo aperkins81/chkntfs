@@ -724,6 +724,11 @@ fn deep_missing_entry_insert(
                 continue;
             }
             let mut raw = leaf_views[i].clone();
+            // Restore a sane allocated_size (INDEX_HEADER +4..+8 relative to
+            // header at +24 → absolute 32..36) in case a prior corruption
+            // shrank it to index_length.
+            let alloc_sz = (block_size - 24) as u32;
+            raw[32..36].copy_from_slice(&alloc_sz.to_le_bytes());
             if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
                 continue;
             }
@@ -1170,27 +1175,348 @@ fn deep_found000(
         k
     };
     let entry = build_dir_entry(found_ref, &fn_content);
-    if insert_sorted_in_view(&mut modified, &entry, &name_units, upcase).is_err() {
-        println!("note: root leaf full; found.000 entry not inserted (dir still created)");
+    if insert_sorted_in_view(&mut modified, &entry, &name_units, upcase).is_ok() {
+        let mut raw = modified;
+        if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
+            println!("note: USA transform failed for found.000 entry insert");
+            return Ok(());
+        }
+        plan.actions.push(FixAction {
+            code: "found000-entry".into(),
+            description: format!("insert found.000 into the root index (block VCN {vcn})"),
+            writes: vec![PlannedWrite {
+                offset: *disk_off,
+                old: view.clone(),
+                new: raw,
+                live_source: None,
+            }],
+        });
         return Ok(());
     }
-    let mut raw = modified;
-    if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
-        println!("note: USA transform failed for found.000 entry insert");
+
+    // Leaf full — attempt one leaf split (MVP) then retry the insert.
+    if try_found000_leaf_split_insert(
+        vol,
+        plan,
+        &root_records,
+        &alloc,
+        block_size,
+        *vcn,
+        *disk_off,
+        view,
+        &entry,
+        &name_units,
+        upcase,
+        &root_index,
+        root_data,
+    )? {
         return Ok(());
     }
-    plan.actions.push(FixAction {
-        code: "found000-entry".into(),
-        description: format!("insert found.000 into the root index (block VCN {vcn})"),
-        writes: vec![PlannedWrite {
-            offset: *disk_off,
-            old: view.clone(),
-            new: raw,
-            live_source: None,
-        }],
+    println!("note: root leaf full; found.000 entry not inserted (dir still created)");
+    Ok(())
+}
+
+/// Split a full root leaf, allocate a new index VCN, promote the median into
+/// INDEX_ROOT when there is room, then insert `entry` into the correct half.
+/// Returns true if the plan was updated with a successful insert path.
+fn try_found000_leaf_split_insert(
+    vol: &NtfsVolume,
+    plan: &mut FixPlan,
+    root_records: &[crate::mft::MftRecord],
+    alloc: &crate::attr::Attribute<'_>,
+    block_size: usize,
+    leaf_vcn: u64,
+    leaf_disk_off: u64,
+    leaf_view: &[u8],
+    entry: &[u8],
+    name_units: &[u16],
+    upcase: &crate::upcase::UpCase,
+    root_index: &crate::index::IndexRoot<'_>,
+    root_data: &[u8],
+) -> Result<bool> {
+    let Some(alloc_plan) =
+        crate::alloc::plan_new_index_block(vol, root_records, alloc, block_size)?
+    else {
+        println!("note: leaf split declined (no free index VCN / cluster)");
+        return Ok(false);
+    };
+
+    let mut left = leaf_view.to_vec();
+    let (median_entry, right_pairs) =
+        match crate::index::split_leaf_entries(&mut left, alloc_plan.new_vcn) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("note: leaf split declined ({e})");
+                return Ok(false);
+            }
+        };
+
+    // Build the right leaf block (fixup-applied view first, then USA for disk).
+    let usn = u16::from_le_bytes(leaf_view[0x28..0x2A].try_into().unwrap_or([1, 0]));
+    let mut right_disk = match crate::index::build_leaf_indx_block(
+        alloc_plan.new_vcn,
+        block_size,
+        vol.boot.bytes_per_sector,
+        &right_pairs,
+        usn.wrapping_add(1).max(1),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("note: leaf split declined (right block: {e})");
+            return Ok(false);
+        }
+    };
+    // For insertion we need a fixup-applied view of the right block.
+    let mut right_view = right_disk.clone();
+    if crate::mst::apply_usa_fixups(
+        &mut right_view,
+        vol.boot.bytes_per_sector,
+        "split-right",
+    )
+    .is_err()
+    {
+        println!("note: leaf split declined (right USA)");
+        return Ok(false);
+    }
+
+    // Decide which half receives the new entry.
+    let go_right = {
+        // Compare against median key name.
+        let key_len =
+            u16::from_le_bytes(median_entry[10..12].try_into().unwrap()) as usize;
+        if median_entry.len() >= 16 + key_len {
+            if let Ok(f) =
+                crate::filename::FileNameAttr::parse(&median_entry[16..16 + key_len])
+            {
+                upcase.collate_names(name_units, &f.name_units) == std::cmp::Ordering::Greater
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    let insert_ok = if go_right {
+        insert_sorted_in_view(&mut right_view, entry, name_units, upcase).is_ok()
+    } else {
+        insert_sorted_in_view(&mut left, entry, name_units, upcase).is_ok()
+    };
+    if !insert_ok {
+        println!("note: leaf split declined (insert still does not fit)");
+        return Ok(false);
+    }
+
+    // Promote median into INDEX_ROOT when it is the direct parent of this leaf
+    // (single-level tree: root entries' children include leaf_vcn).
+    let mut root_writes = Vec::new();
+    let root_rec = &root_records[0];
+    let root_attr = match crate::index::i30_of(root_records) {
+        Ok(Some((r, _))) => r,
+        _ => return Ok(false),
+    };
+    // Resident INDEX_ROOT content lives in the MFT record.
+    let content_ofs = u16::from_le_bytes(
+        root_rec.raw[root_attr.offset + 20..root_attr.offset + 22]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let content_abs = root_attr.offset + content_ofs;
+    // INDEX_ROOT attribute value starts with type/collation/... then INDEX_HEADER at +16.
+    // `root_data` is that value. Try inserting median before the end marker.
+    let mut new_root_data = root_data.to_vec();
+    // entries live at IndexRoot::entries — INDEX_HEADER at offset 16 within root_data.
+    let ih = 16usize;
+    if new_root_data.len() < ih + 16 {
+        println!("note: leaf split declined (INDEX_ROOT too small)");
+        return Ok(false);
+    }
+    let entries_rel =
+        u32::from_le_bytes(new_root_data[ih..ih + 4].try_into().unwrap()) as usize;
+    let index_length =
+        u32::from_le_bytes(new_root_data[ih + 4..ih + 8].try_into().unwrap()) as usize;
+    let allocated =
+        u32::from_le_bytes(new_root_data[ih + 8..ih + 12].try_into().unwrap()) as usize;
+    let entries_start = ih + entries_rel;
+    let entries_end = ih + index_length;
+    if index_length + median_entry.len() > allocated {
+        println!("note: leaf split declined (INDEX_ROOT has no room for median)");
+        return Ok(false);
+    }
+    // Verify this leaf is a direct child of INDEX_ROOT.
+    let mut is_direct = false;
+    let mut pos = entries_start;
+    while pos + 16 <= entries_end && pos + 16 <= new_root_data.len() {
+        let len =
+            u16::from_le_bytes(new_root_data[pos + 8..pos + 10].try_into().unwrap()) as usize;
+        if len < 16 {
+            break;
+        }
+        let flags =
+            u16::from_le_bytes(new_root_data[pos + 12..pos + 14].try_into().unwrap());
+        if flags & crate::index::IE_NODE != 0 && len >= 8 {
+            let child = u64::from_le_bytes(
+                new_root_data[pos + len - 8..pos + len]
+                    .try_into()
+                    .unwrap(),
+            );
+            if child == leaf_vcn {
+                is_direct = true;
+            }
+        }
+        if flags & crate::index::IE_END != 0 {
+            break;
+        }
+        pos += len;
+    }
+    if !is_direct {
+        println!("note: leaf split declined (leaf parent is not INDEX_ROOT; multi-level MVP not implemented)");
+        return Ok(false);
+    }
+    // Insert median before the end marker (pos at end entry).
+    let insert_at = pos;
+    new_root_data.splice(
+        insert_at..insert_at,
+        median_entry.iter().copied(),
+    );
+    let new_index_length = index_length + median_entry.len();
+    new_root_data[ih + 4..ih + 8].copy_from_slice(&(new_index_length as u32).to_le_bytes());
+
+    // Patch resident attribute length + content length in the MFT record.
+    let mut new_rec = root_rec.raw.clone();
+    let old_content_len = u32::from_le_bytes(
+        new_rec[root_attr.offset + 16..root_attr.offset + 20]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if new_root_data.len() > old_content_len {
+        // Growing resident content: only if the attribute total length allows.
+        let attr_len = u32::from_le_bytes(
+            new_rec[root_attr.offset + 4..root_attr.offset + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let needed = content_ofs + new_root_data.len();
+        if needed > attr_len {
+            println!("note: leaf split declined (INDEX_ROOT attribute cannot grow)");
+            return Ok(false);
+        }
+        new_rec[root_attr.offset + 16..root_attr.offset + 20]
+            .copy_from_slice(&(new_root_data.len() as u32).to_le_bytes());
+    }
+    if content_abs + new_root_data.len() > new_rec.len() {
+        println!("note: leaf split declined (INDEX_ROOT overflows MFT record)");
+        return Ok(false);
+    }
+    new_rec[content_abs..content_abs + new_root_data.len()].copy_from_slice(&new_root_data);
+    // USA-transform the MFT record for write.
+    if crate::index::apply_usa_transform(&mut new_rec, vol.boot.bytes_per_sector).is_err() {
+        // MFT records use mst fixups the same way.
+        println!("note: leaf split declined (root record USA)");
+        return Ok(false);
+    }
+    let root_off = vol.record_offset(5)?;
+    root_writes.push(PlannedWrite {
+        offset: root_off,
+        old: {
+            let mut o = vec![0u8; new_rec.len()];
+            let _ = vol.disk.read_exact_at(&mut o, root_off);
+            o
+        },
+        new: new_rec,
+        live_source: None,
     });
 
-    Ok(())
+    // Left leaf → disk (USA transform).
+    let mut left_disk = left;
+    let alloc_sz = (block_size - 24) as u32;
+    left_disk[32..36].copy_from_slice(&alloc_sz.to_le_bytes());
+    if crate::index::apply_usa_transform(&mut left_disk, vol.boot.bytes_per_sector).is_err() {
+        println!("note: leaf split declined (left USA)");
+        return Ok(false);
+    }
+    // Right leaf: rebuild from right_view after insert.
+    right_disk = right_view;
+    right_disk[32..36].copy_from_slice(&alloc_sz.to_le_bytes());
+    if crate::index::apply_usa_transform(&mut right_disk, vol.boot.bytes_per_sector).is_err() {
+        println!("note: leaf split declined (right USA after insert)");
+        return Ok(false);
+    }
+
+    let mut writes = root_writes;
+    writes.push(PlannedWrite {
+        offset: leaf_disk_off,
+        old: leaf_view.to_vec(),
+        new: left_disk,
+        live_source: None,
+    });
+    writes.push(PlannedWrite {
+        offset: alloc_plan.disk_offset,
+        old: vec![0u8; block_size], // new block; old may be stale
+        new: right_disk,
+        live_source: None,
+    });
+    for (off, old, new) in &alloc_plan.volume_bitmap_writes {
+        writes.push(PlannedWrite {
+            offset: *off,
+            old: vec![*old],
+            new: vec![*new],
+            live_source: None,
+        });
+    }
+    if let Some((off, old, new)) = alloc_plan.i30_bitmap_write {
+        writes.push(PlannedWrite {
+            offset: off,
+            old: vec![old],
+            new: vec![new],
+            live_source: None,
+        });
+    }
+    // Extend INDEX_ALLOCATION runlist in the directory MFT record when needed.
+    if let Some(ref new_runs) = alloc_plan.extended_runs {
+        let mut rec_raw = root_records
+            .iter()
+            .find(|r| r.number == alloc.record.number)
+            .map(|r| r.raw.clone())
+            .unwrap_or_else(|| alloc.record.raw.clone());
+        // Record may already be USA-transformed on disk; work on fixup-applied copy.
+        if crate::alloc::patch_nonresident_runlist(
+            &mut rec_raw,
+            alloc.offset,
+            new_runs,
+            vol.bytes_per_cluster(),
+        )
+        .is_err()
+        {
+            println!("note: leaf split declined (INDEX_ALLOCATION runlist does not fit)");
+            return Ok(false);
+        }
+        if crate::index::apply_usa_transform(&mut rec_raw, vol.boot.bytes_per_sector).is_err() {
+            println!("note: leaf split declined (alloc record USA)");
+            return Ok(false);
+        }
+        let off = vol.record_offset(alloc.record.number)?;
+        writes.push(PlannedWrite {
+            offset: off,
+            old: {
+                let mut o = vec![0u8; rec_raw.len()];
+                let _ = vol.disk.read_exact_at(&mut o, off);
+                o
+            },
+            new: rec_raw,
+            live_source: None,
+        });
+    }
+
+    let _ = root_index; // used for flags earlier in caller
+    plan.actions.push(FixAction {
+        code: "found000-entry-split".into(),
+        description: format!(
+            "split root leaf VCN {leaf_vcn} → +VCN {}, insert found.000",
+            alloc_plan.new_vcn
+        ),
+        writes,
+    });
+    Ok(true)
 }
 
 /// Write one attribute (header + content) at `off` in an MFT record under

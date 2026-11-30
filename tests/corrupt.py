@@ -7,7 +7,12 @@ Modes:
   clean-dirty  - clear the dirty flag (inverse helper)
   mftmirr      - flip a byte in $MFTMirr record 3 (stale mirror)
   boot         - destroy the primary boot sector
+  boot-shred   - destroy primary + backup boot (forces bootless recover)
+  mft-shred    - zero random mid-range user MFT records (salvage test)
+  win-name     - rewrite a user $FILE_NAME to contain a Windows-illegal ':'
+  full-leaf    - shrink root leaf allocated_size to index_length (forces split)
 """
+import random
 import struct
 import sys
 
@@ -241,8 +246,9 @@ def main():
             if not victim_entry:
                 raise SystemExit("entry for file5.txt not found")
             e = victim_entry
-            # Corrupt the entry: name byte + mft_ref -> record 0.
-            img[e + 16 + 0x42] ^= 0xFF
+            # Point the index entry at record 0 (dangling) without touching
+            # sector-tail bytes so the INDX USA stays valid. Combined with the
+            # $FILE_NAME parent flip below, this is a found.000-class orphan.
             struct.pack_into("<Q", img, e, 0)
             # Find file5.txt's record via its $FILE_NAME across the MFT.
             for n in range(16, 2048):
@@ -267,6 +273,129 @@ def main():
                             return
                     p += ln
             raise SystemExit("file5.txt record not found")
+
+        elif mode == "full-leaf":
+            # Find the first INDX leaf of the root and set allocated_size ==
+            # index_length so the next insert must split.
+            f.seek(0)
+            img = bytearray(f.read())
+            # Root $INDEX_ALLOCATION typically starts after system files.
+            pos = img.find(b"INDX", rec0_off)
+            found = False
+            while pos >= 0 and pos + 0x28 < len(img):
+                # INDEX_HEADER at +0x18: entries_off, index_length, allocated, flags
+                index_length = struct.unpack_from("<I", img, pos + 0x1C)[0]
+                allocated = struct.unpack_from("<I", img, pos + 0x20)[0]
+                flags = struct.unpack_from("<I", img, pos + 0x24)[0]
+                # Leaf nodes have flags bit0 clear in INDEX_HEADER ih_flags (u8 at +0x24).
+                if (flags & 1) == 0 and allocated > index_length >= 0x20:
+                    struct.pack_into("<I", img, pos + 0x20, index_length)
+                    found = True
+                    print(f"INDX at {pos}: allocated_size shrunk {allocated} -> {index_length}")
+                    break
+                pos = img.find(b"INDX", pos + 1)
+            if not found:
+                raise SystemExit("no leaf INDX found to shrink")
+            f.seek(0)
+            f.write(img)
+            return
+
+        elif mode == "win-name":
+            # Plant a Win32-illegal ':' inside a POSIX/Win32 $FILE_NAME so
+            # chkntfs check emits filename.windows-illegal.
+            for n in range(16, 512):
+                off = rec0_off + n * rec_size
+                f.seek(off)
+                rec = bytearray(f.read(rec_size))
+                if rec[0:4] != b"FILE" or not (rec[0x16] & 0x01) or (rec[0x16] & 0x02):
+                    continue
+                aoff = u16(rec, 0x14)
+                p = aoff
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    if t == 0x30 and rec[p + 8] == 0:  # resident $FILE_NAME
+                        coff = u16(rec, p + 20)
+                        name_type = rec[p + coff + 0x41]
+                        name_len = rec[p + coff + 0x40]
+                        if name_type == 0x02 or name_len < 1:  # skip DOS-only
+                            p += ln
+                            continue
+                        # Replace first UTF-16 code unit with ':'.
+                        name_off = p + coff + 0x42
+                        rec[name_off] = ord(":")
+                        rec[name_off + 1] = 0
+                        f.seek(off)
+                        f.write(rec)
+                        print(f"record {n}: $FILE_NAME first char set to ':' (windows-illegal)")
+                        return
+                    p += ln
+            raise SystemExit("no suitable $FILE_NAME for win-name")
+
+        elif mode == "boot-shred":
+            # Destroy primary boot, the NTFS backup sector, and any trailing
+            # boot copies in file slack past total_sectors (mkntfs images often
+            # have an extra sector).
+            total_sectors = u64(boot, 0x28)
+            bak_off = (total_sectors - 1) * bps
+            f.seek(0, 2)
+            file_size = f.tell()
+            f.seek(0)
+            f.write(b"\x00" * 512)
+            f.seek(512)
+            f.write(b"\x00" * 512)
+            f.seek(bak_off)
+            f.write(b"\x00" * 512)
+            # Wipe every trailing 512-byte sector that still looks like a boot.
+            off = max(bak_off, file_size - 8 * 512)
+            while off + 512 <= file_size:
+                f.seek(off)
+                sec = f.read(512)
+                if sec[3:11] == b"NTFS    " or off >= bak_off:
+                    f.seek(off)
+                    f.write(b"\x00" * 512)
+                off += 512
+            # Wrong-geometry traps: plant fake OEM labels with nonsense geometry.
+            for trap in (4096, 8192, max(0, bak_off - 4096)):
+                if trap <= 0 or trap + 512 >= bak_off:
+                    continue
+                fake = bytearray(b"\x00" * 512)
+                fake[3:11] = b"NTFS    "
+                struct.pack_into("<H", fake, 11, 512)
+                fake[13] = 1  # 512-byte clusters — wrong
+                struct.pack_into("<Q", fake, 0x28, total_sectors)
+                struct.pack_into("<Q", fake, 0x30, 999999)  # nonsense MFT LCN
+                struct.pack_into("<H", fake, 510, 0xAA55)
+                f.seek(trap)
+                f.write(fake)
+            print(f"primary + backup boot shredded (backup was at {bak_off})")
+            return
+
+        elif mode == "mft-shred":
+            # Zero a handful of in-use user MFT records so salvage must skip them.
+            rng = random.Random(42)
+            shredded = []
+            for n in range(16, 256):
+                off = rec0_off + n * rec_size
+                f.seek(off)
+                rec = bytearray(f.read(rec_size))
+                if rec[0:4] != b"FILE":
+                    continue
+                flags = u16(rec, 0x16)
+                if not (flags & 0x0001):
+                    continue
+                if flags & 0x0002:
+                    continue  # skip directories
+                if rng.random() < 0.15:
+                    f.seek(off)
+                    f.write(b"\x00" * rec_size)
+                    shredded.append(n)
+                if len(shredded) >= 8:
+                    break
+            print(f"shredded MFT records: {shredded}")
+            return
 
         raise SystemExit(f"unknown mode {mode}")
 

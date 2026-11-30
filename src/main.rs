@@ -1,3 +1,4 @@
+mod alloc;
 mod attr;
 mod attrdef;
 mod boot;
@@ -11,11 +12,13 @@ mod index;
 mod logfile;
 mod mft;
 mod mst;
+mod recover;
 mod runlist;
 mod stdinfo;
 mod upcase;
 mod viewindex;
 mod volume;
+mod winnames;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -64,6 +67,28 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Extract files from an unmountable NTFS volume (read-only on source)
+    Recover {
+        device: PathBuf,
+        /// Directory to write recovered files and the JSONL manifest into
+        #[arg(long)]
+        output: PathBuf,
+        /// On I/O errors, retry sector-by-sector and zero-fill bad sectors
+        #[arg(long)]
+        rescue: bool,
+        /// Record SHA-256 of each recovered file in the manifest
+        #[arg(long)]
+        hash: bool,
+        /// Only extract paths matching this glob (e.g. '*.jpg')
+        #[arg(long)]
+        include: Option<String>,
+        /// Skip files larger than N bytes
+        #[arg(long)]
+        max_size: Option<u64>,
+        /// Build the file list and write the manifest without extracting contents
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -78,7 +103,43 @@ fn main() -> Result<()> {
             force,
             dry_run,
         } => cmd_fix(&device, yes, deep, force, dry_run),
+        Cmd::Recover {
+            device,
+            output,
+            rescue,
+            hash,
+            include,
+            max_size,
+            dry_run,
+        } => cmd_recover(&device, output, rescue, hash, include, max_size, dry_run),
     }
+}
+
+fn cmd_recover(
+    path: &std::path::Path,
+    output: PathBuf,
+    rescue: bool,
+    hash: bool,
+    include: Option<String>,
+    max_size: Option<u64>,
+    dry_run: bool,
+) -> Result<()> {
+    let opts = recover::RecoverOptions {
+        output,
+        rescue,
+        hash,
+        include,
+        max_size,
+        dry_run,
+    };
+    println!(
+        "recovering from {} → {}{}",
+        path.display(),
+        opts.output.display(),
+        if rescue { " (rescue mode)" } else { "" }
+    );
+    recover::run_recover_disk(path, &opts)?;
+    Ok(())
 }
 
 fn cmd_info(path: &std::path::Path) -> Result<()> {

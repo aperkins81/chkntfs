@@ -714,3 +714,151 @@ pub fn build_leaf_indx_block(
     }
     Ok(block)
 }
+
+/// One leaf entry as owned bytes (mft_ref + key), excluding end markers.
+#[derive(Debug, Clone)]
+pub struct OwnedLeafEntry {
+    pub mft_ref: u64,
+    pub key: Vec<u8>,
+    pub raw: Vec<u8>,
+}
+
+/// Parse non-end entries from a fixup-applied leaf view.
+pub fn collect_leaf_entries(view: &[u8]) -> Result<Vec<OwnedLeafEntry>> {
+    let entries_offset = u32::from_le_bytes(view[24..28].try_into().unwrap()) as usize + 24;
+    let index_length = u32::from_le_bytes(view[28..32].try_into().unwrap()) as usize;
+    let end = 24 + index_length;
+    let mut out = Vec::new();
+    let mut pos = entries_offset;
+    while pos + 16 <= end {
+        let len = u16::from_le_bytes(view[pos + 8..pos + 10].try_into().unwrap()) as usize;
+        if len < 16 || pos + len > view.len() {
+            return Err(NtfsError::Parse("malformed leaf entry during split".into()));
+        }
+        let flags = u16::from_le_bytes(view[pos + 12..pos + 14].try_into().unwrap());
+        if flags & IE_END != 0 {
+            break;
+        }
+        let key_len = u16::from_le_bytes(view[pos + 10..pos + 12].try_into().unwrap()) as usize;
+        let mft_ref = u64::from_le_bytes(view[pos..pos + 8].try_into().unwrap());
+        let key = view[pos + 16..pos + 16 + key_len].to_vec();
+        out.push(OwnedLeafEntry {
+            mft_ref,
+            key,
+            raw: view[pos..pos + len].to_vec(),
+        });
+        pos += len;
+    }
+    Ok(out)
+}
+
+/// Split a leaf: keep entries[0..median) in `left_view` (cut in place), return
+/// the median entry (to promote, with NODE + child_vcn = `right_vcn`), and the
+/// right-side entries (median+1..). Requires at least 3 entries.
+pub fn split_leaf_entries(
+    left_view: &mut [u8],
+    right_vcn: u64,
+) -> Result<(Vec<u8> /*median_node_entry*/, Vec<(u64, Vec<u8>)> /*right*/)> {
+    let entries = collect_leaf_entries(left_view)?;
+    if entries.len() < 3 {
+        return Err(NtfsError::Parse(
+            "leaf too small to split (need >= 3 entries)".into(),
+        ));
+    }
+    let mid = entries.len() / 2;
+    let median = &entries[mid];
+    let right: Vec<(u64, Vec<u8>)> = entries[mid + 1..]
+        .iter()
+        .map(|e| (e.mft_ref, e.key.clone()))
+        .collect();
+
+    // Build NODE entry for parent: same key/mft_ref, flag NODE, child = right_vcn.
+    let key = &median.key;
+    let entry_len = (16 + key.len() + 8 + 7) & !7;
+    let mut med = vec![0u8; entry_len];
+    med[0..8].copy_from_slice(&median.mft_ref.to_le_bytes());
+    med[8..10].copy_from_slice(&(entry_len as u16).to_le_bytes());
+    med[10..12].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    med[12..14].copy_from_slice(&IE_NODE.to_le_bytes());
+    med[16..16 + key.len()].copy_from_slice(key);
+    let vcn_at = entry_len - 8;
+    med[vcn_at..vcn_at + 8].copy_from_slice(&right_vcn.to_le_bytes());
+
+    // Rebuild left half in place: entries[0..mid] + end marker.
+    let left_pairs: Vec<(u64, Vec<u8>)> = entries[..mid]
+        .iter()
+        .map(|e| (e.mft_ref, e.key.clone()))
+        .collect();
+    let entries_offset = u32::from_le_bytes(left_view[24..28].try_into().unwrap()) as usize + 24;
+    let allocated = u32::from_le_bytes(left_view[32..36].try_into().unwrap()) as usize;
+    // Clear the old entries region.
+    let clear_to = (24 + allocated).min(left_view.len());
+    for b in &mut left_view[entries_offset..clear_to] {
+        *b = 0;
+    }
+    let mut pos = entries_offset;
+    for (mft_ref, key) in &left_pairs {
+        let entry_len = (16 + key.len() + 7) & !7;
+        if pos + entry_len + 0x10 > left_view.len() {
+            return Err(NtfsError::Parse("left half overflows leaf".into()));
+        }
+        left_view[pos..pos + 8].copy_from_slice(&mft_ref.to_le_bytes());
+        left_view[pos + 8..pos + 10].copy_from_slice(&(entry_len as u16).to_le_bytes());
+        left_view[pos + 10..pos + 12].copy_from_slice(&(key.len() as u16).to_le_bytes());
+        left_view[pos + 16..pos + 16 + key.len()].copy_from_slice(key);
+        pos += entry_len;
+    }
+    left_view[pos..pos + 8].fill(0);
+    left_view[pos + 8..pos + 10].copy_from_slice(&0x10u16.to_le_bytes());
+    left_view[pos + 12..pos + 14].copy_from_slice(&IE_END.to_le_bytes());
+    pos += 0x10;
+    left_view[28..32].copy_from_slice(&((pos - 24) as u32).to_le_bytes());
+
+    Ok((med, right))
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn split_needs_three_entries() {
+        let mut block = build_leaf_indx_block(
+            0,
+            4096,
+            512,
+            &[
+                (1, vec![0u8; 0x42]),
+                (2, vec![1u8; 0x42]),
+            ],
+            1,
+        )
+        .unwrap();
+        crate::mst::apply_usa_fixups(&mut block, 512, "test").unwrap();
+        let err = split_leaf_entries(&mut block, 1).unwrap_err();
+        assert!(err.to_string().contains("too small"));
+    }
+
+    #[test]
+    fn split_three_entries_ok() {
+        let keys: Vec<(u64, Vec<u8>)> = (0..3u64)
+            .map(|i| {
+                let mut k = vec![0u8; 0x44]; // 0x42 header + 1 UTF-16 char
+                k[0x40] = 1; // name_length
+                k[0x42] = b'a' + i as u8;
+                k[0x43] = 0;
+                (10 + i, k)
+            })
+            .collect();
+        let mut block = build_leaf_indx_block(0, 4096, 512, &keys, 1).unwrap();
+        crate::mst::apply_usa_fixups(&mut block, 512, "test").unwrap();
+        let (med, right) = split_leaf_entries(&mut block, 7).unwrap();
+        assert_eq!(right.len(), 1);
+        assert_eq!(med.len() >= 24, true);
+        let flags = u16::from_le_bytes(med[12..14].try_into().unwrap());
+        assert_eq!(flags & IE_NODE, IE_NODE);
+        let child = u64::from_le_bytes(med[med.len() - 8..].try_into().unwrap());
+        assert_eq!(child, 7);
+        assert_eq!(collect_leaf_entries(&block).unwrap().len(), 1);
+    }
+}

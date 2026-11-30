@@ -2,10 +2,19 @@
 name = "chkntfs"
 version = "0.1.0"
 edition = "2024"
+description = "Linux-native NTFS consistency checker, repair, and read-only recovery tool"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/CHANGE_ME/chkntfs"
+homepage = "https://github.com/CHANGE_ME/chkntfs"
+keywords = ["ntfs", "filesystem", "chkdsk", "recovery", "linux"]
+categories = ["command-line-utilities", "filesystem"]
+authors = ["Andrew Perkins"]
 
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10"
 thiserror = "2.0.21"

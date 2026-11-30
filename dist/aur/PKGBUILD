@@ -1,0 +1,51 @@
+# Maintainer: Andrew Perkins <aperkins81@gmail.com>
+#
+# Before first upload:
+#   1. Publish the source to a public git host and set url/source below.
+#   2. Replace CHANGE_ME placeholders.
+#   3. makepkg -s && namcap PKGBUILD chkntfs-*.pkg.tar.zst
+#   4. makepkg --printsrcinfo > .SRCINFO
+#
+# See ../../PACKAGING.md
+
+pkgname=chkntfs
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Linux-native NTFS checker, repair, and read-only recovery tool"
+arch=('x86_64' 'aarch64')
+url="https://github.com/CHANGE_ME/chkntfs"
+license=('MIT')
+depends=('gcc-libs')
+optdepends=(
+  'ntfs-3g: mount/probe the volume after repair; userspace NTFS utilities'
+)
+makedepends=('cargo')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP') # replace with real checksum after the v0.1.0 tag exists: updpkgsums
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 chkntfs.1 "$pkgdir/usr/share/man/man1/chkntfs.1"
+}

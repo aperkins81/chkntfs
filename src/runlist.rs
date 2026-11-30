@@ -110,9 +110,133 @@ pub fn total_vcn_length(runs: &[Run]) -> u64 {
     runs.last().map(|r| r.vcn + r.length).unwrap_or(0)
 }
 
+fn nbytes_unsigned(v: u64) -> usize {
+    if v == 0 {
+        return 1;
+    }
+    ((64 - v.leading_zeros() + 7) / 8) as usize
+}
+
+fn nbytes_signed(v: i64) -> usize {
+    // Minimal two's-complement width that round-trips.
+    for n in 1..=8 {
+        let shift = 64 - n * 8;
+        if (v << shift) >> shift == v {
+            return n;
+        }
+    }
+    8
+}
+
+/// Encode a runlist (inverse of `decode`), including a terminating 0 byte.
+pub fn encode(runs: &[Run]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut prev_lcn: i64 = 0;
+    let mut expect_vcn = 0u64;
+    for run in runs {
+        if run.vcn != expect_vcn {
+            return Err(NtfsError::Parse(format!(
+                "runlist encode: VCN gap (expected {expect_vcn}, got {})",
+                run.vcn
+            )));
+        }
+        if run.length == 0 {
+            return Err(NtfsError::Parse("runlist encode: zero-length run".into()));
+        }
+        let len_size = nbytes_unsigned(run.length);
+        let (off_size, delta) = match run.lcn {
+            None => (0usize, 0i64), // sparse: omit offset
+            Some(lcn) => {
+                let delta = lcn as i64 - prev_lcn;
+                prev_lcn = lcn as i64;
+                (nbytes_signed(delta), delta)
+            }
+        };
+        out.push(((off_size as u8) << 4) | (len_size as u8));
+        for i in 0..len_size {
+            out.push(((run.length >> (8 * i)) & 0xFF) as u8);
+        }
+        for i in 0..off_size {
+            out.push(((delta >> (8 * i)) & 0xFF) as u8);
+        }
+        expect_vcn += run.length;
+    }
+    out.push(0);
+    Ok(out)
+}
+
+/// Append `length` clusters starting at `lcn` to an existing runlist, merging
+/// with the last run when contiguous.
+pub fn append_run(runs: &mut Vec<Run>, lcn: u64, length: u64) {
+    if length == 0 {
+        return;
+    }
+    let next_vcn = total_vcn_length(runs);
+    if let Some(last) = runs.last_mut() {
+        if let Some(last_lcn) = last.lcn {
+            if last_lcn + last.length == lcn {
+                last.length += length;
+                return;
+            }
+        }
+    }
+    runs.push(Run {
+        vcn: next_vcn,
+        lcn: Some(lcn),
+        length,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_roundtrip_single() {
+        let runs = vec![Run {
+            vcn: 0,
+            lcn: Some(0x10),
+            length: 0x20,
+        }];
+        let enc = encode(&runs).unwrap();
+        let dec = decode(&enc).unwrap();
+        assert_eq!(dec, runs);
+    }
+
+    #[test]
+    fn encode_roundtrip_sparse_and_delta() {
+        let runs = vec![
+            Run {
+                vcn: 0,
+                lcn: Some(100),
+                length: 8,
+            },
+            Run {
+                vcn: 8,
+                lcn: None,
+                length: 2,
+            },
+            Run {
+                vcn: 10,
+                lcn: Some(50),
+                length: 4,
+            },
+        ];
+        let enc = encode(&runs).unwrap();
+        assert_eq!(decode(&enc).unwrap(), runs);
+    }
+
+    #[test]
+    fn append_merges_contiguous() {
+        let mut runs = vec![Run {
+            vcn: 0,
+            lcn: Some(10),
+            length: 2,
+        }];
+        append_run(&mut runs, 12, 3);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].length, 5);
+    }
 
     #[test]
     fn decodes_single_run() {

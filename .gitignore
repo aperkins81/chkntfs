@@ -2,3 +2,6 @@
 tests/fixtures/*.img
 tests/fixtures/base.img
 tests/fixtures/pop.img
+tests/fixtures/pop_src/
+tests/fixtures/pop.sha256
+tests/fixtures/recover_*/

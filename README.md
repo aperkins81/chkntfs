@@ -12,9 +12,10 @@ and fixes the safe, well-understood problems itself.
 Usage: chkntfs <COMMAND>
 
 Commands:
-  info    Show volume geometry and metadata (read-only)
-  check   Run consistency checks (read-only)
-  fix     Repair problems found on the volume
+  info     Show volume geometry and metadata (read-only)
+  check    Run consistency checks (read-only)
+  fix      Repair problems found on the volume
+  recover  Extract files from an unmountable volume (read-only on source)
 ```
 
 ## What it checks
@@ -40,9 +41,16 @@ Commands:
 - USN change journal reporting; extended attribute (`$EA`) chain validation
 - Compressed file data: compression units are actually decompressed and
   verified (libntfs-3g `ntfs_decompress` port)
+- Windows-illegal names (`filename.windows-illegal` warnings): forbidden
+  chars, trailing `.`/` `, reserved `CON`/`PRN`/`COM1`–`9`/`LPT1`–`9` —
+  same rules as the Arch Wiki / ntfs-3g `windows_names` mount option
 
 `check` exits non-zero when errors are found, prints severities, and speaks
 JSON (`--json`).
+
+If the kernel `ntfs3` driver refuses a volume with `volume is dirty and
+"force" flag is not set`, run `chkntfs fix <dev> --yes` (after a dry-run)
+rather than mounting with `force`.
 
 ## What it fixes
 
@@ -57,6 +65,7 @@ JSON (`--json`).
 | insert/replace index entries | missing entries inserted at the collation-correct leaf position; corrupted keys replaced; dangling crash-garbage entries removed |
 | complete interrupted renames | sync index entry ↔ `$FILE_NAME` parent both directions |
 | found.000 adoption | genuine orphans (invalid parent, no entry anywhere) get a new `found.000` directory in the root |
+| found.000 leaf split | when the target root leaf is full, allocate a new index VCN, split the leaf, promote the median into `INDEX_ROOT` (declines cleanly if the root has no room) |
 | `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
 | link counts | MFT record link count repaired to match `$FILE_NAME` count |
 | `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
@@ -71,6 +80,33 @@ Safety properties:
 - refuses to clear the dirty flag while other structural errors remain
   (unless you insist with `--force`) — those genuinely need Windows chkdsk
 - opens the device read-only for everything except `fix --yes`
+
+## Recovery
+
+When a volume will not mount and `fix` cannot make it mountable, `recover`
+pulls files **out** — always read-only on the source, writing only to
+`--output`:
+
+```sh
+chkntfs recover /dev/sdX --output /tmp/recovered
+chkntfs recover broken.img --output /tmp/out --rescue --hash
+chkntfs recover broken.img --output /tmp/out --dry-run   # list only
+```
+
+| capability | notes |
+|---|---|
+| boot present | walks the MFT, rebuilds paths from `$FILE_NAME` parents |
+| boot destroyed | bootless MFT discovery (FILE scan + self-validating cluster size via `$MFT` runlist) |
+| `--rescue` | on I/O error, retry sector-by-sector (ntfsclone-style); zero-fill bad sectors; mark file `partial` |
+| shredded MFT | extracts every file whose records still parse; others appear in the JSONL manifest |
+| lost+found | cycles / missing parents land under `lost+found/` with sanitized names |
+| named streams (ADS) | extracted as `path:stream`; `stream` field in the manifest |
+| reparse / junctions | noted in the manifest (tag decoded); targets are not followed |
+| encrypted streams | skipped with an `encrypted` manifest note (out of scope) |
+
+A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
+status (`ok` / `partial` / `failed` / `skipped` / `encrypted`), optional
+stream name, SHA-256, and unreadable byte ranges.
 
 ## Why the fix semantics are trustworthy
 
@@ -90,24 +126,35 @@ cargo build --release
 sudo ./target/release/chkntfs check /dev/sdX
 sudo ./target/release/chkntfs fix /dev/sdX          # dry-run, prints plan
 sudo ./target/release/chkntfs fix /dev/sdX --yes    # apply
+./target/release/chkntfs recover /dev/sdX --output /tmp/out --dry-run
 ```
 
 The test suite builds deliberately-corrupted NTFS images with `mkntfs` and
-verifies repairs with `ntfs-3g.probe`:
+verifies repairs with `ntfs-3g.probe`, plus recover scenarios (byte-identical
+extract, boot-shred, mft-shred, rescue):
 
 ```sh
-tests/make_fixtures.sh    # builds fixtures, corrupts them, runs check/fix/probe
+tests/populate_pop.sh     # build populated fixture + sha256 manifest
+tests/make_fixtures.sh    # builds fixtures, corrupts them, runs check/fix/recover
 cargo test
 ```
 
 ## Out of scope (for now)
 
-- B-tree node splits: orphan insertion into a *full* leaf declines cleanly
-  (found.000 keeps a resident index by design); a splitting insert is the
-  remaining chkdsk primitive.
+- Recursive index parent splits / converting small `INDEX_ROOT`-only
+  directories to allocation (leaf split into `INDEX_ROOT` with room is
+  supported; deeper trees still decline cleanly).
 - Windows-only semantics: USN journal repair, quota repair, full `$LogFile`
-  transaction replay.
+  transaction replay, EFS decryption.
+- Signature carving (PhotoRec-style) for MFT-less volumes — possible R4.
+- Journal-based deleted-file undeletion (`ntfsrecover` territory).
+- Writing anything to the source volume during recovery.
+
+## Packaging (AUR)
+
+See [PACKAGING.md](PACKAGING.md) for Arch/AUR/`optdepends` notes. A sample
+PKGBUILD lives in [dist/aur/PKGBUILD](dist/aur/PKGBUILD).
 
 ## License
 
-MIT.
+MIT — see [LICENSE](LICENSE).

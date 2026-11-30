@@ -1,0 +1,154 @@
+//! JSONL recovery manifest and human-readable summary.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use super::reader::UnreadableRange;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverStatus {
+    Ok,
+    Partial,
+    Failed,
+    Skipped,
+    Encrypted,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManifestEntry {
+    pub path: String,
+    pub mft_record: u64,
+    pub size: u64,
+    pub status: RecoverStatus,
+    /// Named `$DATA` stream name when this entry is an ADS (None = unnamed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<UnreadableRangeSer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnreadableRangeSer {
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl From<&UnreadableRange> for UnreadableRangeSer {
+    fn from(r: &UnreadableRange) -> Self {
+        Self {
+            offset: r.offset,
+            len: r.len,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RecoverStats {
+    pub extracted: u64,
+    pub partial: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub encrypted: u64,
+    pub bytes_written: u64,
+    pub unreadable_sectors: u64,
+}
+
+impl RecoverStats {
+    pub fn note(&mut self, entry: &ManifestEntry, sector_size: u64) {
+        match entry.status {
+            RecoverStatus::Ok => {
+                self.extracted += 1;
+                self.bytes_written += entry.size;
+            }
+            RecoverStatus::Partial => {
+                self.partial += 1;
+                self.bytes_written += entry.size;
+            }
+            RecoverStatus::Failed => self.failed += 1,
+            RecoverStatus::Skipped => self.skipped += 1,
+            RecoverStatus::Encrypted => self.encrypted += 1,
+        }
+        for r in &entry.unreadable {
+            self.unreadable_sectors += r.len.div_ceil(sector_size.max(1));
+        }
+    }
+}
+
+pub struct ManifestWriter {
+    path: PathBuf,
+    file: BufWriter<File>,
+    pub stats: RecoverStats,
+    sector_size: u64,
+}
+
+impl ManifestWriter {
+    pub fn create(dir: &Path, sector_size: u64) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("recover-manifest.jsonl");
+        let file = BufWriter::new(File::create(&path)?);
+        Ok(Self {
+            path,
+            file,
+            stats: RecoverStats::default(),
+            sector_size,
+        })
+    }
+
+    pub fn write_entry(&mut self, entry: &ManifestEntry) -> std::io::Result<()> {
+        self.stats.note(entry, self.sector_size);
+        serde_json::to_writer(&mut self.file, entry)?;
+        self.file.write_all(b"\n")?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<(PathBuf, RecoverStats)> {
+        self.file.flush()?;
+        Ok((self.path, self.stats))
+    }
+}
+
+pub fn print_summary(stats: &RecoverStats, manifest_path: &Path) {
+    println!("---");
+    println!(
+        "recovered: {} ok, {} partial, {} failed, {} skipped, {} encrypted",
+        stats.extracted, stats.partial, stats.failed, stats.skipped, stats.encrypted
+    );
+    println!(
+        "bytes written: {} | unreadable sectors: {}",
+        stats.bytes_written, stats.unreadable_sectors
+    );
+    println!("manifest: {}", manifest_path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_serializes() {
+        let e = ManifestEntry {
+            path: "a/b.txt".into(),
+            mft_record: 42,
+            size: 10,
+            status: RecoverStatus::Partial,
+            stream: None,
+            sha256: None,
+            unreadable: vec![UnreadableRangeSer {
+                offset: 100,
+                len: 512,
+            }],
+            reason: Some("bad sector".into()),
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains("\"partial\""));
+        assert!(s.contains("unreadable"));
+    }
+}

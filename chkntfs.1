@@ -1,0 +1,41 @@
+.TH CHKNTFS 1 "November 2026" "chkntfs 0.1.0" "User Commands"
+.SH NAME
+chkntfs \- Linux-native NTFS consistency checker, repair, and recovery
+.SH SYNOPSIS
+.B chkntfs
+.I COMMAND
+[OPTIONS]
+.SH DESCRIPTION
+chkntfs inspects and repairs NTFS volumes on Linux without requiring Windows
+chkdsk. It can clear the dirty flag that makes the
+.B ntfs3
+kernel driver refuse to mount, sync
+.BR $MFTMirr ,
+repair indexes, and extract files from unmountable volumes (read-only on the
+source device).
+.PP
+.B Warning:
+.B fix \-\-yes
+writes to the device. Always run a dry-run first and keep backups.
+.SH COMMANDS
+.TP
+.B info \fIDEVICE\fR
+Show volume geometry and metadata (read-only).
+.TP
+.B check \fIDEVICE\fR [\-\-quiet] [\-\-json]
+Run consistency checks (read-only). Exits non-zero when errors are found.
+.TP
+.B fix \fIDEVICE\fR [\-\-yes] [\-\-deep] [\-\-force] [\-\-dry\-run]
+Plan (and optionally apply) repairs. Without
+.B \-\-yes
+nothing is written.
+.TP
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-dry\-run]
+Extract files from a damaged volume. Never writes to
+.IR DEVICE .
+.SH SEE ALSO
+.BR ntfs-3g (8),
+.BR ntfsfix (8),
+.BR mount.ntfs (8)
+.SH AUTHOR
+chkntfs contributors

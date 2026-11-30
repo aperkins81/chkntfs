@@ -803,6 +803,41 @@ fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         rep.push(Severity::Ok, "filename.parents", "all $FILE_NAME parent references resolve to live directories");
     }
 
+    // Windows-illegal names (ArchWiki / ntfs-3g windows_names): warn only.
+    let mut win_illegal = 0usize;
+    for (n, info) in &recs {
+        for fname in &info.names {
+            if fname.is_dos_only() {
+                continue;
+            }
+            // Skip NTFS system metafile names ($MFT, …).
+            if fname.name.starts_with('$') {
+                continue;
+            }
+            if let Some(issue) = crate::winnames::windows_name_issue(&fname.name_units) {
+                if win_illegal < 32 {
+                    rep.push(
+                        Severity::Warn,
+                        "filename.windows-illegal",
+                        format!(
+                            "record {n} ({:?}): {} — Windows cannot open this name (windows_names)",
+                            fname.name,
+                            issue.describe()
+                        ),
+                    );
+                }
+                win_illegal += 1;
+            }
+        }
+    }
+    if win_illegal > 32 {
+        rep.push(
+            Severity::Warn,
+            "filename.windows-illegal",
+            format!("...and {} more Windows-illegal names", win_illegal - 32),
+        );
+    }
+
     // B2/B3: walk every directory's index, cross-check against FILE_NAMEs.
     let mut index_entries_checked = 0usize;
     let mut cross_errors = 0usize;
