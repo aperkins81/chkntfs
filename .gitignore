@@ -5,3 +5,9 @@ tests/fixtures/pop.img
 tests/fixtures/pop_src/
 tests/fixtures/pop.sha256
 tests/fixtures/recover_*/
+
+# AUR makepkg downloads / build trees
+dist/aur/*.tar.gz
+dist/aur/*.tar.zst
+dist/aur/pkg/
+dist/aur/src/

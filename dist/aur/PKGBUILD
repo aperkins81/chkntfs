@@ -16,7 +16,7 @@ optdepends=(
 )
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP') # replace with real checksum after the v0.1.0 tag exists: updpkgsums
+sha256sums=('f74305602c6b1ed7499b277764259e5166b52fe4a161019c0ef3100091435e2d')
 
 prepare() {
   cd "$pkgname-$pkgver"
