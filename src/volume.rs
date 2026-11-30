@@ -15,10 +15,14 @@ pub const MFT_VOLUME: u64 = 3;
 pub const MFT_ATTRDEF: u64 = 4;
 pub const MFT_ROOT: u64 = 5;
 pub const MFT_BITMAP: u64 = 6;
+#[allow(dead_code)]
 pub const MFT_BOOT: u64 = 7;
+#[allow(dead_code)]
 pub const MFT_BADCLUS: u64 = 8;
+#[allow(dead_code)]
 pub const MFT_SECURE: u64 = 9;
 pub const MFT_UPCASE: u64 = 10;
+#[allow(dead_code)]
 pub const MFT_EXTEND: u64 = 11;
 
 #[derive(Debug)]
@@ -200,6 +204,7 @@ pub struct VolumeInfo {
 impl VolumeInfo {
     pub const DIRTY: u16 = 0x0001;
     pub const CHKDSK_MOUNT_PENDING: u16 = 0x0002; // confirmed by ntfsfix analysis
+    #[allow(dead_code)]
     pub const RESIZED_LOGFILE: u16 = 0x0004;
 
     pub fn is_dirty(&self) -> bool {

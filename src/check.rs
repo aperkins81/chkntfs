@@ -3,13 +3,11 @@
 //! Everything here is best-effort: a parse failure in one record should be
 //! reported as a finding, not abort the whole scan.
 
-use crate::attr::{types, AttrData, Attribute};
+use crate::attr::{types, AttrData};
 use crate::error::Result;
-use crate::mft::MftRecord;
 use crate::runlist::Run;
 use crate::volume::{volume_metadata, NtfsVolume, MFT_MFT, MFT_MFTMIRR, MFT_VOLUME};
 use serde::Serialize;
-use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1462,33 +1460,3 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
     Ok(())
 }
 
-/// Helper used by fix mode later: set of clusters referenced by in-use records.
-pub fn referenced_clusters(vol: &NtfsVolume) -> Result<HashSet<u64>> {
-    let mut set = HashSet::new();
-    for n in 0..vol.mft_record_count() {
-        let rec = match vol.read_record(n) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        if !rec.is_in_use() {
-            continue;
-        }
-        for attr in rec.attributes().flatten() {
-            if let AttrData::NonResident { runlist, .. } = &attr.data {
-                for run in runlist {
-                    if let Some(lcn) = run.lcn {
-                        for c in lcn..lcn + run.length {
-                            set.insert(c);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(set)
-}
-
-/// Helper: find an unnamed attribute of a type in a record, with error string.
-pub fn attr_of<'a>(rec: &'a MftRecord, type_id: u32) -> Option<Attribute<'a>> {
-    rec.attributes().flatten().find(|a| a.type_id == type_id && a.name.is_empty())
-}

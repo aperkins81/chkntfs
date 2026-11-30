@@ -15,14 +15,14 @@ mount/probe volumes after repair; fixture scripts also use it.
 2. Commit all work on `master`/`main`, then tag the release:
 
    ```sh
-   git tag -a v0.1.0 -m "chkntfs 0.1.0"
+   git tag -a v0.1.1 -m "chkntfs 0.1.1"
    git push origin master
-   git push origin v0.1.0
+   git push origin v0.1.1
    ```
 
 3. Confirm the release tarball URL works:
 
-   `https://github.com/aperkins81/chkntfs/archive/refs/tags/v0.1.0.tar.gz`
+   `https://github.com/aperkins81/chkntfs/archive/refs/tags/v0.1.1.tar.gz`
 
 ## Build and test the package locally
 
@@ -51,7 +51,7 @@ extra-x86_64-build   # from the Arch `devtools` package
    cp dist/aur/PKGBUILD dist/aur/.SRCINFO aur-chkntfs/
    cd aur-chkntfs
    git add PKGBUILD .SRCINFO
-   git commit -m "Initial import: chkntfs 0.1.0"
+   git commit -m "chkntfs 0.1.1"
    git push
    ```
 

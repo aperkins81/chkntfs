@@ -33,12 +33,6 @@ pub struct RecoverVolume<R: SectorReader> {
 }
 
 impl RecoverVolume<crate::disk::Disk> {
-    /// Open using the primary (or backup) boot sector.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let disk = crate::disk::Disk::open_ro(path)?;
-        Self::from_disk_boot(disk)
-    }
-
     pub fn from_disk_boot(disk: crate::disk::Disk) -> Result<Self> {
         let size = disk.size();
         let mut boot_raw = vec![0u8; 512];
@@ -516,18 +510,6 @@ fn extension_record_numbers<R: SectorReader>(
     records
 }
 
-fn find_unnamed_data<R: SectorReader>(
-    vol: &RecoverVolume<R>,
-    base: &MftRecord,
-) -> Result<Option<OwnedAttr>> {
-    for (name, attr) in find_all_data_streams(vol, base)? {
-        if name.is_none() {
-            return Ok(Some(attr));
-        }
-    }
-    Ok(None)
-}
-
 /// All `$DATA` streams on a base record (unnamed + named ADS).
 fn find_all_data_streams<R: SectorReader>(
     vol: &RecoverVolume<R>,
@@ -1001,7 +983,7 @@ fn glob_match(pat: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recover::reader::{FaultReader, RescueReader};
+    use crate::recover::reader::{FaultReader, RescueReader, SectorReader};
 
     #[test]
     fn sanitize_strips_slashes() {
@@ -1018,6 +1000,18 @@ mod tests {
     #[test]
     fn stream_name_sanitizes() {
         assert_eq!(sanitize_stream_name("a:b/c"), "a_b_c");
+    }
+
+    fn find_unnamed_data_test<R: SectorReader>(
+        vol: &RecoverVolume<R>,
+        base: &MftRecord,
+    ) -> Result<Option<OwnedAttr>> {
+        for (name, attr) in find_all_data_streams(vol, base)? {
+            if name.is_none() {
+                return Ok(Some(attr));
+            }
+        }
+        Ok(None)
     }
 
     #[test]
@@ -1040,7 +1034,7 @@ mod tests {
             if !rec.is_in_use() || rec.is_directory() || rec.is_baad {
                 continue;
             }
-            let Ok(Some(attr)) = find_unnamed_data(&vol, &rec) else {
+            let Ok(Some(attr)) = find_unnamed_data_test(&vol, &rec) else {
                 continue;
             };
             let OwnedAttrData::NonResident { runlist, size, .. } = attr.data else {

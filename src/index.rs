@@ -141,6 +141,7 @@ pub struct IndexRoot<'a> {
     pub attr_type: u32,
     pub collation_rule: u32,
     pub index_block_size: u32,
+    #[allow(dead_code)] // BPB-style encoding from $INDEX_ROOT header
     pub clusters_per_index_block: i8,
     /// Absolute disk byte offset of `data`.
     pub disk_offset: u64,
@@ -169,6 +170,7 @@ impl<'a> IndexRoot<'a> {
     pub fn index_length(&self) -> usize {
         16 + u32::from_le_bytes(self.header()[4..8].try_into().unwrap()) as usize
     }
+    #[allow(dead_code)]
     pub fn allocated_size(&self) -> usize {
         u32::from_le_bytes(self.header()[8..12].try_into().unwrap()) as usize
     }
@@ -720,6 +722,7 @@ pub fn build_leaf_indx_block(
 pub struct OwnedLeafEntry {
     pub mft_ref: u64,
     pub key: Vec<u8>,
+    #[allow(dead_code)] // full on-disk entry bytes; key/mft_ref used for splits
     pub raw: Vec<u8>,
 }
 

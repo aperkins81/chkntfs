@@ -3,21 +3,29 @@
 
 use crate::attr::{types, Attribute};
 use crate::error::Result;
-use crate::mft::MftRecord;
 use crate::volume::{NtfsVolume, MFT_ATTRDEF};
 
+// Flag meanings beyond ATTRDEF_RESIDENT are uncertain in the NTFS headers;
+// keep the bit definitions for documentation / future checks.
+#[allow(dead_code)]
 pub const ATTRDEF_INDEXABLE: u32 = 0x0000_0002;
+#[allow(dead_code)]
 pub const ATTRDEF_MULTIPLE: u32 = 0x0000_0004;
+#[allow(dead_code)]
 pub const ATTRDEF_NOT_ZERO: u32 = 0x0000_0008;
+#[allow(dead_code)]
 pub const ATTRDEF_INDEXED_UNIQUE: u32 = 0x0000_0010;
+#[allow(dead_code)]
 pub const ATTRDEF_NAMED_UNIQUE: u32 = 0x0000_0020;
 pub const ATTRDEF_RESIDENT: u32 = 0x0000_0040;
+#[allow(dead_code)]
 pub const ATTRDEF_ALWAYS_LOG: u32 = 0x0000_0080;
 
 #[derive(Debug, Clone)]
 pub struct AttrDefEntry {
     pub name: String,
     pub type_id: u32,
+    #[allow(dead_code)] // stored from $AttrDef; not enforced yet
     pub collation_rule: u32,
     pub flags: u32,
     pub min_size: u64,
@@ -97,19 +105,4 @@ fn check_size_bounds(def: &AttrDefEntry, size: u64) -> Option<String> {
         ));
     }
     None
-}
-
-/// Report unknown attribute types (not in $AttrDef) for a record.
-pub fn unknown_types<'a>(
-    defs: &[AttrDefEntry],
-    rec: &'a MftRecord,
-) -> impl Iterator<Item = (u32, String)> + 'a {
-    let known: Vec<u32> = defs.iter().map(|d| d.type_id).collect();
-    rec.attributes().flatten().filter_map(move |attr| {
-        if attr.type_id >= 0x10 && !known.contains(&attr.type_id) {
-            Some((attr.type_id, attr.type_name().to_string()))
-        } else {
-            None
-        }
-    })
 }

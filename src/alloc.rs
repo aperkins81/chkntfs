@@ -161,7 +161,9 @@ pub fn index_block_disk_offset(
 #[derive(Debug)]
 pub struct PlannedIndexBlockAlloc {
     pub new_vcn: u64,
+    #[allow(dead_code)] // useful when debugging allocation plans
     pub first_lcn: u64,
+    #[allow(dead_code)] // useful when debugging allocation plans
     pub clusters: u64,
     pub disk_offset: u64,
     pub volume_bitmap_writes: Vec<(u64, u8, u8)>,

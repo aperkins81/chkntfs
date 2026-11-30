@@ -187,7 +187,7 @@ fn deep_lost_index_blocks(
     let total = vol.mft_record_count();
     let mut repaired = 0usize;
     for (dir, children) in &scan.children {
-        let (_, is_dir, in_use) = match scan.records.get(dir) {
+        let (_, is_dir, _in_use) = match scan.records.get(dir) {
             Some(v) if v.1 && v.2 => *v,
             _ => continue,
         };
@@ -521,7 +521,7 @@ fn deep_missing_entry_insert(
 ) -> Result<()> {
     let total = vol.mft_record_count();
     for (dir, children) in &scan.children {
-        let (_, is_dir, in_use) = match scan.records.get(dir) {
+        let (_, is_dir, _in_use) = match scan.records.get(dir) {
             Some(v) if v.1 && v.2 => *v,
             _ => continue,
         };
@@ -812,7 +812,7 @@ fn insert_sorted_in_view(
 fn build_found000_record(
     vol: &NtfsVolume,
     sorted: &[&ChildName],
-    new_record: u64,
+    _new_record: u64,
     root_ref: u64,
 ) -> Option<Vec<u8>> {
     let (c_time, d_time, m_time, a_time) = crate::stdinfo::file_name_times(&sorted[0].key);
@@ -857,7 +857,6 @@ fn build_found000_record(
     used = try_put_attr(&mut rec, used, types::FILE_NAME, "", 2, &fn_content).ok()?;
 
     // $INDEX_ROOT "$I30": sorted entries + end marker, small (resident).
-    let found_ref = new_record | (1u64 << 48);
     let mut entries_bytes = Vec::new();
     for child in sorted {
         // Entry references the CHILD record, with the child's sequence.

@@ -73,6 +73,7 @@ pub mod types {
 
 pub const ATTR_FLAG_COMPRESSED: u16 = 0x0001;
 pub const ATTR_FLAG_ENCRYPTED: u16 = 0x4000;
+#[allow(dead_code)] // NTFS attribute flag; sparse handling not yet wired
 pub const ATTR_FLAG_SPARSE: u16 = 0x8000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub struct Attribute<'a> {
     pub non_resident: bool,
     pub name: String,
     pub flags: u16,
+    #[allow(dead_code)] // attribute instance id from the MFT header
     pub id: u16,
     pub data: AttrData<'a>,
 }
@@ -199,6 +201,7 @@ impl<'a> Attribute<'a> {
     pub fn is_encrypted(&self) -> bool {
         self.flags & ATTR_FLAG_ENCRYPTED != 0
     }
+    #[allow(dead_code)] // sparse detection for future check/repair paths
     pub fn is_sparse(&self) -> bool {
         self.flags & ATTR_FLAG_SPARSE != 0
     }

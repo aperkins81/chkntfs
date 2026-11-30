@@ -3,9 +3,12 @@
 use crate::error::{NtfsError, Result};
 
 /// Namespace of a file name (layout.h FILE_NAME_TYPE_FLAGS).
+#[allow(dead_code)]
 pub const NAME_POSIX: u8 = 0x00;
+#[allow(dead_code)]
 pub const NAME_WINDOWS: u8 = 0x01;
 pub const NAME_DOS: u8 = 0x02;
+#[allow(dead_code)]
 pub const NAME_WINDOWS_AND_DOS: u8 = 0x03;
 
 #[derive(Debug, Clone)]
@@ -15,9 +18,13 @@ pub struct FileNameAttr {
     pub parent_ref: u64,
     pub parent_record: u64,
     pub parent_sequence: u16,
+    #[allow(dead_code)] // parsed from $FILE_NAME; unused by current checks
     pub allocated_size: u64,
+    #[allow(dead_code)]
     pub data_size: u64,
+    #[allow(dead_code)]
     pub file_attributes: u32,
+    #[allow(dead_code)]
     pub name_length: u8,
     pub name_type: u8,
     /// Name as UTF-16 code units (needed for collation).

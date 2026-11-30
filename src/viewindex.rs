@@ -58,9 +58,12 @@ pub fn collate_keys(rule: u32, a: &[u8], b: &[u8]) -> Ordering {
 #[derive(Debug, Clone)]
 pub struct ViewEntry {
     pub key: Vec<u8>,
+    #[allow(dead_code)]
     pub data_offset: u16,
     pub data_length: u16,
+    #[allow(dead_code)]
     pub child_vcn: Option<u64>,
+    #[allow(dead_code)]
     pub is_end: bool,
 }
 

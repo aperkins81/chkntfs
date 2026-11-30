@@ -2,7 +2,6 @@
 //! fallback with zero-fill), and fault injection for tests.
 
 use std::cell::RefCell;
-use std::io::ErrorKind;
 
 use crate::disk::Disk;
 use crate::error::{NtfsError, Result};
@@ -56,16 +55,8 @@ impl<R: SectorReader> RescueReader<R> {
         std::mem::take(&mut *self.unreadable.borrow_mut())
     }
 
-    pub fn unreadable(&self) -> Vec<UnreadableRange> {
-        self.unreadable.borrow().clone()
-    }
-
     pub fn clear_unreadable(&self) {
         self.unreadable.borrow_mut().clear();
-    }
-
-    pub fn inner(&self) -> &R {
-        &self.inner
     }
 
     fn record_unreadable(&self, offset: u64, len: u64) {
@@ -128,12 +119,14 @@ impl<R: SectorReader> RescueReader<R> {
 
 /// Test double: wraps a reader and injects EIO for any read overlapping the
 /// configured absolute byte ranges.
+#[cfg(test)]
 pub struct FaultReader<R: SectorReader> {
     inner: R,
     /// Inclusive-start, exclusive-end absolute byte ranges that fail.
     faults: Vec<(u64, u64)>,
 }
 
+#[cfg(test)]
 impl<R: SectorReader> FaultReader<R> {
     pub fn new(inner: R, faults: Vec<(u64, u64)>) -> Self {
         Self { inner, faults }
@@ -147,6 +140,7 @@ impl<R: SectorReader> FaultReader<R> {
     }
 }
 
+#[cfg(test)]
 impl<R: SectorReader> SectorReader for FaultReader<R> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         if self.hits_fault(offset, buf.len() as u64) {
@@ -172,10 +166,12 @@ impl<R: SectorReader> SectorReader for FaultReader<R> {
 }
 
 /// In-memory image for unit tests.
+#[cfg(test)]
 pub struct MemImage {
     pub data: RefCell<Vec<u8>>,
 }
 
+#[cfg(test)]
 impl MemImage {
     pub fn new(data: Vec<u8>) -> Self {
         Self {
@@ -184,6 +180,7 @@ impl MemImage {
     }
 }
 
+#[cfg(test)]
 impl SectorReader for MemImage {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         let data = self.data.borrow();
@@ -191,7 +188,7 @@ impl SectorReader for MemImage {
         if end > data.len() {
             return Err(NtfsError::Io {
                 offset,
-                source: std::io::Error::new(ErrorKind::UnexpectedEof, "past end"),
+                source: std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "past end"),
             });
         }
         buf.copy_from_slice(&data[offset as usize..end]);

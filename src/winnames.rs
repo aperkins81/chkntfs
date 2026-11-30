@@ -52,6 +52,7 @@ pub fn windows_name_issue(name_units: &[u16]) -> Option<WindowsNameIssue> {
     None
 }
 
+#[cfg(test)]
 pub fn is_windows_illegal(name: &str) -> Option<WindowsNameIssue> {
     let units: Vec<u16> = name.encode_utf16().collect();
     windows_name_issue(&units)

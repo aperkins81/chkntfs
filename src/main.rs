@@ -152,6 +152,7 @@ fn cmd_info(path: &std::path::Path) -> Result<()> {
     println!("  volume size     : {} bytes ({} sectors x {} B)",
         b.total_sectors * u64::from(b.bytes_per_sector), b.total_sectors, b.bytes_per_sector);
     println!("  serial number   : {:016X}", b.serial);
+    println!("  OEM              : {}", b.oem());
     println!("  label            : {}", label);
     println!("  NTFS version     : {}.{}", info.major, info.minor);
     println!("cluster size      : {} bytes ({} sectors)", cluster, b.sectors_per_cluster);
