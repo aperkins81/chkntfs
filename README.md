@@ -263,3 +263,5 @@ Back up important volumes before running `fix --yes`.
 MIT — see [LICENSE](LICENSE).
 
 **Partition scan (v0.16).** `chkntfs info` on a whole-disk image with no boot at LBA 0 lists NTFS volume candidates (offset/size/serial).
+
+`recover --partition-scan [--vol N]`: whole-disk multi-volume recover into `output/vol-N/` (auto when LBA 0 has no NTFS boot).

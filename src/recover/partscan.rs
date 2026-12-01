@@ -115,6 +115,43 @@ fn dedupe_candidates(mut found: Vec<VolumeCandidate>) -> Result<Vec<VolumeCandid
     Ok(out)
 }
 
+
+/// Copy `[offset, offset+size)` from `src` into `dest` (read-only on source).
+pub fn extract_volume_slice(
+    src: &std::path::Path,
+    offset: u64,
+    size: u64,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
+    use crate::disk::Disk;
+    use std::io::Write;
+    let disk = Disk::open_ro(src)?;
+    if offset.saturating_add(size) > disk.size {
+        anyhow::bail!(
+            "volume slice [{offset}, {}) exceeds device size {}",
+            offset + size,
+            disk.size
+        );
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = std::fs::File::create(dest)?;
+    const CHUNK: usize = 1024 * 1024;
+    let mut left = size;
+    let mut pos = offset;
+    let mut buf = vec![0u8; CHUNK];
+    while left > 0 {
+        let n = CHUNK.min(left as usize);
+        disk.read_exact_at(&mut buf[..n], pos)?;
+        out.write_all(&buf[..n])?;
+        pos += n as u64;
+        left -= n as u64;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

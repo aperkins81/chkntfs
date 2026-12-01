@@ -139,6 +139,13 @@ enum Cmd {
         /// options and source as the original run)
         #[arg(long)]
         force_restart: bool,
+        /// Scan a whole-disk image for NTFS volumes and recover each into output/vol-N/
+        /// (also auto-runs when the device has no NTFS boot at LBA 0)
+        #[arg(long)]
+        partition_scan: bool,
+        /// With --partition-scan: recover only volume index N (0-based)
+        #[arg(long, requires = "partition_scan")]
+        vol: Option<usize>,
     },
     /// ddrescue-style multi-pass imaging with a resumable mapfile (read-only on source)
     Image {
@@ -211,6 +218,8 @@ fn main() -> Result<()> {
             auto_fallback,
             dry_run,
             force_restart,
+            partition_scan,
+            vol,
         } => cmd_recover(
             &device,
             output,
@@ -229,6 +238,8 @@ fn main() -> Result<()> {
             auto_fallback,
             dry_run,
             force_restart,
+            partition_scan,
+            vol,
         ),
         Cmd::Image {
             source,
@@ -274,13 +285,15 @@ fn cmd_recover(
     auto_fallback: bool,
     dry_run: bool,
     force_restart: bool,
+    partition_scan: bool,
+    vol: Option<usize>,
 ) -> Result<()> {
     let deleted = deleted || deleted_partial || deleted_hints;
-    let opts = recover::RecoverOptions {
+    let make_opts = |output: PathBuf| recover::RecoverOptions {
         output,
         rescue,
         hash,
-        include,
+        include: include.clone(),
         max_size,
         deleted,
         deleted_partial,
@@ -291,10 +304,65 @@ fn cmd_recover(
         mft_carve,
         auto_fallback,
         dry_run,
-        adaptive,
+        adaptive: adaptive.clone(),
         resume: true,
         force_restart,
     };
+
+    // Auto partition-scan when LBA 0 is not NTFS, or when explicitly requested.
+    let need_scan = partition_scan || NtfsVolume::open(path).is_err();
+    if need_scan {
+        let disk = crate::disk::Disk::open_ro(path)?;
+        let cands = recover::scan_ntfs_volumes(&disk)?;
+        if cands.is_empty() {
+            // Fall through to normal recover (may still do bootless/mft-carve).
+            if partition_scan {
+                anyhow::bail!("--partition-scan found no NTFS volumes on {}", path.display());
+            }
+        } else if cands.len() > 1 || partition_scan || NtfsVolume::open(path).is_err() {
+            let indices: Vec<usize> = match vol {
+                Some(n) => {
+                    if n >= cands.len() {
+                        anyhow::bail!(
+                            "--vol {n} out of range (found {} volume(s))",
+                            cands.len()
+                        );
+                    }
+                    vec![n]
+                }
+                None => (0..cands.len()).collect(),
+            };
+            println!(
+                "partition-scan: {} volume(s) on {} — recovering {}",
+                cands.len(),
+                path.display(),
+                if indices.len() == 1 {
+                    format!("vol-{}", indices[0])
+                } else {
+                    format!("{} volumes into {}/vol-N/", indices.len(), output.display())
+                }
+            );
+            for &i in &indices {
+                let c = &cands[i];
+                let out = output.join(format!("vol-{i}"));
+                std::fs::create_dir_all(&out)?;
+                let slice = out.join("volume.img");
+                println!(
+                    "vol-{i}: extracting offset={} size={} → {}",
+                    c.offset,
+                    c.size,
+                    slice.display()
+                );
+                recover::partscan::extract_volume_slice(path, c.offset, c.size, &slice)?;
+                let opts = make_opts(out);
+                println!("vol-{i}: recovering {}", slice.display());
+                recover::run_recover_disk(&slice, &opts)?;
+            }
+            return Ok(());
+        }
+    }
+
+    let opts = make_opts(output);
     let mut extras = Vec::new();
     if rescue {
         extras.push("rescue");
