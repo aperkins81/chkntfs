@@ -11,6 +11,9 @@ pub mod reader;
 pub mod session;
 pub mod usn;
 
-pub use extract::{run_recover_disk, run_recover_disk_stopped, RecoverOptions};
+pub use extract::{run_recover_disk, RecoverOptions};
+// Only the TUI drives recover with an external stop flag.
+#[cfg(feature = "tui")]
+pub use extract::run_recover_disk_stopped;
 pub use image::{run_image, ImageOptions};
 pub use reader::AdaptiveOptions;

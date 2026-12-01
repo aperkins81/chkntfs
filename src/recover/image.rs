@@ -115,6 +115,9 @@ impl MapFile {
         }
     }
 
+    // Consumed by the TUI map overlay and by these unit tests; the CLI
+    // reads/writes the mapfile directly instead.
+    #[cfg(any(feature = "tui", test))]
     pub fn ranges(&self) -> &[MapRange] {
         &self.ranges
     }
