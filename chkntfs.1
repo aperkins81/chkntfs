@@ -32,7 +32,7 @@ when root
 .B hiberfil.sys
 indicates Windows hibernation / Fast Startup.
 .TP
-.B fix \fIDEVICE\fR [\-\-yes] [\-\-deep] [\-\-force] [\-\-dry\-run]
+.B fix \fIDEVICE\fR [\-\-yes] [\-\-deep] [\-\-rescan\-bad] [\-\-force] [\-\-dry\-run]
 Plan (and optionally apply) repairs. Without
 .B \-\-yes
 nothing is written.
@@ -51,6 +51,15 @@ $SII/$SDH, drop orphan descriptors, re-point files whose descriptor
 was lost to equivalent/inherited descriptors), quota reaccount
 (recompute $Quota $Q bytes_used, prune dangling $O map entries),
 and related structural repairs.
+.B \-\-rescan\-bad
+(requires
+.BR \-\-deep )
+re-reads clusters listed in
+.B $BadClus:$Bad
+and rewrites the sparse bad-cluster runlist to drop entries that now
+read clean (chkdsk
+.B /b
+analog after cloning onto healthy media).
 .TP
 .B image \fISOURCE\fR \fIDEST\fR \-\-map \fIMAP\fR [\-\-sector\-size \fIN\fR] [\-\-block\-size \fIN\fR] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR]
 ddrescue-style multi-pass clone (skim, forward, reverse, sector retry).

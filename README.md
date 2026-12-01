@@ -86,6 +86,7 @@ refuses to plan clear-dirty until you fully shut down Windows (`powercfg /h off`
 | `$SDS` rebuild | `--deep`: rewrite `$Secure:$SDS` sorted by security hash with valid offsets (ntfs-3g `secure.c` 16-byte alignment + 256 KiB double-copy rules), heal hash-mangled entries, drop orphan descriptors, and resync `$SII`/`$SDH` (resident roots or index-block trees); files whose descriptor was lost are re-pointed to an equivalent/inherited descriptor via their `$STANDARD_INFORMATION` security_id |
 | quota reaccount | `--deep`: recompute `$Quota $Q` `bytes_used` per owner from the MFT walk and prune dangling `$O` owner-id↔SID map entries |
 | `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
+| `$BadClus` rescan | `--deep --rescan-bad`: re-read clusters listed in `$BadClus:$Bad` and drop ones that now read clean (chkdsk `/b` after cloning to healthy media) |
 | link counts | MFT record link count repaired to match `$FILE_NAME` count |
 | `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
 

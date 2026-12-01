@@ -2,6 +2,7 @@ mod alloc;
 mod attr;
 mod attrdef;
 mod attrlist;
+mod badclus;
 mod boot;
 mod check;
 mod compress;
@@ -67,6 +68,10 @@ enum Cmd {
         /// rename completion, link-count repair
         #[arg(long)]
         deep: bool,
+        /// With --deep: re-read clusters listed in $BadClus:$Bad and drop ones
+        /// that now read clean (chkdsk /b analog after cloning to healthy media)
+        #[arg(long, requires = "deep")]
+        rescan_bad: bool,
         /// Apply repairs even if other structural errors remain (dangerous)
         #[arg(long)]
         force: bool,
@@ -182,9 +187,10 @@ fn main() -> Result<()> {
             device,
             yes,
             deep,
+            rescan_bad,
             force,
             dry_run,
-        } => cmd_fix(&device, yes, deep, force, dry_run),
+        } => cmd_fix(&device, yes, deep, rescan_bad, force, dry_run),
         Cmd::Recover {
             device,
             output,
@@ -422,7 +428,14 @@ fn cmd_check(path: &std::path::Path, quiet: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_fix(path: &std::path::Path, yes: bool, deep: bool, force: bool, dry_run: bool) -> Result<()> {
+fn cmd_fix(
+    path: &std::path::Path,
+    yes: bool,
+    deep: bool,
+    rescan_bad: bool,
+    force: bool,
+    dry_run: bool,
+) -> Result<()> {
     let vol = match NtfsVolume::open(path) {
         Ok(v) => v,
         Err(crate::error::NtfsError::BadOem { .. } | crate::error::NtfsError::BadBootSig { .. }) => {
@@ -435,7 +448,7 @@ fn cmd_fix(path: &std::path::Path, yes: bool, deep: bool, force: bool, dry_run: 
 
     let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true, /* force: */ force)?;
     if deep {
-        fix::plan_deep_fixes(&vol, &mut plan)?;
+        fix::plan_deep_fixes(&vol, &mut plan, rescan_bad)?;
     }
 
     // Pre-fix check: never clear the dirty flag over other real errors.
