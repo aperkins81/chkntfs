@@ -39,7 +39,7 @@ pub struct MftRecord {
 impl MftRecord {
     /// Parse (and fix up) a record. `sector_size` is needed to apply fixups.
     pub fn parse(raw: Vec<u8>, sector_size: u16, number: u64) -> Result<Self> {
-        if raw.len() < 48 || raw.len() % usize::from(sector_size) != 0 {
+        if raw.len() < 48 || !raw.len().is_multiple_of(usize::from(sector_size)) {
             return Err(NtfsError::Parse(format!(
                 "record {number} size {} not a multiple of sector size",
                 raw.len()

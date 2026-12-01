@@ -113,7 +113,7 @@ pub fn walk_named_index(
     let end = index_length.min(root_data.len());
     while pos + 16 <= end {
         let length = u16::from_le_bytes(root_data[pos + 8..pos + 10].try_into().unwrap()) as usize;
-        if length < 16 || length % 8 != 0 || pos + length > end {
+        if length < 16 || !length.is_multiple_of(8) || pos + length > end {
             findings.push(format!("${name} root: malformed entry at {pos:#x}"));
             break;
         }

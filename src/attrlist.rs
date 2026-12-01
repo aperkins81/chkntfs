@@ -504,7 +504,7 @@ mod tests {
             mft_ref: 42,
             instance: 1,
         };
-        let blob = encode_blob(&[e.clone()]);
+        let blob = encode_blob(std::slice::from_ref(&e));
         let decoded = decode_entries(&blob).unwrap();
         assert_eq!(decoded, vec![e]);
     }

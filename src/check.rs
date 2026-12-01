@@ -237,7 +237,7 @@ fn check_mft_mirror(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
     };
     let mirr_data = mirr_rec
         .find_attr(types::DATA)?
-        .ok_or_else(|| crate::error::NtfsError::AttrNotFound {
+        .ok_or(crate::error::NtfsError::AttrNotFound {
             attr: types::DATA,
             wanted: "$MFTMirr $DATA",
             record: MFT_MFTMIRR,
@@ -1274,7 +1274,7 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                             rep.push(
                                 Severity::Warn,
                                 "objid.dangling",
-                                format!("$ObjId $O entry GUID not present on any in-use record"),
+                                "$ObjId $O entry GUID not present on any in-use record",
                             );
                             bad += 1;
                         }
@@ -1432,7 +1432,7 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                     let content_end = pos + 8 + name_len + 1 + value_len;
                     let ok = next > 0
                         && nextoffs <= ea_raw.len()
-                        && nextoffs % 4 == 0
+                        && nextoffs.is_multiple_of(4)
                         && name_len > 0
                         && content_end <= nextoffs
                         && content_end + 3 >= nextoffs

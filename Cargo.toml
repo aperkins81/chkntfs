@@ -21,3 +21,12 @@ thiserror = "2.0.21"
 [lints.rust]
 dead_code = "warn"
 unused = "warn"
+
+[lints.clippy]
+# Pedantic/style noise; `chunks_exact`→`as_chunks` autofix breaks try_into patterns.
+chunks_exact_to_as_chunks = "allow"
+too_many_arguments = "allow"
+collapsible_if = "allow"
+collapsible_match = "allow"
+needless_range_loop = "allow"
+manual_flatten = "allow"

@@ -114,7 +114,7 @@ fn nbytes_unsigned(v: u64) -> usize {
     if v == 0 {
         return 1;
     }
-    ((64 - v.leading_zeros() + 7) / 8) as usize
+    (64 - v.leading_zeros()).div_ceil(8) as usize
 }
 
 fn nbytes_signed(v: i64) -> usize {

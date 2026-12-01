@@ -893,7 +893,6 @@ fn extract_owned<R: SectorReader>(
         } => {
             if owned.compressed {
                 vol.read_compressed(runlist, *size, *initialized, owned.compression_unit)
-                    .map(|(d, u, p)| (d, u, p))
             } else {
                 vol.read_clustered(runlist, *size, *initialized)
                     .map(|(d, u)| {

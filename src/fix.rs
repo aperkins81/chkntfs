@@ -652,7 +652,7 @@ fn deep_missing_entry_insert(
                         if !e.is_end() {
                                 by_record
                                     .entry(e.record_number())
-                                    .or_insert((leaf_idx as u64, e.offset as usize, e.length() as usize));
+                                    .or_insert((leaf_idx as u64, e.offset, e.length() as usize));
                         }
                     }
                 }
@@ -743,7 +743,7 @@ fn deep_missing_entry_insert(
                 }
                 let len = u16::from_le_bytes(view[pos + 8..pos + 10].try_into().unwrap()) as usize;
                 let flags = u16::from_le_bytes(view[pos + 12..pos + 14].try_into().unwrap());
-                if len < 16 || len % 8 != 0 || pos + len > end {
+                if len < 16 || !len.is_multiple_of(8) || pos + len > end {
                     break; // structural: leave to the checker to report
                 }
                 if flags & crate::index::IE_END != 0 {

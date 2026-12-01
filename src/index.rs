@@ -120,7 +120,7 @@ impl<'a> Iterator for EntryIter<'a> {
             disk_offset: self.disk_base + self.offset as u64,
         };
         let len = e.length() as usize;
-        if len < 0x10 || len % 8 != 0 || self.offset + len > self.limit {
+        if len < 0x10 || !len.is_multiple_of(8) || self.offset + len > self.limit {
             return Some(Err(NtfsError::Parse(format!(
                 "malformed index entry at index offset {:#x} (length {len})",
                 self.offset
@@ -572,14 +572,13 @@ fn check_order(
     entry_offset: usize,
     findings: &mut Vec<String>,
 ) {
-    if let Some(prev) = &prev_key {
-        match upcase.collate_file_names(prev, fname) {
-            Ordering::Greater => findings.push(format!(
-                "record {} index ordering violation at offset {:#x}: {:?} > {:?}",
-                dir, entry_offset, prev.name, fname.name
-            )),
-            _ => {}
-        }
+    if let Some(prev) = &prev_key
+        && upcase.collate_file_names(prev, fname) == Ordering::Greater
+    {
+        findings.push(format!(
+            "record {} index ordering violation at offset {:#x}: {:?} > {:?}",
+            dir, entry_offset, prev.name, fname.name
+        ));
     }
     *prev_key = Some(fname.clone());
 }
@@ -592,7 +591,9 @@ pub fn apply_usa_transform(block: &mut [u8], sector_size: u16) -> Result<()> {
     let sector_size = usize::from(sector_size);
     let usa_ofs = u16::from_le_bytes(block[4..6].try_into().unwrap()) as usize;
     let usa_count = u16::from_le_bytes(block[6..8].try_into().unwrap()) as usize;
-    if usa_count < 1 || usa_ofs + 2 * usa_count > block.len() || block.len() % sector_size != 0
+    if usa_count < 1
+        || usa_ofs + 2 * usa_count > block.len()
+        || !block.len().is_multiple_of(sector_size)
     {
         return Err(NtfsError::Parse("invalid USA header for transform".into()));
     }
@@ -710,7 +711,8 @@ pub fn build_indx_block(
     usn: u16,
 ) -> Result<Vec<u8>> {
     let sector_size = usize::from(sector_size);
-    if block_size < 0x40 || !block_size.is_power_of_two() || block_size % sector_size != 0 {
+    if block_size < 0x40 || !block_size.is_power_of_two() || !block_size.is_multiple_of(sector_size)
+    {
         return Err(NtfsError::Parse(format!("invalid index block size {block_size}")));
     }
     let is_node = end_child_vcn.is_some() || entries.iter().any(|e| e.child_vcn.is_some());
@@ -898,6 +900,7 @@ pub fn build_median_node_entry(mft_ref: u64, key: &[u8], right_vcn: u64) -> Vec<
 /// the median entry (to promote, with NODE + child_vcn = `right_vcn`), and the
 /// right-side entries (median+1..). Requires at least 3 entries.
 #[allow(dead_code)] // convenience wrapper over split_index_block
+#[allow(clippy::type_complexity)]
 pub fn split_leaf_entries(
     left_view: &mut [u8],
     right_vcn: u64,
@@ -1040,7 +1043,7 @@ mod split_tests {
         crate::mst::apply_usa_fixups(&mut block, 512, "test").unwrap();
         let (med, right) = split_leaf_entries(&mut block, 7).unwrap();
         assert_eq!(right.len(), 1);
-        assert_eq!(med.len() >= 24, true);
+        assert!(med.len() >= 24);
         let flags = u16::from_le_bytes(med[12..14].try_into().unwrap());
         assert_eq!(flags & IE_NODE, IE_NODE);
         let child = u64::from_le_bytes(med[med.len() - 8..].try_into().unwrap());

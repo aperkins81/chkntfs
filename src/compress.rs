@@ -117,12 +117,9 @@ pub fn decompress_unit(dest: &mut [u8], src: &[u8]) -> std::result::Result<(), S
                             dest_back_addr..dest_back_addr + max_non_overlap,
                             d,
                         );
-                        let mut dd = d + max_non_overlap;
-                        let mut ss = dest_back_addr + max_non_overlap;
-                        for _ in 0..(length - max_non_overlap) {
-                            dest[dd] = dest[ss];
-                            dd += 1;
-                            ss += 1;
+                        for i in 0..(length - max_non_overlap) {
+                            dest[d + max_non_overlap + i] =
+                                dest[dest_back_addr + max_non_overlap + i];
                         }
                         d += length;
                     }
@@ -268,7 +265,7 @@ mod tests {
     fn phrase_token_overlapping_copy() {
         // tag 0b100: symbol, symbol, phrase(back=1, len=5) -> "ABBBBBB".
         // dest pos at phrase = 2, lg=0, back=(pt>>12)+1=1, len=(pt&0xFFF)+3=5.
-        let pt: u16 = (0 << 12) | (5 - 3);
+        let pt: u16 = 5 - 3; // back=1 (high nibble 0), len encoded as len-3
         let mut src = Vec::new();
         let total = 2 + 1 + 2 + 2; // header + tag + 2 literals + phrase
         src.extend_from_slice(&hdr(true, total).to_le_bytes());

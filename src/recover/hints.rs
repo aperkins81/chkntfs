@@ -162,17 +162,18 @@ fn collect_logfile_hints<R: SectorReader>(
 
 fn best_name(rec: &crate::mft::MftRecord) -> Option<String> {
     let mut best: Option<String> = None;
-    if let Ok(attrs) = rec.find_attrs(types::FILE_NAME) {
-        for a in attrs {
-            if let Ok(raw) = rec.resident_data(&a) {
-                if let Ok(fnm) = crate::filename::FileNameAttr::parse(raw) {
-                    if fnm.name_type == crate::filename::NAME_DOS {
-                        continue;
-                    }
-                    best = Some(fnm.name.clone());
-                }
-            }
+    let Ok(attrs) = rec.find_attrs(types::FILE_NAME) else {
+        return None;
+    };
+    for a in attrs {
+        let Ok(raw) = rec.resident_data(&a) else { continue };
+        let Ok(fnm) = crate::filename::FileNameAttr::parse(raw) else {
+            continue;
+        };
+        if fnm.name_type == crate::filename::NAME_DOS {
+            continue;
         }
+        best = Some(fnm.name.clone());
     }
     best
 }

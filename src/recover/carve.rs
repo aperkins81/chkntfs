@@ -147,11 +147,11 @@ pub fn carve_free_clusters<R: SectorReader>(
         let mut data = cluster_buf.clone();
         let mut end_lcn = lcn;
         let mut done = false;
-        if let Some(footer) = sig.footer {
-            if let Some(pos) = find_in(&data, footer) {
-                data.truncate(pos + footer.len());
-                done = true;
-            }
+        if let Some(footer) = sig.footer
+            && let Some(pos) = find_in(&data, footer)
+        {
+            data.truncate(pos + footer.len());
+            done = true;
         }
         while !done && (data.len() as u64) < sig.max_len {
             let next = end_lcn + 1;
@@ -179,11 +179,11 @@ pub fn carve_free_clusters<R: SectorReader>(
             }
             data.extend_from_slice(&next_buf);
             end_lcn = next;
-            if let Some(footer) = sig.footer {
-                if let Some(pos) = find_in(&data, footer) {
-                    data.truncate(pos + footer.len());
-                    done = true;
-                }
+            if let Some(footer) = sig.footer
+                && let Some(pos) = find_in(&data, footer)
+            {
+                data.truncate(pos + footer.len());
+                done = true;
             }
         }
         if data.len() as u64 > sig.max_len {

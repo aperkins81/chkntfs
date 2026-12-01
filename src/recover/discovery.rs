@@ -126,15 +126,13 @@ fn probe_file_record(reader: &dyn SectorReader, offset: u64, sector_size: u16) -
     }
     let usa_ofs = u16::from_le_bytes(hdr[4..6].try_into().ok()?) as usize;
     let usa_count = u16::from_le_bytes(hdr[6..8].try_into().ok()?) as usize;
-    if usa_count < 2 || usa_count > 17 {
+    if !(2..=17).contains(&usa_count) {
         return None;
     }
     let rec_size = (usa_count as u64 - 1) * u64::from(sector_size);
-    if rec_size < 512 || rec_size > 4096 || !rec_size.is_power_of_two() {
-        // Also allow non-power-of-two? NTFS record sizes are powers of two.
-        if !(512..=4096).contains(&rec_size) {
-            return None;
-        }
+    // NTFS record sizes are powers of two in practice; still accept any size in range.
+    if !(512..=4096).contains(&rec_size) {
+        return None;
     }
     // Validate fixups by parsing.
     let mut raw = vec![0u8; rec_size as usize];

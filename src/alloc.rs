@@ -136,7 +136,7 @@ pub fn i30_bitmap_byte_disk_offset(
 
 pub fn clusters_per_index_block(vol: &NtfsVolume, block_size: usize) -> u64 {
     let c = vol.bytes_per_cluster() as usize;
-    ((block_size + c - 1) / c).max(1) as u64
+    block_size.div_ceil(c).max(1) as u64
 }
 
 pub fn index_block_disk_offset(
@@ -273,7 +273,7 @@ fn plan_grow_i30_bitmap(
         AttrData::NonResident { runlist, .. } => {
             let cluster = vol.bytes_per_cluster() as usize;
             let old_alloc_clusters = runlist::total_vcn_length(runlist);
-            let new_clusters = ((needed_len + cluster - 1) / cluster) as u64;
+            let new_clusters = needed_len.div_ceil(cluster) as u64;
             let mut volume_bitmap_writes = Vec::new();
             let mut runs = runlist.clone();
             let mut content_writes = Vec::new();

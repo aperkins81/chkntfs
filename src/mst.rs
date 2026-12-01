@@ -15,7 +15,7 @@ pub fn apply_usa_fixups(
     label: &str,
 ) -> std::result::Result<(), String> {
     let sector_size = usize::from(sector_size);
-    if raw.len() < 8 || raw.len() % sector_size != 0 {
+    if raw.len() < 8 || !raw.len().is_multiple_of(sector_size) {
         return Err(format!("{label}: size {} not a multiple of sector size", raw.len()));
     }
     let usa_ofs = u16::from_le_bytes(raw[4..6].try_into().unwrap()) as usize;

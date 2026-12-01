@@ -322,7 +322,7 @@ fn cmd_fix(path: &std::path::Path, yes: bool, deep: bool, force: bool, dry_run: 
     );
 
     // Confirm interactively if attached to a terminal.
-    if std::io::IsTerminal::is_terminal(&mut std::io::stdin()) {
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         use std::io::Write;
         print!("apply these repairs to {}? [y/N] ", vol.disk.path.display());
         std::io::stdout().flush()?;
