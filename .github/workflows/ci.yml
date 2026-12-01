@@ -1,0 +1,51 @@
+# chkntfs CI — a single stable job gating every push/PR to master.
+# Gates, in order:
+#   build (default features)  — the shipped tui-enabled binary compiles
+#   build --no-default-features — the optional `tui` cargo feature is truly optional
+#   clippy -D warnings        — zero-warnings policy (see .cursor/rules/zero-warnings.mdc)
+#   cargo test                — unit + integration test suite
+#   make_fixtures.sh          — end-to-end detection/repair validation on real
+#                               mkntfs images (needs ntfs-3g + python3)
+
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The `ntfs-3g` package ships mkntfs and ntfs-3g.probe, both required
+      # by tests/make_fixtures.sh; python3 drives tests/corrupt.py.
+      - name: Install fixture dependencies (mkntfs, ntfs-3g.probe, python3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ntfs-3g python3
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Cache key derives from Cargo.lock + default feature set (tui is
+      # default-on), so the cache works with no extra configuration.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (default features, tui on)
+        run: cargo build
+
+      - name: Build (no default features, guards optional tui)
+        run: cargo build --no-default-features
+
+      - name: Clippy (zero-warnings gate)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+      - name: Integration fixtures (real mkntfs images)
+        run: BIN=./target/debug/chkntfs bash tests/make_fixtures.sh
+        timeout-minutes: 30
