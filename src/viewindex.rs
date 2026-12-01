@@ -62,6 +62,9 @@ pub struct ViewEntry {
     pub data_offset: u16,
     #[allow(dead_code)] // retained for SDS/data-payload cross-checks
     pub data_length: u16,
+    /// The entry's data payload (starting `data_offset` bytes into the raw
+    /// entry) — used by the v0.9.0 $SDS/$Quota cross-checks and repairs.
+    pub data: Vec<u8>,
     #[allow(dead_code)]
     pub child_vcn: Option<u64>,
     #[allow(dead_code)]
@@ -140,10 +143,13 @@ pub fn walk_named_index(
             prev_key = Some(key.clone());
             let data_offset = u16::from_le_bytes(root_data[pos..pos + 2].try_into().unwrap());
             let data_length = u16::from_le_bytes(root_data[pos + 2..pos + 4].try_into().unwrap());
+            let data_start = (pos + data_offset as usize).min(root_data.len());
+            let data_end = (data_start + data_length as usize).min(root_data.len());
             entries.push(ViewEntry {
                 key,
                 data_offset,
                 data_length,
+                data: root_data[data_start..data_end].to_vec(),
                 child_vcn: child,
                 is_end: false,
             });
@@ -200,10 +206,15 @@ pub fn walk_named_index(
                     }
                 }
                 prev_key = Some(key.clone());
+                let data_offset = u16::from_le_bytes(e.raw[0..2].try_into().unwrap());
+                let data_length = u16::from_le_bytes(e.raw[2..4].try_into().unwrap());
+                let data_start = (data_offset as usize).min(e.raw.len());
+                let data_end = (data_start + data_length as usize).min(e.raw.len());
                 entries.push(ViewEntry {
                     key,
-                    data_offset: u16::from_le_bytes(e.raw[0..2].try_into().unwrap()),
-                    data_length: u16::from_le_bytes(e.raw[2..4].try_into().unwrap()),
+                    data_offset,
+                    data_length,
+                    data: e.raw[data_start..data_end].to_vec(),
                     child_vcn: e.child_vcn(),
                     is_end: false,
                 });

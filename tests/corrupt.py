@@ -20,6 +20,9 @@ Modes:
   plant-jpeg   - write a tiny JPEG into a free cluster (for recover --carve)
   usn-corrupt  - smash $UsnJrnl:$J header so fix --deep plans usn-reset
   reuse-clusters - mark free-record non-resident data LCNs allocated in $Bitmap
+  sds-hash     - mangle the stored hash of the first $SDS descriptor
+  sds-lost     - point a user file's SI security_id at a nonexistent id
+  quota-usage  - write a bogus bytes_used into the first user $Quota $Q entry
 """
 import random
 import struct
@@ -1077,6 +1080,172 @@ def main():
             f.seek(0)
             f.write(img)
             print(f"corrupted $UsnJrnl:$J header at record {target[0]} byte {target[1]}")
+            return
+
+        elif mode == "sds-hash":
+            # Mangle the stored hash field of the first $SDS descriptor:
+            # check reports secure.sds-hash; fix --deep rebuilds $SDS and
+            # recomputes the hash (ntfs_security_hash fold).
+            secure = None
+            for n in range(0, 64):
+                off = rec0_off + n * rec_size
+                f.seek(off)
+                rec = bytearray(f.read(rec_size))
+                if rec[0:4] != b"FILE" or not (u16(rec, 22) & 1):
+                    continue
+                aoff = u16(rec, 20)
+                p = aoff
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    if t == 0x30 and rec[p + 8] == 0:
+                        coff = u16(rec, p + 20)
+                        clen = struct.unpack_from("<I", rec, p + 16)[0]
+                        if clen >= 0x42:
+                            nlen = rec[p + coff + 0x40]
+                            nm = rec[p + coff + 0x42:p + coff + 0x42 + nlen * 2]
+                            if nm == "$Secure".encode("utf-16-le"):
+                                secure = rec
+                                break
+                    p += ln
+                if secure is not None:
+                    break
+            if secure is None:
+                raise SystemExit("$Secure not found")
+            aoff = u16(secure, 20)
+            p = aoff
+            lcn = None
+            while p + 16 <= rec_size:
+                t = struct.unpack_from("<I", secure, p)[0]
+                ln = struct.unpack_from("<I", secure, p + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                nl = secure[p + 9]
+                no = u16(secure, p + 10)
+                name = secure[p + no:p + no + nl * 2].decode("utf-16-le") if nl else ""
+                if t == 0x80 and name == "$SDS" and (secure[p + 8] & 1):
+                    rofs = u16(secure, p + 32)
+                    runs = decode_runlist(secure[p + rofs:p + ln])
+                    if runs and runs[0][0] is not None:
+                        lcn = runs[0][0]
+                    break
+                p += ln
+            if lcn is None:
+                raise SystemExit("$SDS stream not found or not non-resident")
+            f.seek(lcn * cluster)
+            f.write(b"\xDE\xAD\xBE\xEF")
+            print(f"$SDS first descriptor hash mangled at byte {lcn * cluster}")
+            return
+
+        elif mode == "sds-lost":
+            # Point the first user file's SI security_id at a nonexistent id:
+            # its descriptor is "lost"; deep fix re-points the file to the
+            # inherited (parent chain) descriptor.
+            for n in range(16, 2048):
+                off = rec0_off + n * rec_size
+                f.seek(off)
+                rec = bytearray(f.read(rec_size))
+                if rec[0:4] != b"FILE" or not (rec[22] & 0x01) or (rec[22] & 0x02):
+                    continue
+                aoff = u16(rec, 20)
+                p = aoff
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    if t == 0x10:  # $STANDARD_INFORMATION
+                        coff = u16(rec, p + 20)
+                        old_id = struct.unpack_from("<I", rec, p + coff + 52)[0]
+                        if old_id == 0:
+                            p += ln
+                            continue
+                        new_id = 0x29A if old_id != 0x29A else 0x29B
+                        # SI content sits well inside the first sector body
+                        # (never a USA tail), so patch bytes directly.
+                        struct.pack_into("<I", rec, p + coff + 52, new_id)
+                        f.seek(off)
+                        f.write(rec)
+                        print(f"record {n}: SI security_id {old_id} -> bogus {new_id} (descriptor lost)")
+                        return
+                    p += ln
+            raise SystemExit("no user file with a security_id found")
+
+        elif mode == "quota-usage":
+            # Write a bogus bytes_used into the first user $Quota $Q entry
+            # (owner >= 0x100); check reports quota.usage-mismatch and deep
+            # fix rewrites it from the actual per-owner usage.
+            quota = None
+            off = None
+            for n in range(0, 512):
+                off = rec0_off + n * rec_size
+                f.seek(off)
+                rec = bytearray(f.read(rec_size))
+                if rec[0:4] != b"FILE" or not (u16(rec, 22) & 1):
+                    continue
+                aoff = u16(rec, 20)
+                p = aoff
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    if t == 0x30 and rec[p + 8] == 0:
+                        coff = u16(rec, p + 20)
+                        clen = struct.unpack_from("<I", rec, p + 16)[0]
+                        if clen >= 0x42:
+                            nlen = rec[p + coff + 0x40]
+                            nm = rec[p + coff + 0x42:p + coff + 0x42 + nlen * 2]
+                            if nm == "$Quota".encode("utf-16-le"):
+                                quota = rec
+                                break
+                    p += ln
+                if quota is not None:
+                    break
+            if quota is None:
+                raise SystemExit("$Quota not found")
+            aoff = u16(quota, 20)
+            p = aoff
+            patched = False
+            while p + 16 <= rec_size:
+                t = struct.unpack_from("<I", quota, p)[0]
+                ln = struct.unpack_from("<I", quota, p + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                nl = quota[p + 9]
+                no = u16(quota, p + 10)
+                name = quota[p + no:p + no + nl * 2].decode("utf-16-le") if nl else ""
+                if t == 0x90 and name == "$Q" and quota[p + 8] == 0:
+                    coff = u16(quota, p + 20)
+                    ih = p + coff + 16
+                    entries_rel = struct.unpack_from("<I", quota, ih)[0]
+                    index_length = struct.unpack_from("<I", quota, ih + 4)[0]
+                    pos = ih + entries_rel
+                    end = ih + index_length
+                    while pos + 16 <= end:
+                        eln = struct.unpack_from("<H", quota, pos + 8)[0]
+                        klen = struct.unpack_from("<H", quota, pos + 10)[0]
+                        eflags = struct.unpack_from("<H", quota, pos + 12)[0]
+                        if eln < 16:
+                            break
+                        if not (eflags & 0x0002) and klen >= 4:
+                            owner = struct.unpack_from("<I", quota, pos + 16)[0]
+                            if owner >= 0x100:
+                                struct.pack_into("<Q", quota, pos + 16 + klen + 8, 0xDEADBEEF)
+                                patched = True
+                                break
+                        if eflags & 0x0002:
+                            break
+                        pos += eln
+                    break
+                p += ln
+            if not patched:
+                raise SystemExit("no user $Quota $Q entry found")
+            f.seek(off)
+            f.write(quota)
+            print("bogus bytes_used (0xDEADBEEF) planted in the first user $Quota $Q entry")
             return
 
         raise SystemExit(f"unknown mode {mode}")
