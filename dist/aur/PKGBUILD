@@ -16,8 +16,7 @@ optdepends=(
 )
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Fill after tagging v$pkgver: updpkgsums && makepkg --printsrcinfo > .SRCINFO
-sha256sums=('SKIP')
+sha256sums=('bdef24ef4098601ddc8dc6371040c7d48c9fd25f73b33e8649fdd28b70ace631')
 
 prepare() {
   cd "$pkgname-$pkgver"
