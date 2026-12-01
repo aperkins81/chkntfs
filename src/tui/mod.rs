@@ -91,6 +91,8 @@ pub struct AppState {
     pub ticker: String,
     pub busy: bool,
     pub dirty: bool,
+    /// Best-effort hibernation / Fast Startup marker (`hiber::detect_hibernation`).
+    pub hibernated: bool,
     pub log: Vec<String>,
     pub log_expanded: bool,
     /// First `I` plans (dry-run); second `I`/`Y` applies with `--yes`.
@@ -126,6 +128,7 @@ impl AppState {
             ticker: "ready — C check, I fix, D/R/M recover, G image, A auto-rescue".into(),
             busy: false,
             dirty,
+            hibernated: false,
             log: Vec::new(),
             log_expanded: false,
             fix_pending_confirm: false,
@@ -411,13 +414,14 @@ pub fn run(devices: Vec<PathBuf>) -> Result<()> {
         bail!("no devices given and none discovered under /dev/sd* / /dev/nvme*");
     }
 
-    let (total_clusters, dirty, cluster_bytes) = probe_geometry(&drives[0]);
+    let (total_clusters, dirty, cluster_bytes, hibernated) = probe_geometry(&drives[0]);
     let mut app = AppState::new(
         drives,
         ClusterGrid::new(total_clusters, 72, 12),
         dirty,
         cluster_bytes,
     );
+    app.hibernated = hibernated;
     detect_image(&mut app);
     reload_overlay(&mut app);
 
@@ -1185,9 +1189,10 @@ fn image_matches_drive(img: &Path, drive: &Path) -> bool {
 
 fn reload_drive(app: &mut AppState) {
     let path = app.drives[app.drive_idx].clone();
-    let (clusters, dirty, cluster_bytes) = probe_geometry(&path);
+    let (clusters, dirty, cluster_bytes, hibernated) = probe_geometry(&path);
     app.grid = ClusterGrid::new(clusters.max(1), app.grid.cols, app.grid.rows);
     app.dirty = dirty;
+    app.hibernated = hibernated;
     app.cluster_bytes = cluster_bytes;
     app.eta_secs = None;
     app.rate_bps = None;
@@ -1196,20 +1201,28 @@ fn reload_drive(app: &mut AppState) {
     app.ticker = format!("selected {}", path.display());
 }
 
-/// `(clusters, dirty, bytes_per_cluster)`. A dying drive often has an
-/// unreadable boot sector: fall back to raw size / 4 KiB so the grid (and
-/// imaging) still work.
-fn probe_geometry(path: &Path) -> (u64, bool, u64) {
+/// `(clusters, dirty, bytes_per_cluster, hibernated)`. A dying drive often has
+/// an unreadable boot sector: fall back to raw size / 4 KiB so the grid (and
+/// imaging) still work. Hibernation is best-effort (errors → not hibernated).
+fn probe_geometry(path: &Path) -> (u64, bool, u64, bool) {
     if let Ok(vol) = NtfsVolume::open(path) {
         let dirty = volume_metadata(&vol)
             .ok()
             .map(|(_, info)| info.is_dirty())
             .unwrap_or(false);
-        return (vol.boot.total_clusters().max(1), dirty, vol.bytes_per_cluster());
+        let hibernated = crate::hiber::detect_hibernation(&vol)
+            .map(|s| s.is_hibernated())
+            .unwrap_or(false);
+        return (
+            vol.boot.total_clusters().max(1),
+            dirty,
+            vol.bytes_per_cluster(),
+            hibernated,
+        );
     }
     match crate::disk::Disk::open_ro(path) {
-        Ok(d) => ((d.size / 4096).max(1), false, 4096),
-        Err(_) => (1, false, 4096),
+        Ok(d) => ((d.size / 4096).max(1), false, 4096, false),
+        Err(_) => (1, false, 4096, false),
     }
 }
 

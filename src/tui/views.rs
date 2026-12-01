@@ -124,6 +124,32 @@ fn draw_tree_browser(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(lines).block(block), pane);
 }
 
+/// Compact volume flags for the header (`DIRTY · HIBER · BAD:n`, or `clean`).
+///
+/// `bad_clusters` is optional: pass `Some` only when a cheap metadata read is
+/// available; skip expensive `$BadClus` rescans.
+pub(crate) fn format_status_flags(
+    dirty: bool,
+    hibernated: bool,
+    bad_clusters: Option<u64>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if dirty {
+        parts.push("DIRTY".into());
+    }
+    if hibernated {
+        parts.push("HIBER".into());
+    }
+    if let Some(n) = bad_clusters {
+        parts.push(format!("BAD:{n}"));
+    }
+    if parts.is_empty() {
+        "clean".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 fn draw_header(frame: &mut Frame, area: Rect, app: &AppState) {
     let drive = app
         .drives
@@ -135,11 +161,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &AppState) {
         app.drive_idx + 1,
         app.drives.len().max(1)
     );
-    let status = if app.dirty {
-        "DIRTY"
-    } else {
-        "clean"
-    };
+    // Bad-cluster count needs $BadClus runlist parse; skip for now (not cheap
+    // enough to block header paint / drive switch).
+    let status = format_status_flags(app.dirty, app.hibernated, None);
     let src = if app.using_image() { "image" } else { "device" };
     let line = Line::from(vec![
         Span::styled(
@@ -382,5 +406,21 @@ mod tests {
         assert_eq!(tree_window(99, 100, 10), (90, 100));
         assert_eq!(tree_window(2, 3, 10), (0, 3));
         assert_eq!(tree_window(0, 0, 10), (0, 0));
+    }
+
+    #[test]
+    fn format_status_flags_compacts_known_bits() {
+        assert_eq!(format_status_flags(false, false, None), "clean");
+        assert_eq!(format_status_flags(true, false, None), "DIRTY");
+        assert_eq!(format_status_flags(false, true, None), "HIBER");
+        assert_eq!(
+            format_status_flags(true, true, None),
+            "DIRTY · HIBER"
+        );
+        assert_eq!(
+            format_status_flags(true, true, Some(3)),
+            "DIRTY · HIBER · BAD:3"
+        );
+        assert_eq!(format_status_flags(false, false, Some(0)), "BAD:0");
     }
 }
