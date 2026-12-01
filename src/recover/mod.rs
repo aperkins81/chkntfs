@@ -10,5 +10,6 @@ pub mod reader;
 pub mod usn;
 
 pub use extract::{run_recover_disk, RecoverOptions};
+pub use reader::AdaptiveOptions;
 #[cfg(feature = "tui")]
 pub use extract::run_recover_disk_with;

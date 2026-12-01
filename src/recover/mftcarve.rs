@@ -1721,6 +1721,7 @@ mod tests {
             fragmented_budget: None,
             mft_carve: true,
             dry_run: false,
+            adaptive: Default::default(),
         };
         let stats = carve_mft(MemImage::new(img), &opts).unwrap();
 

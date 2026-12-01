@@ -464,6 +464,7 @@ fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOpt
         deleted_hints: false,
         mft_carve: false,
         dry_run: false,
+        adaptive: Default::default(),
     };
     match mode {
         RecoverMode::Deleted => {
