@@ -11,6 +11,7 @@
 | v0.10.0 | Win98-style Disk Doctor TUI (`chkntfs tui`) + headless `ProgressSink` event plumbing (P1–P5) | DONE |
 | v0.11.0 | hardening: CI workflow, mutational parser smoke-fuzz, docs audit, E2e spill fixture fix | DONE |
 | v0.12.0 | dying-drive rescue: `chkntfs image` + mapfile, adaptive I/O, resumable recover sessions, TUI image/ETA/tree | DONE |
+| v0.12.1 | patch: image-resume map/dest size validation, adaptive I/O wired into `image` (timeout/skip CLI flags), recover/mft-carve stop + TUI session resume; non-tui zero-warning fix; man page image synopsis | DONE |
 
 Design records for the shipped phases live in `docs/tui-plan.md` and
 `docs/out-of-scope-status.md`; spec coverage in `docs/spec-gaps.md`.

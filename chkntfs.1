@@ -42,13 +42,20 @@ was lost to equivalent/inherited descriptors), quota reaccount
 (recompute $Quota $Q bytes_used, prune dangling $O map entries),
 and related structural repairs.
 .TP
-.B image \fISOURCE\fR \fIDEST\fR \-\-map \fIMAP\fR [\-\-sector\-size \fIN\fR] [\-\-block\-size \fIN\fR]
+.B image \fISOURCE\fR \fIDEST\fR \-\-map \fIMAP\fR [\-\-sector\-size \fIN\fR] [\-\-block\-size \fIN\fR] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR]
 ddrescue-style multi-pass clone (skim, forward, reverse, sector retry).
 Never writes to
 .IR SOURCE .
+Adaptive timeouts and skip-ahead
+.RB ( \-\-io\-timeout\-ms ,
+.BR \-\-skip\-after ,
+.BR \-\-skip\-bytes )
+apply the same way as under
+.BR "recover \-\-rescue" .
 Progress is tracked in a text mapfile
 .RB ( finished / nontried / bad );
-re-run the same command to resume or retry bad ranges. Prefer this before
+re-run the same command to resume or retry bad ranges; a missing destination
+with a valid map keeps bad marks and re-copies finished ranges. Prefer this before
 .B recover
 on dying drives.
 .TP
