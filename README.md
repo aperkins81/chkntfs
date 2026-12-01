@@ -21,6 +21,7 @@ Commands:
   check    Run consistency checks (read-only)
   fix      Repair problems found on the volume
   recover  Extract files from an unmountable volume (read-only on source)
+  rescue   Probe → (optional) image → recover in one shot (read-only on source)
   tui      Win98-style Disk Doctor console (cluster map + keyboard recovery)
 ```
 
@@ -144,6 +145,15 @@ chkntfs recover rescue.img --output /tmp/recovered
 ```
 Adaptive timeouts / skip-ahead apply to `image` the same way as `recover --rescue`.
 A missing destination with a valid map keeps bad marks and re-copies finished ranges.
+
+**One-shot rescue.** `rescue` probes the drive (Stable / Degraded / Dying), images
+into `output/disk.img` + `disk.map` when needed, then recovers with deleted +
+hints + hash (rescue reader when reading the raw source). Re-run to resume:
+
+```sh
+chkntfs rescue /dev/sdX1 --output ~/rescued
+chkntfs rescue --output ~/rescued          # auto-pick when exactly one candidate
+```
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
 status (`ok` / `deleted` / `carved` / `carved-frag` / `carved-partial` / `mft-carved` / `partial` / `failed` / `skipped` / `encrypted`), optional

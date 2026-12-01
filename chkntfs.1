@@ -59,6 +59,18 @@ with a valid map keeps bad marks and re-copies finished ranges. Prefer this befo
 .B recover
 on dying drives.
 .TP
+.B rescue [\fIDEVICE\fR] \-\-output \fIDIR\fR
+One-shot auto rescue for failing drives: probe (Stable / Degraded / Dying),
+image into
+.B DIR/disk.img
+when degraded or dying (resumable mapfile), then recover with deleted +
+hints + hash. Omit
+.I DEVICE
+to auto-pick when exactly one NTFS partition candidate exists under
+.BR /dev ;
+zero or multiple candidates exit non-zero without guessing. Never writes to
+the source. Re-run the same command to resume.
+.TP
 .B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-auto\-fallback] [\-\-dry\-run] [\-\-force\-restart]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
@@ -146,6 +158,35 @@ never
 .BR \-\-fragmented ).
 Resume-stable: the session fingerprint treats an auto-fallback run as the
 union of the modes it may expand to. The source is never written.
+.TP
+.B rescue [\fIDEVICE\fR] \-\-output \fIDIR\fR
+One-command dying-drive path: short-timeout probe classifies the source as
+.BR Stable ,
+.BR Degraded ,
+or
+.BR Dying ;
+images into
+.B DIR/disk.img
++
+.B DIR/disk.map
+when Degraded (gentle adaptive defaults) or Dying (aggressive timeouts /
+skip-ahead); then recovers with deleted + deleted-hints + hash (rescue reader
+when reading the raw source). Prefers a size-matching completed
+.B disk.img
+for the recover hand-off. Omit
+.I DEVICE
+to auto-pick when exactly one
+.B /dev
+partition candidate exists; zero or many candidates exit non-zero.
+Never mounts, never writes the source, never runs
+.BR fix .
+Session phases
+.B image
+/
+.B recover
+and a recorded
+.B probe
+class make re-runs resume-aware.
 .TP
 .B tui [\fIDEVICE\fR...]
 Win98-style Disk Doctor console (optional

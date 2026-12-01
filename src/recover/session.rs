@@ -33,6 +33,9 @@ pub struct RecoverSession {
     pub updated_at: String,
     #[serde(default)]
     pub last_phase: Option<String>,
+    /// Drive-class label recorded by `chkntfs rescue` (`Stable`/`Degraded`/`Dying`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
 }
 
 /// How a run relates to any prior session in the output directory.
@@ -59,6 +62,7 @@ impl RecoverSession {
             started_at: now.clone(),
             updated_at: now,
             last_phase: None,
+            probe: None,
         }
     }
 
