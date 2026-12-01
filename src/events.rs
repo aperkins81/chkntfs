@@ -142,6 +142,11 @@ impl RecordingSink {
     }
 
     #[allow(dead_code)] // used by unit tests and TUI harness
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[allow(dead_code)] // used by unit tests and TUI harness
     pub fn phase_names(&self) -> Vec<&'static str> {
         self.events
             .lock()
