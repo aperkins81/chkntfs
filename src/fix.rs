@@ -2227,6 +2227,151 @@ fn try_convert_resident_root_insert(
             is_dir,
         );
         let mut eoff = u16::from_le_bytes(ext[20..22].try_into().unwrap()) as usize;
+        let ext_ref = ext_num | (1u64 << 48);
+
+        // Build ATTRIBUTE_LIST entries: attrs that stay in base point at
+        // base_ref, attrs moved to the extension point at ext_ref.
+        let stay = match crate::attrlist::list_raw_attrs(&new_rec) {
+            Ok(a) => a,
+            Err(_) => {
+                println!("note: INDEX_ROOT conversion declined (base attr walk)");
+                return Ok(false);
+            }
+        };
+        let list_entries = |moved_idx: &[usize]| -> Vec<crate::attrlist::AttrListEntry> {
+            let mut entries = Vec::new();
+            for (i, a) in stay.iter().enumerate() {
+                if a.type_id == types::ATTRIBUTE_LIST {
+                    continue;
+                }
+                let lowest = if a.bytes.get(8).copied().unwrap_or(0) != 0 {
+                    i64::from_le_bytes(a.bytes[0x10..0x18].try_into().unwrap())
+                } else {
+                    0
+                };
+                let mft_ref = if moved_idx.contains(&i) { ext_ref } else { base_ref };
+                entries.push(crate::attrlist::AttrListEntry {
+                    type_id: a.type_id,
+                    name: a.name.clone(),
+                    lowest_vcn: lowest,
+                    mft_ref,
+                    instance: a.id,
+                });
+            }
+            entries.push(crate::attrlist::AttrListEntry {
+                type_id: types::INDEX_ALLOCATION,
+                name: "$I30".into(),
+                lowest_vcn: 0,
+                mft_ref: ext_ref,
+                instance: next_id,
+            });
+            entries.push(crate::attrlist::AttrListEntry {
+                type_id: types::BITMAP,
+                name: "$I30".into(),
+                lowest_vcn: 0,
+                mft_ref: ext_ref,
+                instance: next_id.wrapping_add(1),
+            });
+            entries
+        };
+        let first = u16::from_le_bytes(new_rec[20..22].try_into().unwrap()) as usize;
+        let mut max_id = next_id.wrapping_add(1);
+        for a in &stay {
+            max_id = max_id.max(a.id);
+        }
+        let list_id = max_id.wrapping_add(1);
+        // Layout the rebuilt base attribute stream: stay attrs + the new
+        // ATTRIBUTE_LIST, type-sorted. Returns the placed attrs when they and
+        // the end marker fit in the record, None otherwise.
+        let build_base = |moved_idx: &[usize]| -> Option<Vec<(u32, Vec<u8>)>> {
+            let list_blob = crate::attrlist::encode_blob(&list_entries(moved_idx));
+            let mut list_attr = vec![0u8; record_size];
+            let list_end = try_put_attr(
+                &mut list_attr,
+                0,
+                types::ATTRIBUTE_LIST,
+                "",
+                list_id,
+                &list_blob,
+            )
+            .ok()?;
+            let mut placed: Vec<(u32, Vec<u8>)> = stay
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| a.type_id != types::ATTRIBUTE_LIST && !moved_idx.contains(i))
+                .map(|(_, a)| (a.type_id, a.bytes.clone()))
+                .collect();
+            placed.push((types::ATTRIBUTE_LIST, list_attr[..list_end].to_vec()));
+            placed.sort_by_key(|(t, _)| *t);
+            let mut boff = first;
+            for (_, bytes) in &placed {
+                boff = boff.checked_add(bytes.len())?;
+                if boff + 4 > new_rec.len() {
+                    return None;
+                }
+            }
+            Some(placed)
+        };
+        // Core metadata stays in the base record; movable attrs must be whole
+        // (lowest_vcn == 0) so their runs stay valid after the move.
+        let must_stay = |t: u32| {
+            t == types::STANDARD_INFORMATION
+                || t == types::FILE_NAME
+                || t == types::INDEX_ROOT
+                || t == types::ATTRIBUTE_LIST
+        };
+        let movable = |a: &crate::attrlist::RawAttrBytes| {
+            if must_stay(a.type_id) {
+                return false;
+            }
+            if a.bytes.get(8).copied().unwrap_or(0) != 0 {
+                // Non-resident: only whole attributes may move (lowest_vcn == 0
+                // so the runlist stays valid at its new home).
+                let lowest = i64::from_le_bytes(a.bytes[0x10..0x18].try_into().unwrap());
+                lowest == 0
+            } else {
+                true // resident: the whole attribute blob moves
+            }
+        };
+        let mut moved_idx: Vec<usize> = Vec::new();
+        let placed = loop {
+            if let Some(placed) = build_base(&moved_idx) {
+                break placed;
+            }
+            let candidate = stay
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| !moved_idx.contains(i) && movable(a))
+                .max_by_key(|(_, a)| a.bytes.len());
+            match candidate {
+                Some((i, _)) => {
+                    println!(
+                        "note: base record full; moving one resident attribute to the extension record"
+                    );
+                    moved_idx.push(i);
+                }
+                None => {
+                    println!("note: INDEX_ROOT conversion declined (base rebuild overflow)");
+                    return Ok(false);
+                }
+            }
+        };
+
+        // Extension record content: moved attrs (type-sorted) first, then
+        // INDEX_ALLOCATION + $I30, keeping the attribute stream type-sorted.
+        let mut moved_blobs: Vec<(u32, Vec<u8>)> = moved_idx
+            .iter()
+            .map(|&i| (stay[i].type_id, stay[i].bytes.clone()))
+            .collect();
+        moved_blobs.sort_by_key(|(t, _)| *t);
+        for (_, bytes) in &moved_blobs {
+            if eoff + bytes.len() > ext.len() {
+                println!("note: INDEX_ROOT conversion declined (extension overflow)");
+                return Ok(false);
+            }
+            ext[eoff..eoff + bytes.len()].copy_from_slice(bytes);
+            eoff += bytes.len();
+        }
         if eoff + b_end > ext.len() {
             println!("note: INDEX_ROOT conversion declined (extension overflow)");
             return Ok(false);
@@ -2241,88 +2386,12 @@ fn try_convert_resident_root_insert(
         ext[24..28].copy_from_slice(&(((eoff + 4 + 7) & !7) as u32).to_le_bytes());
         ext[40..42].copy_from_slice(&(next_id.wrapping_add(2)).to_le_bytes());
 
-        let ext_ref = ext_num | (1u64 << 48);
-        // Build ATTRIBUTE_LIST from attrs still in base + the two spilled ones.
-        let stay = match crate::attrlist::list_raw_attrs(&new_rec) {
-            Ok(a) => a,
-            Err(_) => {
-                println!("note: INDEX_ROOT conversion declined (base attr walk)");
-                return Ok(false);
-            }
-        };
-        let mut entries = Vec::new();
-        for a in &stay {
-            if a.type_id == types::ATTRIBUTE_LIST {
-                continue;
-            }
-            let lowest = if a.bytes.get(8).copied().unwrap_or(0) != 0 {
-                i64::from_le_bytes(a.bytes[0x10..0x18].try_into().unwrap())
-            } else {
-                0
-            };
-            entries.push(crate::attrlist::AttrListEntry {
-                type_id: a.type_id,
-                name: a.name.clone(),
-                lowest_vcn: lowest,
-                mft_ref: base_ref,
-                instance: a.id,
-            });
-        }
-        entries.push(crate::attrlist::AttrListEntry {
-            type_id: types::INDEX_ALLOCATION,
-            name: "$I30".into(),
-            lowest_vcn: 0,
-            mft_ref: ext_ref,
-            instance: next_id,
-        });
-        entries.push(crate::attrlist::AttrListEntry {
-            type_id: types::BITMAP,
-            name: "$I30".into(),
-            lowest_vcn: 0,
-            mft_ref: ext_ref,
-            instance: next_id.wrapping_add(1),
-        });
-        let list_blob = crate::attrlist::encode_blob(&entries);
-
-        // Rebuild base attribute stream: stay attrs + ATTRIBUTE_LIST, type-sorted.
-        let first = u16::from_le_bytes(new_rec[20..22].try_into().unwrap()) as usize;
-        let stay_bytes: Vec<(u32, Vec<u8>)> = stay
-            .iter()
-            .filter(|a| a.type_id != types::ATTRIBUTE_LIST)
-            .map(|a| (a.type_id, a.bytes.clone()))
-            .collect();
-        let mut max_id = next_id.wrapping_add(1);
-        for a in &stay {
-            max_id = max_id.max(a.id);
-        }
-        let list_id = max_id.wrapping_add(1);
-        let mut list_attr = vec![0u8; record_size];
-        let list_end = match try_put_attr(
-            &mut list_attr,
-            0,
-            types::ATTRIBUTE_LIST,
-            "",
-            list_id,
-            &list_blob,
-        ) {
-            Ok(n) => n,
-            Err(()) => {
-                println!("note: INDEX_ROOT conversion declined (ATTRIBUTE_LIST encode)");
-                return Ok(false);
-            }
-        };
-        let mut placed = stay_bytes;
-        placed.push((types::ATTRIBUTE_LIST, list_attr[..list_end].to_vec()));
-        placed.sort_by_key(|(t, _)| *t);
+        // Rebuild the base record from the fitted layout.
         for b in &mut new_rec[first..] {
             *b = 0;
         }
         let mut boff = first;
         for (_, bytes) in &placed {
-            if boff + bytes.len() > new_rec.len() {
-                println!("note: INDEX_ROOT conversion declined (base rebuild overflow)");
-                return Ok(false);
-            }
             new_rec[boff..boff + bytes.len()].copy_from_slice(bytes);
             boff += bytes.len();
         }
