@@ -369,7 +369,29 @@ fn cmd_image(
 }
 
 fn cmd_info(path: &std::path::Path) -> Result<()> {
-    let vol = NtfsVolume::open(path)?;
+    let vol = match NtfsVolume::open(path) {
+        Ok(v) => v,
+        Err(e) => {
+            // Whole-disk image with no NTFS at LBA 0: list candidate volumes.
+            let disk = crate::disk::Disk::open_ro(path)?;
+            let cands = recover::scan_ntfs_volumes(&disk)?;
+            if cands.is_empty() {
+                return Err(e.into());
+            }
+            println!(
+                "device {} has no NTFS boot at LBA 0 ({e}); found {} candidate volume(s):",
+                path.display(),
+                cands.len()
+            );
+            for (i, c) in cands.iter().enumerate() {
+                println!(
+                    "  vol-{i}: offset={} size={} serial={:016X} score={}",
+                    c.offset, c.size, c.serial, c.boot_score
+                );
+            }
+            return Ok(());
+        }
+    };
     let (label, info) = volume_metadata(&vol)?;
     let b = &vol.boot;
     let cluster = b.bytes_per_cluster();
