@@ -117,28 +117,29 @@ chkntfs recover broken.img --output /tmp/out --mft-carve  # $MFT runlist itself 
 |---|---|
 | boot present | walks the MFT, rebuilds paths from `$FILE_NAME` parents |
 | boot destroyed | bootless MFT discovery (FILE scan + self-validating cluster size via `$MFT` runlist) |
-| `--rescue` | on I/O error, retry sector-by-sector (ntfsclone-style); zero-fill bad sectors; mark file `partial` |
+| `--rescue` | on I/O error, sector demotion + zero-fill (ntfsclone-style); optional `--io-timeout-ms` / `--skip-after` / `--skip-bytes` adaptive skip-ahead; mark file `partial` |
 | shredded MFT | extracts every file whose records still parse; others appear in the JSONL manifest |
 | destroyed `$MFT` runlist | `--mft-carve`: full-device FILE/INDX record scan, record numbers recovered from the `(record, sequence)` reference web, synthetic `mft-<offset>/` ids for unmatched records, `lost+found/` fallback (whole-device sequential scan, so expect throughput-bound runtime) |
 | lost+found | cycles / missing parents land under `lost+found/` with sanitized names |
 | named streams (ADS) | extracted as `path:stream`; `stream` field in the manifest |
 | reparse / junctions | noted in the manifest (tag decoded); targets are not followed |
 
-For a dying drive, image it first and recover from the copy. `image` is
-ddrescue-style: a skim pass, forward/reverse passes, then sector-level retries,
-tracked in a resumable text mapfile (`finished` / `nontried` / `bad`). It only
-reads the source; re-run the same command to resume or retry bad ranges:
-
-```sh
-chkntfs image /dev/sdX rescue.img --map rescue.map
-chkntfs recover rescue.img --output /tmp/recovered
-```
 | encrypted streams | skipped with an `encrypted` manifest note (out of scope) |
 | `--deleted` | free MFT records under `deleted/`; only when all data clusters are still free in `$Bitmap` (resident `$DATA` always eligible); status `deleted` |
 | `--deleted-partial` | implies `--deleted`; extract even if clusters were reused (status `partial`, reason `clusters reused`) |
 | `--deleted-hints` | implies `--deleted`; merge `$UsnJrnl` / `$LogFile` name/parent hints into path reconstruction |
 | `--carve` | free-cluster signature scan (JPEG/PNG/GIF/PDF/ZIP/ELF/PE) into `carved/`; status `carved` |
 | `--carve --fragmented` | PhotoRec-style block-scoring reassembly of files split across discontiguous free clusters (needs `$Bitmap`; falls back to contiguous carve when absent); statuses `carved-frag` (reassembled) and `carved-partial` (best-effort when no chain fully validates); `--fragmented-budget N` caps clusters per file (default 256) |
+
+For a dying drive, **image first** and recover from the copy. `image` is
+ddrescue-style: skim → forward/reverse → sector retry, tracked in a resumable
+text mapfile (`finished` / `nontried` / `bad`). Re-run the same command to
+resume or retry bad ranges:
+
+```sh
+chkntfs image /dev/sdX rescue.img --map rescue.map
+chkntfs recover rescue.img --output /tmp/recovered
+```
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
 status (`ok` / `deleted` / `carved` / `carved-frag` / `carved-partial` / `mft-carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
@@ -169,12 +170,13 @@ cargo build --no-default-features   # build without the optional tui feature
 | `Tab` / `B` | next / previous drive |
 | `C` | check (paints the cluster map live) |
 | `I` | fix dry-run plan; `I` / `Y` again applies (`--yes`) |
-| `D` / `R` / `M` | recover deleted / carve(+frag) / mft-carve |
-| `1`–`6` | toggles: rescue, deep, frag, hints, partial, budget |
+| `G` | image drive → `output/disk.img` + `disk.map` (prefer for dying HDDs) |
+| `D` / `R` / `M` | recover deleted / carve(+frag) / mft-carve (uses image when complete) |
+| `1`–`8` | toggles: rescue, deep, frag, hints, partial, budget, hash, dry |
 | `O` | cycle output directory |
-| `S` / `P` | stop / pause (between fix write batches only) |
-| `V` | browse last recover manifest |
-| `G` / `L` / `Q` | zoom grid / log pane / quit |
+| `S` / `P` | stop / pause (stop during image/recover; pause between fix batches) |
+| `V` | browse recovered tree (manifest status); `Enter` detail |
+| `Z` / `L` / `Q` | zoom grid / log pane / quit |
 
 Legend glyphs (also work on monochrome terminals): `▓` allocated, `░` free,
 `▒` reading, `█` writing, `◆` bad, `▲` fixed, `♥` recovered, `●` carved.

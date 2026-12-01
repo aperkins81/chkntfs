@@ -58,29 +58,30 @@ investigating). No nested dialogs, no hidden `?` help, no mouse required.
 | `C` | run `check` (read-only) over current drive |
 | `I` | run `fix` — dry-run plan shown in ticker; `I` again confirms `--yes` |
 | `D` / `R` / `M` | launch recover with deleted / carve(+frag) / mft-carve |
-| `1`..`9`, `0` | flip toggles (rescue, deep, frag, hints, partial, budget…) |
+| `G` | image current drive → `output/disk.img` + `disk.map` (v0.12) |
+| `1`..`8` | flip toggles (rescue, deep, frag, hints, partial, budget, hash, dry) |
 | `O` | set output directory (one-line inline prompt, no dialog) |
 | `P` | pause/resume between phases (never mid-write — see abort rules) |
 | `S` | stop current op at the next safe point |
-| `G` | grid zoom: cycle bucket size (per-cluster ↔ coarse) |
+| `Z` | grid zoom: cycle bucket size (per-cluster ↔ coarse) |
 | `L` | toggle log pane expansion (last 200 lines, scrollable) |
-| `V` | after a recover: view manifest; `Enter` browse recovered tree |
+| `V` | browse recovered output tree (manifest status glyphs); `Enter` detail |
 
 ## The rusty-metal-HDD recovery console
 
-The `D`/`R`/`M` recover screens are the headline use case: old drives with
-bad sectors.
+The `G` → `D`/`R`/`M` path is the headline use case: old drives with bad
+sectors (v0.12).
 
+- **Image first**: `G` runs multi-pass `chkntfs image` into the output dir;
+  map overlay paints finished/bad ranges; ticker shows rate + ETA.
 - **Rescue is default-on in recover mode**: red `◆` cells accumulate where
-  reads fail; retry storms are visible (cell pulses); `SectorReader`'s
-  `UnreadableRange` tracking feeds the grid directly, so you *watch* the
-  drive die and know exactly which regions were unreadable.
+  reads fail; adaptive skip-ahead / timeouts apply under `--rescue`.
+- After imaging completes (no `nontried` left), `D`/`R`/`M` prefer
+  `output/disk.img` over the live device (`src: image` in the header).
 - Per-op stats strip: sectors read, read errors, partial files, recovered
-  bytes, manifest path. After completion, `V` browses the manifest and
-  recovered tree with a simple pager.
-- Recommended flow for a dying drive is one keypress sequence:
-  `Tab` (pick drive) → `O` (output dir) → `D` (deleted recover) and/or
-  `R`/`M` — the toggles row already shows rescue:1, hints:1, frag:1.
+  bytes, ETA, manifest path. `V` walks the recovered tree with status glyphs.
+- Recommended flow:
+  `Tab` (pick drive) → `O` (output dir) → `G` (image) → `D`/`R`/`M`.
 
 ## Engineering plan
 

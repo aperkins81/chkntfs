@@ -9,17 +9,34 @@
 | v0.8.0 | fragmented carving — `recover --carve --fragmented` block-scoring reassembly, `carved-frag`/`carved-partial` (R6) | DONE |
 | v0.9.0 | `$SDS` rebuild + `$SII`/`$SDH` resync + quota reaccount (`fix --deep`) — closes spec row #21 (E4) | DONE |
 | v0.10.0 | Win98-style Disk Doctor TUI (`chkntfs tui`) + headless `ProgressSink` event plumbing (P1–P5) | DONE |
+| v0.11.0 | hardening: CI workflow, mutational parser smoke-fuzz, docs audit, E2e spill fixture fix | DONE |
+| v0.12.0 | dying-drive rescue: `chkntfs image` + mapfile, adaptive I/O, resumable recover sessions, TUI image/ETA/tree | DONE |
 
 Design records for the shipped phases live in `docs/tui-plan.md` and
 `docs/out-of-scope-status.md`; spec coverage in `docs/spec-gaps.md`.
 
 ---
 
-## v0.11.0 — hardening & polish (no new features)
+## v0.12.0 — dying-drive rescue (shipped)
 
-The feature set through v0.10.0 is complete. This release exists to make it
-boringly reliable: prove the merged whole works, attack the parsers, and
-make regressions economically visible. No new user-facing capability.
+TUI-first recovery for failing HDDs: clone with a resumable map before
+NTFS-aware extract hammers the platter.
+
+1. **`chkntfs image`** — multi-pass skim / forward / reverse / sector-retry
+   with text mapfile (`finished` / `nontried` / `bad`); ProgressSink events.
+2. **Adaptive rescue I/O** — timeouts, consecutive-bad skip-ahead, sector
+   demotion (`--rescue` + `--io-timeout-ms` / `--skip-after` / `--skip-bytes`).
+3. **Resumable recover** — `session.json` + manifest append/skip;
+   `--force-restart` to wipe progress.
+4. **TUI** — `G` image into `output/disk.img`, `Z` zoom, ETA ticker,
+   hash/dry toggles, `V` recovered-tree browser, map overlay; D/R/M prefer
+   a completed image when present.
+
+---
+
+## v0.11.0 — hardening & polish (shipped)
+
+No new user-facing capability; reliability gate before v0.12.
 
 ### 1. Integration-suite baseline re-run on merged master
 

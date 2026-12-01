@@ -1,4 +1,4 @@
-.TH CHKNTFS 1 "December 2026" "chkntfs 0.10.0" "User Commands"
+.TH CHKNTFS 1 "December 2026" "chkntfs 0.12.0" "User Commands"
 .SH NAME
 chkntfs \- Linux-native NTFS consistency checker, repair, and recovery
 .SH SYNOPSIS
@@ -11,8 +11,8 @@ chkdsk. It can clear the dirty flag that makes the
 .B ntfs3
 kernel driver refuse to mount, sync
 .BR $MFTMirr ,
-repair indexes, and extract files from unmountable volumes (read-only on the
-source device).
+repair indexes, image failing drives with a resumable mapfile, and extract
+files from unmountable volumes (read-only on the source device).
 .PP
 .B Warning:
 .B fix \-\-yes
@@ -42,7 +42,17 @@ was lost to equivalent/inherited descriptors), quota reaccount
 (recompute $Quota $Q bytes_used, prune dangling $O map entries),
 and related structural repairs.
 .TP
-.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-dry\-run]
+.B image \fISOURCE\fR \fIDEST\fR \-\-map \fIMAP\fR [\-\-sector\-size \fIN\fR] [\-\-block\-size \fIN\fR]
+ddrescue-style multi-pass clone (skim, forward, reverse, sector retry).
+Never writes to
+.IR SOURCE .
+Progress is tracked in a text mapfile
+.RB ( finished / nontried / bad );
+re-run the same command to resume or retry bad ranges. Prefer this before
+.B recover
+on dying drives.
+.TP
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-dry\-run] [\-\-force\-restart]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
 .B \-\-deleted
@@ -82,6 +92,21 @@ physically contiguous clusters.
 (with
 .BR \-\-fragmented )
 caps the number of clusters per reassembled file (default 256).
+.B \-\-rescue
+enables adaptive sector demotion, optional I/O timeouts, and skip-ahead
+after consecutive bad sectors
+.RB ( \-\-io\-timeout\-ms ,
+.BR \-\-skip\-after ,
+.BR \-\-skip\-bytes ).
+By default
+.B recover
+resumes a prior session in
+.B \-\-output
+(skips files already in
+.BR recover-manifest.jsonl );
+pass
+.B \-\-force\-restart
+to discard progress.
 .TP
 .B \-\-mft\-carve
 rebuilds the file tree by scanning the whole raw device for FILE records
@@ -113,14 +138,19 @@ check,
 fix dry-run then
 .BR I / Y
 confirm apply,
+.BR G
+image to
+.BR output/disk.img ,
 .BR D / R / M
-recover deleted / carve / mft-carve,
-.BR 1 – 6
-toggles (rescue/deep/frag/hints/partial/budget),
+recover deleted / carve / mft-carve (prefer completed image),
+.BR 1 – 8
+toggles (rescue/deep/frag/hints/partial/budget/hash/dry),
+.BR Z
+zoom,
 .BR S
-stop between fix write batches,
+stop,
 .BR V
-manifest pager,
+recovered-tree browser,
 .BR Q
 quit. Pass devices explicitly or omit to discover
 .BR /dev/sd*
@@ -130,6 +160,7 @@ partitions.
 .SH SEE ALSO
 .BR ntfs-3g (8),
 .BR ntfsfix (8),
-.BR mount.ntfs (8)
+.BR mount.ntfs (8),
+.BR ddrescue (1)
 .SH AUTHOR
 chkntfs contributors
