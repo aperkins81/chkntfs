@@ -818,6 +818,15 @@ fn emit_carved(
     counters[sig_idx] += 1;
     let n = counters[sig_idx];
     let rel = format!("carved/{}/{:05}.{}", sig.name, n, sig.ext);
+    // Carving is deterministic over the same source, so a resumed run
+    // regenerates identical names; skip those already on disk.
+    if manifest.already_done(&rel, None, 0) {
+        sink.emit(ProgressEvent::Stats {
+            label: "resumed-skipped",
+            value: manifest.stats.resumed_skipped,
+        });
+        return Ok(());
+    }
     let size = data.len() as u64;
     let sha = if opts.hash {
         let mut h = Sha256::new();
@@ -894,6 +903,7 @@ pub fn carve_clusters_with<R: SectorReader>(
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<u64> {
     sink.emit(ProgressEvent::PhaseStart { name: "carve" });
+    super::session::record_phase(opts, "carve");
     let cluster = vol.bytes_per_cluster.max(512);
     let disk_size = vol.reader.size();
     let total_clusters = disk_size / cluster;
@@ -1509,6 +1519,8 @@ mod tests {
             fragmented_budget: budget,
             dry_run: false,
             adaptive: Default::default(),
+            resume: false,
+            force_restart: false,
         }
     }
 

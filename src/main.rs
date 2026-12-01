@@ -124,6 +124,11 @@ enum Cmd {
         /// Build the file list and write the manifest without extracting contents
         #[arg(long)]
         dry_run: bool,
+        /// Ignore a prior session/manifest in --output and start over
+        /// (default: resume — skip files already recovered; requires the same
+        /// options and source as the original run)
+        #[arg(long)]
+        force_restart: bool,
     },
     /// ddrescue-style multi-pass imaging with a resumable mapfile (read-only on source)
     Image {
@@ -176,6 +181,7 @@ fn main() -> Result<()> {
             deleted_hints,
             mft_carve,
             dry_run,
+            force_restart,
         } => cmd_recover(
             &device,
             output,
@@ -192,6 +198,7 @@ fn main() -> Result<()> {
             deleted_hints,
             mft_carve,
             dry_run,
+            force_restart,
         ),
         Cmd::Image {
             source,
@@ -221,6 +228,7 @@ fn cmd_recover(
     deleted_hints: bool,
     mft_carve: bool,
     dry_run: bool,
+    force_restart: bool,
 ) -> Result<()> {
     let deleted = deleted || deleted_partial || deleted_hints;
     let opts = recover::RecoverOptions {
@@ -238,6 +246,8 @@ fn cmd_recover(
         mft_carve,
         dry_run,
         adaptive,
+        resume: true,
+        force_restart,
     };
     let mut extras = Vec::new();
     if rescue {

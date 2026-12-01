@@ -465,6 +465,11 @@ fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOpt
         mft_carve: false,
         dry_run: false,
         adaptive: Default::default(),
+        // The TUI lets the user switch modes against one --output dir; a
+        // session fingerprint mismatch would otherwise block that. Use the
+        // CLI (`--output` + `--force-restart`) for resumable runs.
+        resume: false,
+        force_restart: false,
     };
     match mode {
         RecoverMode::Deleted => {

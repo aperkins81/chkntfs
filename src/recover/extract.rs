@@ -358,6 +358,11 @@ pub struct RecoverOptions {
     pub dry_run: bool,
     /// Adaptive rescue tunables; used only when `rescue` is true.
     pub adaptive: AdaptiveOptions,
+    /// Resume a prior session in `output` (keep the manifest, skip files it
+    /// already recovered). A no-op when there is no prior session.
+    pub resume: bool,
+    /// Discard prior session/manifest progress and start over.
+    pub force_restart: bool,
 }
 
 /// Volume `$Bitmap` (MFT record 6) used to decide if deleted-file clusters are free.
@@ -443,6 +448,15 @@ pub fn run_recover_disk_with(
     opts: &RecoverOptions,
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<super::manifest::RecoverStats> {
+    // Resumable session: validate/refresh session.json before the manifest
+    // is opened (errors on option/source mismatch unless --force-restart).
+    if super::session::begin(path, opts)? == super::session::SessionStart::Resumed {
+        eprintln!(
+            "resuming session in {} (files already in the manifest will be skipped; \
+             --force-restart to start over)",
+            opts.output.display()
+        );
+    }
     // R5: MFT carving is a standalone mode — the whole-device FILE-record
     // scan replaces every MFT-based path below.
     if opts.mft_carve {
@@ -526,6 +540,7 @@ fn extract_all<R: SectorReader>(
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<super::manifest::RecoverStats> {
     sink.emit(ProgressEvent::PhaseStart { name: "extract" });
+    super::session::record_phase(opts, "extract");
     if !opts.dry_run {
         fs::create_dir_all(&opts.output)?;
         fs::create_dir_all(opts.output.join("lost+found"))?;
@@ -540,7 +555,7 @@ fn extract_all<R: SectorReader>(
         fs::create_dir_all(&opts.output)?;
     }
 
-    let mut manifest = ManifestWriter::create(&opts.output, u64::from(vol.bytes_per_sector))?;
+    let mut manifest = ManifestWriter::for_run(&opts.output, u64::from(vol.bytes_per_sector), opts)?;
     let count = vol.mft_record_count();
 
     let bitmap = if opts.deleted {
@@ -676,6 +691,14 @@ fn extract_all<R: SectorReader>(
                 }
             }
 
+            if manifest.already_done(&out_path, stream_name.as_deref(), n) {
+                sink.emit(ProgressEvent::Stats {
+                    label: "resumed-skipped",
+                    value: manifest.stats.resumed_skipped,
+                });
+                continue;
+            }
+
             if is_deleted {
                 let reused = match &bitmap {
                     Some(bm) => owned_clusters_reused(bm, &owned),
@@ -743,6 +766,7 @@ fn extract_all<R: SectorReader>(
     }
 
     let (path, stats) = manifest.finish()?;
+    super::session::record_phase(opts, "complete");
     super::manifest::print_summary(&stats, &path);
     Ok(stats)
 }
@@ -1416,6 +1440,8 @@ mod tests {
             mft_carve: false,
             dry_run: false,
             adaptive: Default::default(),
+            resume: false,
+            force_restart: false,
         };
         let stats = extract_all(&rvol, &opts, &NullSink).unwrap();
         assert!(
