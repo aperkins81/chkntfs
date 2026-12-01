@@ -1515,6 +1515,7 @@ mod tests {
             carve: true,
             deleted_hints: false,
             mft_carve: false,
+            auto_fallback: false,
             fragmented,
             fragmented_budget: budget,
             dry_run: false,

@@ -102,13 +102,20 @@ pub fn fingerprint(opts: &RecoverOptions) -> String {
     } else {
         "-".to_string()
     };
+    // `auto_fallback` is folded in as the union of modes the run may expand
+    // to — concretely, as if `carve` were set (the fallback may enable the
+    // contiguous signature carve after its tree pass). Transient fallback
+    // state (whether the mft-carve fallback actually fired) is deliberately
+    // NOT included, so a resumed --auto-fallback run always matches its own
+    // session regardless of what happened at runtime.
+    let carve = opts.carve || opts.auto_fallback;
     format!(
         "v1;deleted={};deleted_partial={};deleted_hints={};carve={};fragmented={};\
          fragmented_budget={};mft_carve={};hash={};max_size={};include={}",
         u8::from(opts.deleted),
         u8::from(opts.deleted_partial),
         u8::from(opts.deleted_hints),
-        u8::from(opts.carve),
+        u8::from(carve),
         u8::from(opts.fragmented),
         budget,
         u8::from(opts.mft_carve),
@@ -256,6 +263,7 @@ mod tests {
             fragmented_budget: None,
             deleted_hints: false,
             mft_carve: false,
+            auto_fallback: false,
             dry_run: false,
             adaptive: Default::default(),
             resume: true,
@@ -292,6 +300,7 @@ mod tests {
             |o| o.deleted_hints = true,
             |o| o.carve = true,
             |o| o.mft_carve = true,
+            |o| o.auto_fallback = true,
             |o| o.hash = true,
             |o| o.max_size = Some(10),
             |o| o.include = Some("*.jpg".into()),
@@ -325,6 +334,29 @@ mod tests {
         let err = RecoverSession::load(&sp).unwrap_err().to_string();
         assert!(err.contains("--force-restart"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_folds_auto_fallback_into_carve() {
+        // Union rule: an --auto-fallback run may expand to the contiguous
+        // signature carve, so it fingerprints as if carve=true. Transient
+        // fallback state is excluded, so a resumed auto-fallback run never
+        // rejects its own session whether or not the fallback fired.
+        let base = base_opts(Path::new("/tmp/a"));
+        let mut auto = base_opts(Path::new("/tmp/a"));
+        auto.auto_fallback = true;
+        let mut carve = base_opts(Path::new("/tmp/a"));
+        carve.carve = true;
+        assert_ne!(fingerprint(&base), fingerprint(&auto));
+        assert_eq!(
+            fingerprint(&carve),
+            fingerprint(&auto),
+            "auto_fallback fingerprints as its carve expansion"
+        );
+        // Explicit --carve alongside --auto-fallback is the same union.
+        let mut both = carve.clone();
+        both.auto_fallback = true;
+        assert_eq!(fingerprint(&both), fingerprint(&carve));
     }
 
     #[test]
