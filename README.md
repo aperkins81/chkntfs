@@ -192,6 +192,10 @@ tests/make_fixtures.sh    # builds fixtures, corrupts them, runs check/fix/recov
 cargo test
 ```
 
+Hacking / quality gates: `cargo clippy --all-targets -- -D warnings` must
+be clean (zero-warnings rule) and the full `tests/make_fixtures.sh` fixture
+suite must pass before any change lands.
+
 ## Out of scope (for now)
 
 - Full `$LogFile` redo/undo transaction replay (reset ≠ replay).
