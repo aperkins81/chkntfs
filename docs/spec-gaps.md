@@ -56,7 +56,7 @@ v0.6.0 deep view-index prune + `$UsnJrnl` structural reset.
 | U1 | MFT-based deleted-file recover (`--deleted`) | COVERED (v0.3.0) |
 | U2 | Reused-cluster skip / `--deleted-partial` | COVERED (v0.3.0) |
 | U3 | `$UsnJrnl`/`$LogFile` hint undeletion (`--deleted-hints`) | COVERED (v0.5.0) |
-| R4 | Signature carving without MFT (`--carve`) | COVERED (v0.5.0 contiguous) |
+| R4 | Signature carving without MFT (`--carve`) | COVERED (v0.5.0 contiguous) + fragmented v0.8.0 (`--carve --fragmented` block-scoring reassembly; `carved-frag` / `carved-partial` statuses; contiguous carve unchanged) |
 
 ## Remaining gaps (intentional)
 

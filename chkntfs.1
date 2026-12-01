@@ -37,7 +37,7 @@ conversion (including $ATTRIBUTE_LIST spill into extension MFT records),
 found.000 adoption, view-index prune ($Reparse/$ObjId/$Secure),
 $UsnJrnl reset when corrupt, and related structural repairs.
 .TP
-.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-dry\-run]
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-dry\-run]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
 .B \-\-deleted
@@ -60,6 +60,23 @@ and merges name/parent hints from
 .B \-\-carve
 scans free clusters for JPEG/PNG/GIF/PDF/ZIP/ELF/PE signatures into
 .BR carved/ .
+.B \-\-fragmented
+(with
+.BR \-\-carve )
+additionally reassembles files split across discontiguous free clusters via
+block-scoring (per-signature plausibility scores plus a whole-file
+validation gate; manifest statuses
+.B carved-frag
+for reassembled files and
+.B carved-partial
+for best-effort chains that did not fully validate). Requires a readable
+.BR $Bitmap ;
+without one it falls back to the contiguous carve. Tie-breaks prefer
+physically contiguous clusters.
+.B \-\-fragmented\-budget \fIN\fR
+(with
+.BR \-\-fragmented )
+caps the number of clusters per reassembled file (default 256).
 .SH SEE ALSO
 .BR ntfs-3g (8),
 .BR ntfsfix (8),

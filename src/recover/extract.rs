@@ -325,6 +325,10 @@ pub struct RecoverOptions {
     pub deleted_partial: bool,
     /// Signature-carve free clusters into `carved/` after the MFT pass.
     pub carve: bool,
+    /// With `carve`: attempt fragmented (block-scoring) reassembly (v0.8.0).
+    pub fragmented: bool,
+    /// With `fragmented`: per-file cluster budget override (default 256).
+    pub fragmented_budget: Option<u64>,
     /// Merge `$UsnJrnl` / `$LogFile` name/parent hints into `--deleted` recovery.
     pub deleted_hints: bool,
     pub dry_run: bool,
@@ -1301,6 +1305,8 @@ mod tests {
             deleted: false,
             deleted_partial: false,
             carve: false,
+            fragmented: false,
+            fragmented_budget: None,
             deleted_hints: false,
             dry_run: false,
         };

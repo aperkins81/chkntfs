@@ -102,6 +102,7 @@ chkntfs recover broken.img --output /tmp/out --rescue --hash
 chkntfs recover broken.img --output /tmp/out --dry-run   # list only
 chkntfs recover broken.img --output /tmp/out --deleted   # also undelete free MFT records
 chkntfs recover broken.img --output /tmp/out --carve     # signature-carve free clusters
+chkntfs recover broken.img --output /tmp/out --carve --fragmented   # also reassemble fragmented files
 chkntfs recover broken.img --output /tmp/out --deleted-hints
 ```
 
@@ -119,9 +120,10 @@ chkntfs recover broken.img --output /tmp/out --deleted-hints
 | `--deleted-partial` | implies `--deleted`; extract even if clusters were reused (status `partial`, reason `clusters reused`) |
 | `--deleted-hints` | implies `--deleted`; merge `$UsnJrnl` / `$LogFile` name/parent hints into path reconstruction |
 | `--carve` | free-cluster signature scan (JPEG/PNG/GIF/PDF/ZIP/ELF/PE) into `carved/`; status `carved` |
+| `--carve --fragmented` | PhotoRec-style block-scoring reassembly of files split across discontiguous free clusters (needs `$Bitmap`; falls back to contiguous carve when absent); statuses `carved-frag` (reassembled) and `carved-partial` (best-effort when no chain fully validates); `--fragmented-budget N` caps clusters per file (default 256) |
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
-status (`ok` / `deleted` / `carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
+status (`ok` / `deleted` / `carved` / `carved-frag` / `carved-partial` / `partial` / `failed` / `skipped` / `encrypted`), optional
 stream name, SHA-256, and unreadable byte ranges.
 
 ## Why the fix semantics are trustworthy

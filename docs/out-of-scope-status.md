@@ -55,10 +55,19 @@ Replay conflicts philosophically with reset-empty strategy.
 - **DONE in v0.5.0**: `recover --carve` scans free clusters (`$Bitmap` when
   available) for JPEG/PNG/GIF/PDF/ZIP/ELF/PE; emits under `carved/` with
   status `carved`. Contiguous runs only (no block-scoring reassembly).
+- **Fragmented DONE in v0.8.0**: `recover --carve --fragmented` adds
+  PhotoRec-style block-scoring reassembly — per-signature `block_score`
+  (JPEG entropy + marker walk, PNG chunk-CRC continuation, ZIP local-header
+  continuation) and `validate_final` gates, greedy beam search (width 4)
+  over ordered `$Bitmap` free runs with a contiguity tie-break, per-file
+  cluster budget (`--fragmented-budget`, default 256). New statuses
+  `carved-frag` / `carved-partial`. Falls back to contiguous carve when
+  `$Bitmap` is absent (documented limitation).
 - `recover/carve.rs`; wired at end of `extract_all`.
 
 **(b) Done means**: cluster/signature scan without usable MFT; emit carved
-files + manifest; coexist with R1–R3 (covered for contiguous carve).
+files + manifest; coexist with R1–R3 (covered for contiguous + fragmented
+carve).
 
 **(c) Difficulty/risk**: **Medium–high** (false positives, fragmentation);
 lower FS-corruption risk (read-only).
@@ -105,7 +114,7 @@ safety rails — currently a **hard non-goal**, not a missing feature.
 #1 ATTRIBUTE_LIST spill ──DONE──► extension records (v0.4.0)
 #2 LogFile replay ──≠── reset (plan_reset_logfile)
 #2 EFS ──touches──► recover encrypted skip path
-#3 R4 carve ──DONE──► recover --carve (v0.5.0)
+#3 R4 carve ──DONE──► recover --carve (v0.5.0) + --fragmented reassembly (v0.8.0)
 #4 MFT undelete ──DONE──► recover --deleted / --deleted-partial (v0.3.0)
 #4 journal hints ──DONE──► --deleted-hints (v0.5.0); RO ──► #5
 #5 source writes in recover ──forbidden──► keeps #3/#4 safe
