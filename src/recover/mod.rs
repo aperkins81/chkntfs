@@ -7,6 +7,7 @@ pub mod hints;
 pub mod manifest;
 pub mod mftcarve;
 pub mod reader;
+pub mod session;
 pub mod usn;
 
 pub use extract::{run_recover_disk, RecoverOptions};

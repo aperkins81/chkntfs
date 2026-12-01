@@ -134,6 +134,15 @@ A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
 status (`ok` / `deleted` / `carved` / `carved-frag` / `carved-partial` / `mft-carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
 stream name, SHA-256, and unreadable byte ranges.
 
+**Resumable sessions.** `recover` also writes `session.json` (source, source
+size, an options fingerprint, timestamps, last phase) into `--output`. Re-running
+the same command after an interruption keeps the manifest (append mode) and
+skips files already recovered (`ok` / `partial` / `deleted` / `carved*` /
+`mft-carved`); `failed` / `skipped` / `encrypted` entries are retried. If the
+options or source size differ from the original run it refuses with a clear
+error; pass `--force-restart` to discard prior progress. `--dry-run` never
+touches session state. (The TUI always starts fresh.)
+
 ## TUI — Disk Doctor (`chkntfs tui`)
 
 Win98-defrag-style single screen: cluster map, permanent legend, action bar,

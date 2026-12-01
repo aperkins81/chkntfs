@@ -877,6 +877,7 @@ pub fn carve_mft_with<R: SectorReader>(
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<RecoverStats> {
     sink.emit(ProgressEvent::PhaseStart { name: "mft-carve" });
+    super::session::record_phase(opts, "mft-carve");
     let size = reader.size();
     eprintln!(
         "mft-carve: scanning the full device for FILE records \
@@ -952,7 +953,7 @@ pub fn carve_mft_with<R: SectorReader>(
         }
     }
 
-    let mut manifest = ManifestWriter::create(&opts.output, u64::from(sector))?;
+    let mut manifest = ManifestWriter::for_run(&opts.output, u64::from(sector), opts)?;
 
     for r in &recs {
         let id = match numbering.get(r.offset) {
@@ -1033,6 +1034,13 @@ pub fn carve_mft_with<R: SectorReader>(
                         continue;
                     }
                 }
+                if manifest.already_done(&out_path, stream_name.as_deref(), id & !SYNTH_BIT) {
+                    sink.emit(ProgressEvent::Stats {
+                        label: "resumed-skipped",
+                        value: manifest.stats.resumed_skipped,
+                    });
+                    continue;
+                }
                 // Without a cluster size, non-resident streams would read
                 // from garbage offsets — skip them (resident still works).
                 if cluster.is_none()
@@ -1090,6 +1098,7 @@ pub fn carve_mft_with<R: SectorReader>(
     }
 
     let (mpath, mut stats) = manifest.finish()?;
+    super::session::record_phase(opts, "complete");
     stats.mft_ref_matched = numbering.real;
     stats.mft_synthetic = numbering.synthetic;
     print_summary(&stats, &mpath);
@@ -1614,8 +1623,7 @@ mod tests {
 
     // ---- Phases A-D end to end over a synthetic carved volume ----
 
-    #[test]
-    fn carve_mft_end_to_end() {
+    fn e2e_image() -> Vec<u8> {
         let sector = 512u16;
         let size = 1024usize;
         let mut img = vec![0u8; 1024 * 1024];
@@ -1704,7 +1712,12 @@ mod tests {
             ],
         );
         img[0x21000..0x21000 + size].copy_from_slice(&orphan);
+        img
+    }
 
+    #[test]
+    fn carve_mft_end_to_end() {
+        let img = e2e_image();
         let out = std::env::temp_dir().join("chkntfs_mftcarve_test");
         let _ = fs::remove_dir_all(&out);
         let opts = RecoverOptions {
@@ -1721,6 +1734,8 @@ mod tests {
             fragmented_budget: None,
             mft_carve: true,
             dry_run: false,
+            resume: false,
+            force_restart: false,
         };
         let stats = carve_mft(MemImage::new(img), &opts).unwrap();
 
@@ -1744,5 +1759,78 @@ mod tests {
         assert!(manifest.contains("\"mft-carved\""));
         assert!(manifest.contains("mft-135168"));
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn resume_skips_recovered_files_and_force_restart_redoes() {
+        use crate::recover::extract::run_recover_disk;
+        use crate::recover::session::{session_path, RecoverSession};
+
+        let dir = std::env::temp_dir().join(format!("chkntfs_mftcarve_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.img");
+        fs::write(&src, e2e_image()).unwrap();
+        let out = dir.join("out");
+        let mut opts = RecoverOptions {
+            output: out.clone(),
+            rescue: false,
+            hash: false,
+            include: None,
+            max_size: None,
+            deleted: false,
+            deleted_partial: false,
+            carve: false,
+            deleted_hints: false,
+            fragmented: false,
+            fragmented_budget: None,
+            mft_carve: true,
+            dry_run: false,
+            resume: true,
+            force_restart: false,
+        };
+        let manifest_path = out.join("recover-manifest.jsonl");
+
+        let first = run_recover_disk(&src, &opts).unwrap();
+        assert_eq!(first.mft_carved, 3);
+        assert_eq!(first.resumed_skipped, 0);
+        let manifest1 = fs::read_to_string(&manifest_path).unwrap();
+        assert_eq!(manifest1.lines().count(), 3);
+        let sess = RecoverSession::load(&session_path(&out)).unwrap().unwrap();
+        assert_eq!(sess.last_phase.as_deref(), Some("complete"));
+        assert_eq!(sess.source, src);
+
+        // Second run: everything is skipped, nothing rewritten or duplicated.
+        let second = run_recover_disk(&src, &opts).unwrap();
+        assert_eq!(second.mft_carved, 0);
+        assert_eq!(second.resumed_skipped, 3);
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest1);
+        assert!(!out.join("hello.1.txt").exists());
+
+        // Changing options without --force-restart is refused, untouched.
+        let mut other = opts.clone();
+        other.hash = true;
+        let err = run_recover_disk(&src, &other).unwrap_err().to_string();
+        assert!(err.contains("--force-restart"), "{err}");
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest1);
+
+        // --force-restart: manifest rewritten and files re-extracted.
+        other.force_restart = true;
+        let third = run_recover_disk(&src, &other).unwrap();
+        assert_eq!(third.mft_carved, 3);
+        assert_eq!(third.resumed_skipped, 0);
+        assert!(fs::read_to_string(&manifest_path).unwrap().contains("sha256"));
+
+        // Partial progress: drop one entry from the manifest -> only it is redone.
+        opts.hash = true;
+        let text = fs::read_to_string(&manifest_path).unwrap();
+        let kept: Vec<&str> = text.lines().filter(|l| !l.contains("orphan.txt")).collect();
+        assert_eq!(kept.len(), 2);
+        fs::write(&manifest_path, format!("{}\n", kept.join("\n"))).unwrap();
+        let fourth = run_recover_disk(&src, &opts).unwrap();
+        assert_eq!(fourth.resumed_skipped, 2);
+        assert_eq!(fourth.mft_carved, 1);
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap().lines().count(), 3);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
