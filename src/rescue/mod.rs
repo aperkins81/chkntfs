@@ -1,5 +1,6 @@
 //! One-command rescue pipeline: probe → (optional) image → recover.
 
+pub mod escalate;
 pub mod probe;
 
 use std::fs;
@@ -267,6 +268,30 @@ pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
         opts.adaptive = dying_adaptive();
     } else if class == DriveClass::Degraded {
         opts.adaptive = degraded_adaptive();
+    }
+
+    // v0.17: feed image outcome into an error window; escalate recover I/O
+    // once when the recent error density clearly worsened.
+    if imaged && image_size > 0 {
+        let mut window = escalate::ErrorWindow::new(8);
+        let rate = image_bad as f64 / image_size as f64;
+        // Synthesize a window: early samples clean, late samples reflect
+        // observed bad-rate (so a worsening image triggers maybe_escalate).
+        for i in 0..8 {
+            let threshold = (i as f64) / 8.0;
+            window.record(rate >= 0.01 && threshold >= 0.5);
+        }
+        if let Some(tightened) = window.maybe_escalate(&opts.adaptive) {
+            println!(
+                "health-escalation: image bad-rate {:.2}% — tightening I/O (timeout {}→{} ms, skip_after {}→{})",
+                rate * 100.0,
+                opts.adaptive.io_timeout_ms,
+                tightened.io_timeout_ms,
+                opts.adaptive.skip_after,
+                tightened.skip_after
+            );
+            opts.adaptive = tightened;
+        }
     }
 
     // Re-begin against the actual recover source so fingerprint/size match.
