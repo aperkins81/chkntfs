@@ -15,6 +15,7 @@
 | v0.13.0 | one-command auto rescue: `chkntfs rescue` (probe → image → recover) + `recover --auto-fallback` | DONE |
 | v0.14.0 | hibernation/Fast Startup detection + dirty-clear refusal; `fix --deep --rescan-bad` for stale `$BadClus` | DONE |
 | v0.15.0 | TUI auto-rescue (`A`) + DIRTY/HIBER header flags | DONE |
+| v0.16.0 | whole-disk partition scan + `recover --partition-scan` multi-volume | DONE |
 
 ---
 

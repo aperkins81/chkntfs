@@ -309,57 +309,56 @@ fn cmd_recover(
         force_restart,
     };
 
-    // Auto partition-scan when LBA 0 is not NTFS, or when explicitly requested.
-    let need_scan = partition_scan || NtfsVolume::open(path).is_err();
-    if need_scan {
+    // Explicit --partition-scan only (do not auto-steal bootless recover paths
+    // when LBA 0 is shredded — R2 bootless discovery must still run).
+    if partition_scan {
         let disk = crate::disk::Disk::open_ro(path)?;
-        let cands = recover::scan_ntfs_volumes(&disk)?;
+        let cands: Vec<_> = recover::scan_ntfs_volumes(&disk)?
+            .into_iter()
+            .filter(|c| c.boot_score >= 2)
+            .collect();
         if cands.is_empty() {
-            // Fall through to normal recover (may still do bootless/mft-carve).
-            if partition_scan {
-                anyhow::bail!("--partition-scan found no NTFS volumes on {}", path.display());
-            }
-        } else if cands.len() > 1 || partition_scan || NtfsVolume::open(path).is_err() {
-            let indices: Vec<usize> = match vol {
-                Some(n) => {
-                    if n >= cands.len() {
-                        anyhow::bail!(
-                            "--vol {n} out of range (found {} volume(s))",
-                            cands.len()
-                        );
-                    }
-                    vec![n]
-                }
-                None => (0..cands.len()).collect(),
-            };
-            println!(
-                "partition-scan: {} volume(s) on {} — recovering {}",
-                cands.len(),
-                path.display(),
-                if indices.len() == 1 {
-                    format!("vol-{}", indices[0])
-                } else {
-                    format!("{} volumes into {}/vol-N/", indices.len(), output.display())
-                }
-            );
-            for &i in &indices {
-                let c = &cands[i];
-                let out = output.join(format!("vol-{i}"));
-                std::fs::create_dir_all(&out)?;
-                let slice = out.join("volume.img");
-                println!(
-                    "vol-{i}: extracting offset={} size={} → {}",
-                    c.offset,
-                    c.size,
-                    slice.display()
-                );
-                recover::partscan::extract_volume_slice(path, c.offset, c.size, &slice)?;
-                let opts = make_opts(out);
-                println!("vol-{i}: recovering {}", slice.display());
-                recover::run_recover_disk(&slice, &opts)?;
-            }
-            return Ok(());
+            anyhow::bail!("--partition-scan found no NTFS volumes on {}", path.display());
         }
+        let indices: Vec<usize> = match vol {
+            Some(n) => {
+                if n >= cands.len() {
+                    anyhow::bail!(
+                        "--vol {n} out of range (found {} volume(s))",
+                        cands.len()
+                    );
+                }
+                vec![n]
+            }
+            None => (0..cands.len()).collect(),
+        };
+        println!(
+            "partition-scan: {} volume(s) on {} — recovering {}",
+            cands.len(),
+            path.display(),
+            if indices.len() == 1 {
+                format!("vol-{}", indices[0])
+            } else {
+                format!("{} volumes into {}/vol-N/", indices.len(), output.display())
+            }
+        );
+        for &i in &indices {
+            let c = &cands[i];
+            let out = output.join(format!("vol-{i}"));
+            std::fs::create_dir_all(&out)?;
+            let slice = out.join("volume.img");
+            println!(
+                "vol-{i}: extracting offset={} size={} → {}",
+                c.offset,
+                c.size,
+                slice.display()
+            );
+            recover::partscan::extract_volume_slice(path, c.offset, c.size, &slice)?;
+            let opts = make_opts(out);
+            println!("vol-{i}: recovering {}", slice.display());
+            recover::run_recover_disk(&slice, &opts)?;
+        }
+        return Ok(());
     }
 
     let opts = make_opts(output);
@@ -441,8 +440,14 @@ fn cmd_info(path: &std::path::Path) -> Result<()> {
         Ok(v) => v,
         Err(e) => {
             // Whole-disk image with no NTFS at LBA 0: list candidate volumes.
+            // Require boot_score >= 2 (primary+backup agree) so random OEM
+            // strings inside file data are not treated as real volumes —
+            // that would make shredded-boot fixtures look "openable".
             let disk = crate::disk::Disk::open_ro(path)?;
-            let cands = recover::scan_ntfs_volumes(&disk)?;
+            let cands: Vec<_> = recover::scan_ntfs_volumes(&disk)?
+                .into_iter()
+                .filter(|c| c.boot_score >= 2)
+                .collect();
             if cands.is_empty() {
                 return Err(e.into());
             }
