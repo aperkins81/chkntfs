@@ -18,6 +18,8 @@ mod recover;
 mod runlist;
 mod sds;
 mod stdinfo;
+#[cfg(feature = "tui")]
+mod tui;
 mod upcase;
 mod viewindex;
 mod volume;
@@ -114,6 +116,12 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Win98-style Disk Doctor TUI (cluster map + keyboard-first recovery)
+    #[cfg(feature = "tui")]
+    Tui {
+        /// Devices to include (default: discover /dev/sd* / nvme* partitions)
+        devices: Vec<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -159,6 +167,8 @@ fn main() -> Result<()> {
             mft_carve,
             dry_run,
         ),
+        #[cfg(feature = "tui")]
+        Cmd::Tui { devices } => tui::run(devices),
     }
 }
 
