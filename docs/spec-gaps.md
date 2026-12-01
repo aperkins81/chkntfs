@@ -5,8 +5,10 @@ v0.2.0 recursive index parent splits / INDEX_ROOT conversion / $I30 grow,
 v0.3.0 MFT-based deleted-file recovery (`recover --deleted`),
 v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion,
 v0.5.0 recover `--carve` + `--deleted-hints`,
-v0.6.0 deep view-index prune + `$UsnJrnl` structural reset, and
-v0.9.0 `$SDS` rebuild / `$SII`+`$SDH` resync + quota reaccounting.
+v0.6.0 deep view-index prune + `$UsnJrnl` structural reset,
+v0.9.0 `$SDS` rebuild / `$SII`+`$SDH` resync + quota reaccounting, and
+v0.10.0 Win98-style Disk Doctor TUI (`chkntfs tui`, feature `tui`) —
+no spec coverage changes; presentation only.
 
 ## Spec sources used
 

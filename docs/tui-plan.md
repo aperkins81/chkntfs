@@ -1,5 +1,9 @@
 # v0.10 plan — TUI: Win98-style defrag console + keyboard-first recovery
 
+> **Status: shipped.** All phases P1–P5 landed and shipped in **v0.10.0**
+> (`chkntfs tui`, cargo feature `tui`, default on). This document is the
+> design record — see the README TUI section for the shipped surface.
+
 Next major feature after the v0.7–v0.9 branches land (the recovery console
 surfaces their flags, so this builds on the merged result).
 
