@@ -30,6 +30,15 @@ make regressions economically visible. No new user-facing capability.
   notes so future regressions are a diff against a known-good state, not a
   debate.
 - Fix any fixture/test flakiness or cross-feature interference found.
+- **DONE (this release)**: the first clean full-suite baseline uncovered a
+  latent fixture-drift failure: scenario E2e (`INDEX_ROOT` conversion with
+  `$ATTRIBUTE_LIST` spill) had declined with "base rebuild overflow" in
+  this environment since v0.4.0 — the hand-built spill kept every base
+  attr in the base record, so a genuinely full record could never convert,
+  and `check`'s `i30_of()` never scanned extension records for a spilled
+  `$INDEX_ALLOCATION`. Both fixed; E2e now exercises the spill end-to-end
+  (post-fix check clean, mounts read-write under ntfs-3g) and the full
+  suite passes on merged master.
 
 ### 2. Parser fuzzing
 
