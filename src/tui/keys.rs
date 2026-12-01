@@ -23,6 +23,7 @@ pub enum KeyAction {
     SetOutput,
     ZoomGrid,
     Image,
+    AutoRescue,
     ToggleLog,
     ViewManifest,
     ConfirmYes,
@@ -53,6 +54,7 @@ pub fn map_key(code: crossterm::event::KeyCode) -> KeyAction {
         KeyCode::Char('o') => KeyAction::SetOutput,
         KeyCode::Char('z') => KeyAction::ZoomGrid,
         KeyCode::Char('g') => KeyAction::Image,
+        KeyCode::Char('a') => KeyAction::AutoRescue,
         KeyCode::Char('l') => KeyAction::ToggleLog,
         KeyCode::Char('v') => KeyAction::ViewManifest,
         KeyCode::Char('y') => KeyAction::ConfirmYes,
@@ -75,6 +77,7 @@ mod tests {
         assert_eq!(map_key(KeyCode::Tab), KeyAction::NextDrive);
         assert_eq!(map_key(KeyCode::Char('s')), KeyAction::Stop);
         assert_eq!(map_key(KeyCode::Char('g')), KeyAction::Image);
+        assert_eq!(map_key(KeyCode::Char('a')), KeyAction::AutoRescue);
         assert_eq!(map_key(KeyCode::Char('z')), KeyAction::ZoomGrid);
         assert_eq!(map_key(KeyCode::Char('7')), KeyAction::ToggleHash);
         assert_eq!(map_key(KeyCode::Char('8')), KeyAction::ToggleDryRun);

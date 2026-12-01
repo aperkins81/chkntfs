@@ -230,7 +230,7 @@ fn draw_legend(frame: &mut Frame, area: Rect) {
 
 fn draw_actions(frame: &mut Frame, area: Rect) {
     let lines = vec![
-        Line::from("[C]heck  f[I]x --yes  [D] deleted  ca[R]ve  [M]ft-carve  [G] image"),
+        Line::from("[C]heck  f[I]x --yes  [D] deleted  ca[R]ve  [M]ft-carve  [G] image  [A]uto-rescue"),
         Line::from("[S]/P] stop  [O]utput  [V]iew tree  [L]og  [Z]oom"),
     ];
     frame.render_widget(
@@ -319,7 +319,7 @@ pub fn snapshot_80x24(app: &AppState) -> String {
         CellState::Reading.glyph(),
         CellState::Writing.glyph()
     ));
-    out.push_str("[C]heck [I]fix [D]eleted [R]carve [M]ft [G]image [Z]oom [S]top\n");
+    out.push_str("[C]heck [I]fix [D]eleted [R]carve [M]ft [G]image [A]uto-rescue [Z]oom [S]top\n");
     out.push_str(&format!(
         "rescue:{} deep:{} frag:{} hash:{} dry:{}\n",
         app.toggles.rescue as u8,

@@ -24,6 +24,7 @@ pub mod logfile;
 pub mod mft;
 pub mod mst;
 pub mod recover;
+pub mod rescue;
 pub mod runlist;
 pub mod sds;
 pub mod stdinfo;
