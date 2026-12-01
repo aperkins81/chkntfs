@@ -30,6 +30,7 @@ impl ErrorWindow {
         self.samples.push(is_error);
     }
 
+    #[allow(dead_code)] // used by tests + future mid-pass imaging hooks
     pub fn error_rate(&self) -> f64 {
         if self.samples.is_empty() {
             return 0.0;
@@ -38,6 +39,7 @@ impl ErrorWindow {
         bad as f64 / self.samples.len() as f64
     }
 
+    #[allow(dead_code)] // used by tests + summary reporting
     pub fn escalated(&self) -> bool {
         self.escalated
     }
