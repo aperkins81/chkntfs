@@ -19,7 +19,7 @@ investigating). No nested dialogs, no hidden `?` help, no mouse required.
 
 ```
  chkntfs — Disk Doctor                                    drive 1 of 3
-┌─ /dev/sdb · NTFS · 2.0 TB · DIRTY ───────────[Tab] next drive─┐
+┌─ /dev/sdb · NTFS · 2.0 TB · DIRTY · HIBER ───[Tab] next drive─┐
 │ ▓▓▓▓░░░▓▓▓▒▒▒▓▓▓▓░░░░▓▓▓▓▓▓░░░░░▓▓▓▓▓▓▓▓▓▓▓░░░░░▓▓▓▓        │
 │ ▓▓░░░░▓▓▓▓▓▓▓▓▓▓▓▒▒▒▓░░░▓▓▓▓▓░░░░░▓▓▓▓▓░░░░▓▓▓▓▓▓▓▓        │  cluster map
 │ ... (grid fills most of the screen) ...                     │
