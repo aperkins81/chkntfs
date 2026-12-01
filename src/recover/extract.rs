@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -448,6 +449,17 @@ pub fn run_recover_disk_with(
     opts: &RecoverOptions,
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<super::manifest::RecoverStats> {
+    run_recover_disk_stopped(path, opts, sink, None)
+}
+
+/// As [`run_recover_disk_with`], checking `stop` between MFT records / carve
+/// windows so the TUI `S` key can interrupt without discarding the manifest.
+pub fn run_recover_disk_stopped(
+    path: &Path,
+    opts: &RecoverOptions,
+    sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
+) -> anyhow::Result<super::manifest::RecoverStats> {
     // Resumable session: validate/refresh session.json before the manifest
     // is opened (errors on option/source mismatch unless --force-restart).
     if super::session::begin(path, opts)? == super::session::SessionStart::Resumed {
@@ -465,9 +477,9 @@ pub fn run_recover_disk_with(
             // Sector size is unknown until records validate; rescue at the
             // universal 512-byte granularity (never larger than the truth).
             let rescue = AdaptiveReader::new(disk, 512, opts.adaptive.clone());
-            return super::mftcarve::carve_mft_with(rescue, opts, sink);
+            return super::mftcarve::carve_mft_with_stop(rescue, opts, sink, stop);
         }
-        return super::mftcarve::carve_mft_with(disk, opts, sink);
+        return super::mftcarve::carve_mft_with_stop(disk, opts, sink, stop);
     }
     let disk = crate::disk::Disk::open_ro(path)?;
     // Try boot-based open first.
@@ -496,9 +508,9 @@ pub fn run_recover_disk_with(
                     rescue: true,
                 };
                 let _ = &mut rvol;
-                extract_all(&rvol, opts, sink)
+                extract_all(&rvol, opts, sink, stop)
             } else {
-                extract_all(&vol, opts, sink)
+                extract_all(&vol, opts, sink, stop)
             }
         }
         Err(_) => {
@@ -525,19 +537,24 @@ pub fn run_recover_disk_with(
                     opts.adaptive.clone(),
                 );
                 let vol = RecoverVolume::from_discovered(rescue, layout).with_rescue(true);
-                extract_all(&vol, opts, sink)
+                extract_all(&vol, opts, sink, stop)
             } else {
                 let vol = RecoverVolume::from_discovered(disk, layout);
-                extract_all(&vol, opts, sink)
+                extract_all(&vol, opts, sink, stop)
             }
         }
     }
+}
+
+fn stop_requested(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|s| s.load(Ordering::Relaxed))
 }
 
 fn extract_all<R: SectorReader>(
     vol: &RecoverVolume<R>,
     opts: &RecoverOptions,
     sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
 ) -> anyhow::Result<super::manifest::RecoverStats> {
     sink.emit(ProgressEvent::PhaseStart { name: "extract" });
     super::session::record_phase(opts, "extract");
@@ -578,6 +595,13 @@ fn extract_all<R: SectorReader>(
     let mut names: HashMap<u64, NameInfo> = HashMap::new();
     let mut is_dir: HashSet<u64> = HashSet::new();
     for n in 0..count {
+        if n.is_multiple_of(1024) && stop_requested(stop) {
+            eprintln!("recover stopped during name scan (manifest kept; re-run to resume)");
+            let (path, stats) = manifest.finish()?;
+            super::session::record_phase(opts, "stopped");
+            super::manifest::print_summary(&stats, &path);
+            return Ok(stats);
+        }
         let rec = match vol.read_record(n) {
             Ok(r) => r,
             Err(_) => continue,
@@ -609,6 +633,13 @@ fn extract_all<R: SectorReader>(
 
     // Pass 2: extract live files (and deleted when requested).
     for n in 0..count {
+        if stop_requested(stop) {
+            eprintln!("recover stopped (manifest kept; re-run to resume)");
+            let (path, stats) = manifest.finish()?;
+            super::session::record_phase(opts, "stopped");
+            super::manifest::print_summary(&stats, &path);
+            return Ok(stats);
+        }
         if n.is_multiple_of(256) {
             sink.emit(ProgressEvent::ClusterRange {
                 start: n,
@@ -761,12 +792,19 @@ fn extract_all<R: SectorReader>(
         }
     }
 
-    if opts.carve {
+    if opts.carve && !stop_requested(stop) {
         let _ = super::carve::carve_free_clusters_with(vol, opts, &mut manifest, sink)?;
     }
 
     let (path, stats) = manifest.finish()?;
-    super::session::record_phase(opts, "complete");
+    super::session::record_phase(
+        opts,
+        if stop_requested(stop) {
+            "stopped"
+        } else {
+            "complete"
+        },
+    );
     super::manifest::print_summary(&stats, &path);
     Ok(stats)
 }
@@ -1443,7 +1481,7 @@ mod tests {
             resume: false,
             force_restart: false,
         };
-        let stats = extract_all(&rvol, &opts, &NullSink).unwrap();
+        let stats = extract_all(&rvol, &opts, &NullSink, None).unwrap();
         assert!(
             stats.partial > 0,
             "expected at least one partial file, got stats extracted={} partial={}",

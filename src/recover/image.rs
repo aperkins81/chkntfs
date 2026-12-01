@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 
-use super::reader::SectorReader;
+use super::reader::{AdaptiveOptions, AdaptiveReader, SectorReader};
 use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
 
 const MAP_MAGIC: &str = "# chkntfs-map 1";
@@ -35,6 +35,8 @@ pub struct ImageOptions {
     pub sector_size: u64,
     /// Read block size for the first pass.
     pub block_size: u64,
+    /// Adaptive rescue tunables (timeout / skip-ahead) around source reads.
+    pub adaptive: AdaptiveOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,20 @@ impl MapFile {
 
     pub fn ranges(&self) -> &[MapRange] {
         &self.ranges
+    }
+
+    /// After the destination was deleted, keep `bad` marks but re-copy
+    /// everything previously finished (dest is empty/sparse zeros).
+    pub fn reopen_finished_as_nontried(&mut self) {
+        let finished: Vec<(u64, u64)> = self
+            .ranges
+            .iter()
+            .filter(|r| r.status == Status::Finished)
+            .map(|r| (r.offset, r.len))
+            .collect();
+        for (off, len) in finished {
+            self.set(off, len, Status::Nontried);
+        }
     }
 
     /// Total bytes with the given status.
@@ -323,7 +339,9 @@ pub fn run_image_with(
 ) -> Result<ImageStats> {
     let disk = crate::disk::Disk::open_ro(&opts.source)
         .with_context(|| format!("opening source {}", opts.source.display()))?;
-    image_from_reader(&disk, opts, sink, stop)
+    // Adaptive wrapper: timeouts + skip-ahead on dying drives (same stack as recover --rescue).
+    let reader = AdaptiveReader::new(disk, opts.sector_size, opts.adaptive.clone());
+    image_from_reader(&reader, opts, sink, stop)
 }
 
 /// Imaging over any [`SectorReader`]; `opts.source` is only used to refuse
@@ -348,14 +366,42 @@ pub fn image_from_reader<R: SectorReader + ?Sized>(
     let sector = opts.sector_size;
     let block = align_down(opts.block_size, sector).max(sector);
 
-    let dest_ok = std::fs::metadata(&opts.dest)
-        .map(|m| !m.is_file() || m.len() == size)
-        .unwrap_or(false);
+    // Keep a size-matching map even when the destination is missing (recreate
+    // the dest and continue). Refuse a wrong-sized dest so we never silently
+    // discard resume state.
     let (mut map, resumed) = match MapFile::load(&opts.map)? {
-        Some(m) if m.size == size && dest_ok => (m, true),
-        _ => (MapFile::new(size, sector), false),
+        Some(m) if m.size == size => (m, true),
+        Some(m) => bail!(
+            "mapfile {} is for a {}-byte source but source is {} bytes; \
+             delete the map (or use a matching source) to start over",
+            opts.map.display(),
+            m.size,
+            size
+        ),
+        None => (MapFile::new(size, sector), false),
     };
     map.sector = sector;
+
+    let dest_usable = std::fs::metadata(&opts.dest)
+        .map(|m| m.is_file() && m.len() == size)
+        .unwrap_or(false);
+    if resumed {
+        if let Ok(meta) = std::fs::metadata(&opts.dest) {
+            if meta.is_file() && meta.len() != 0 && meta.len() != size {
+                bail!(
+                    "destination {} is {} bytes but map expects {}; delete the dest \
+                     (keeping the map) or delete both to start over",
+                    opts.dest.display(),
+                    meta.len(),
+                    size
+                );
+            }
+        }
+        if !dest_usable {
+            // Dest missing/empty: preserve bad ranges, re-fetch finished data.
+            map.reopen_finished_as_nontried();
+        }
+    }
 
     let dest = OpenOptions::new()
         .write(true)
@@ -621,6 +667,11 @@ mod tests {
             map: dir.join("out.map"),
             sector_size: SECTOR,
             block_size: 4096,
+            // Tests use FaultReader path via image_from_reader; sync adaptive is fine.
+            adaptive: AdaptiveOptions {
+                io_timeout_ms: 0,
+                ..AdaptiveOptions::default()
+            },
         }
     }
 
@@ -769,14 +820,35 @@ mod tests {
     }
 
     #[test]
-    fn size_mismatch_discards_stale_map() {
+    fn size_mismatch_refuses_stale_map() {
         let dir = TempDir::new("stale");
         let o = opts(&dir);
         MapFile::new(999, 512).save(&o.map).unwrap();
         let src = pattern(8192);
-        let st = image_from_reader(&MemImage::new(src.clone()), &o, &NullSink, None).unwrap();
-        assert_eq!(st.finished, 8192);
-        assert_dest_matches(&o.dest, &src, &[]);
+        let err = image_from_reader(&MemImage::new(src), &o, &NullSink, None).unwrap_err();
+        assert!(
+            err.to_string().contains("mapfile") && err.to_string().contains("bytes"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn resume_recreates_missing_dest_keeping_bad_marks() {
+        let dir = TempDir::new("missing_dest");
+        let src = pattern(16 * 1024);
+        let o = opts(&dir);
+        let flaky = FaultReader::new(MemImage::new(src.clone()), vec![BAD]);
+        let first = image_from_reader(&flaky, &o, &NullSink, None).unwrap();
+        assert!(first.bad > 0);
+        std::fs::remove_file(&o.dest).unwrap();
+        // Map kept: bad stays bad; finished must be re-copied into a new dest.
+        let second =
+            image_from_reader(&FaultReader::new(MemImage::new(src.clone()), vec![BAD]), &o, &NullSink, None)
+                .unwrap();
+        assert!(!second.stopped);
+        assert_eq!(second.bad, first.bad);
+        assert_eq!(second.finished, second.size - second.bad);
+        assert_dest_matches(&o.dest, &src, &[BAD]);
     }
 
     #[test]

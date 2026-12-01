@@ -142,6 +142,15 @@ enum Cmd {
         /// First-pass read block size in bytes
         #[arg(long, default_value_t = 65536)]
         block_size: u64,
+        /// Per-read timeout in ms, 0 disables (default 5000)
+        #[arg(long)]
+        io_timeout_ms: Option<u64>,
+        /// Consecutive bad sectors before skipping ahead, 0 disables (default 4)
+        #[arg(long)]
+        skip_after: Option<u32>,
+        /// Bytes to skip once --skip-after trips (default 65536)
+        #[arg(long)]
+        skip_bytes: Option<u64>,
     },
     /// Win98-style Disk Doctor TUI (cluster map + keyboard-first recovery)
     #[cfg(feature = "tui")]
@@ -206,7 +215,17 @@ fn main() -> Result<()> {
             map,
             sector_size,
             block_size,
-        } => cmd_image(source, dest, map, sector_size, block_size),
+            io_timeout_ms,
+            skip_after,
+            skip_bytes,
+        } => cmd_image(
+            source,
+            dest,
+            map,
+            sector_size,
+            block_size,
+            recover::AdaptiveOptions::with_overrides(io_timeout_ms, skip_after, skip_bytes),
+        ),
         #[cfg(feature = "tui")]
         Cmd::Tui { devices } => tui::run(devices),
     }
@@ -293,6 +312,7 @@ fn cmd_image(
     map: PathBuf,
     sector_size: u64,
     block_size: u64,
+    adaptive: recover::AdaptiveOptions,
 ) -> Result<()> {
     let opts = recover::ImageOptions {
         source,
@@ -300,6 +320,7 @@ fn cmd_image(
         map,
         sector_size,
         block_size,
+        adaptive,
     };
     println!("imaging {} → {}", opts.source.display(), opts.dest.display());
     let st = recover::run_image(&opts)?;

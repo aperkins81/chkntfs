@@ -29,7 +29,10 @@ use crate::events::{ClusterState, ProgressEvent, ProgressSink};
 use crate::fix::{self, FixPlan};
 use crate::recover::image::{MapFile, Status};
 use crate::recover::manifest::{RecoverStats, MANIFEST_FILE};
-use crate::recover::{run_recover_disk_with, ImageOptions, RecoverOptions};
+use crate::recover::{
+    run_recover_disk_stopped, ImageOptions, RecoverOptions,
+};
+use crate::recover::session::{fingerprint, session_path, RecoverSession};
 use crate::volume::{volume_metadata, NtfsVolume};
 
 use eta::{format_size, EtaTracker};
@@ -671,10 +674,9 @@ fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOpt
         mft_carve: false,
         dry_run: t.dry_run,
         adaptive: Default::default(),
-        // The TUI lets the user switch modes against one --output dir; a
-        // session fingerprint mismatch would otherwise block that. Use the
-        // CLI (`--output` + `--force-restart`) for resumable runs.
-        resume: false,
+        // Resume same-mode runs; force-restart when the mode/toggles change
+        // so switching D↔R↔M against one output dir does not error.
+        resume: true,
         force_restart: false,
     };
     match mode {
@@ -773,7 +775,12 @@ fn run_recover_ui(
 ) -> Result<()> {
     detect_image(app);
     let path = app.recover_source();
-    let opts = recover_options_from_toggles(app, mode);
+    let mut opts = recover_options_from_toggles(app, mode);
+    if let Ok(Some(prior)) = RecoverSession::load(&session_path(&opts.output)) {
+        if prior.options_fingerprint != fingerprint(&opts) {
+            opts.force_restart = true;
+        }
+    }
     let label = mode_label(mode);
     let src_note = if app.using_image() { "image" } else { "device" };
 
@@ -800,8 +807,9 @@ fn run_recover_ui(
     let live = Live::new(app, total);
     let sink = live.sink(app.cluster_bytes, range_bytes, false, total);
 
+    let stop = Arc::clone(&app.stop);
     let result = run_live(terminal, app, &live, || {
-        run_recover_disk_with(&path, &opts, &sink)
+        run_recover_disk_stopped(&path, &opts, &sink, Some(stop.as_ref()))
     })?;
     app.eta_secs = None;
     app.rate_bps = None;
@@ -855,6 +863,7 @@ fn run_image_ui(
         map,
         sector_size: IMAGE_SECTOR,
         block_size: IMAGE_BLOCK,
+        adaptive: Default::default(),
     };
     let live = Live::new(app, total);
     let sink = live.sink(app.cluster_bytes, IMAGE_SECTOR, true, total);

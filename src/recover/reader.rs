@@ -3,6 +3,7 @@
 //! skip-ahead), and fault injection for tests.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -207,6 +208,9 @@ pub struct AdaptiveReader<R: SectorReader + Send + Sync + 'static> {
     unreadable: RefCell<Vec<UnreadableRange>>,
     state: Cell<AdaptiveState>,
     worker: RefCell<Option<Sender<ReadReq>>>,
+    /// Count of timed-out helper threads still likely blocked in kernel I/O.
+    /// When this climbs, further reads fall back to sync to avoid spawning more.
+    orphans: Arc<AtomicUsize>,
 }
 
 impl<R: SectorReader + Send + Sync + 'static> AdaptiveReader<R> {
@@ -221,6 +225,7 @@ impl<R: SectorReader + Send + Sync + 'static> AdaptiveReader<R> {
             unreadable: RefCell::new(Vec::new()),
             state: Cell::new(AdaptiveState::default()),
             worker: RefCell::new(None),
+            orphans: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -316,10 +321,22 @@ impl<R: SectorReader + Send + Sync + 'static> AdaptiveReader<R> {
     }
 
     fn raw_read(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        if self.opts.io_timeout_ms == 0 {
-            self.inner.read_exact_at(buf, offset)
-        } else {
-            self.timed_read(buf, offset)
+        if self.opts.io_timeout_ms == 0 || self.orphans.load(AtomicOrdering::Relaxed) >= 4 {
+            // Sync path: no timeout helper, or too many already-orphaned workers.
+            return self.inner.read_exact_at(buf, offset);
+        }
+        match self.timed_read(buf, offset) {
+            Err(NtfsError::Io {
+                source,
+                offset: off,
+            }) if source.kind() == std::io::ErrorKind::TimedOut => {
+                self.orphans.fetch_add(1, AtomicOrdering::Relaxed);
+                Err(NtfsError::Io {
+                    offset: off,
+                    source,
+                })
+            }
+            other => other,
         }
     }
 

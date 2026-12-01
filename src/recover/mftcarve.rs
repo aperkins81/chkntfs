@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::attr::{types, AttrData};
 use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
@@ -392,7 +393,11 @@ fn mst_fixup(raw: &mut [u8], sector_size: u16) -> Result<(), String> {
 /// INDX-derived (slot, child) refs plus per-cluster-size votes.
 type ScanOut = (Vec<CarvedRec>, Vec<(RefPair, RefPair)>, HashMap<u64, u32>);
 
-fn scan_device<R: SectorReader>(reader: &R, sink: &dyn ProgressSink) -> ScanOut {
+fn scan_device<R: SectorReader>(
+    reader: &R,
+    sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
+) -> ScanOut {
     let size = reader.size();
     let mut recs: Vec<CarvedRec> = Vec::new();
     let mut indx_refs: Vec<(RefPair, RefPair)> = Vec::new();
@@ -402,6 +407,10 @@ fn scan_device<R: SectorReader>(reader: &R, sink: &dyn ProgressSink) -> ScanOut 
     let mut last_report = 0u64;
 
     while off < size {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            eprintln!("mft-carve: stop requested at byte {off}; using records found so far");
+            break;
+        }
         let want = SCAN_WINDOW.min(size - off) as usize;
         if reader.read_exact_at(&mut window[..want], off).is_ok() {
             scan_window_buf(
@@ -876,6 +885,15 @@ pub fn carve_mft_with<R: SectorReader>(
     opts: &RecoverOptions,
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<RecoverStats> {
+    carve_mft_with_stop(reader, opts, sink, None)
+}
+
+pub fn carve_mft_with_stop<R: SectorReader>(
+    reader: R,
+    opts: &RecoverOptions,
+    sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
+) -> anyhow::Result<RecoverStats> {
     sink.emit(ProgressEvent::PhaseStart { name: "mft-carve" });
     super::session::record_phase(opts, "mft-carve");
     let size = reader.size();
@@ -884,7 +902,7 @@ pub fn carve_mft_with<R: SectorReader>(
          (records can live anywhere without a $MFT runlist; expect a \
          throughput-bound sequential scan of {size} bytes)"
     );
-    let (raw_recs, indx_refs, cluster_votes) = scan_device(&reader, sink);
+    let (raw_recs, indx_refs, cluster_votes) = scan_device(&reader, sink, stop);
     if raw_recs.is_empty() {
         anyhow::bail!(
             "no valid FILE records found on the device; signature carving \
@@ -1586,7 +1604,7 @@ mod tests {
         img[512..516].copy_from_slice(b"FILE"); // garbage magic
         img[2048..2048 + 1024].copy_from_slice(&good);
         img[8192..8196].copy_from_slice(b"FILE"); // magic, no USA
-        let (recs, indx, _votes) = scan_device(&MemImage::new(img), &NullSink);
+        let (recs, indx, _votes) = scan_device(&MemImage::new(img), &NullSink, None);
         assert_eq!(recs.len(), 1);
         assert!(indx.is_empty());
         assert_eq!(recs[0].offset, 2048);
@@ -1600,7 +1618,7 @@ mod tests {
         let free = build_record(1024, 512, 2, 0, 0, &[]);
         let mut img = vec![0u8; 32 * 1024];
         img[512..512 + 1024].copy_from_slice(&free);
-        let (recs, _, _) = scan_device(&MemImage::new(img), &NullSink);
+        let (recs, _, _) = scan_device(&MemImage::new(img), &NullSink, None);
         assert!(recs.is_empty());
     }
 
@@ -1617,7 +1635,7 @@ mod tests {
         .unwrap();
         let mut img = vec![0u8; 32 * 1024];
         img[0x1000..0x1000 + 4096].copy_from_slice(&block);
-        let (_, indx_refs, _cluster) = scan_device(&MemImage::new(img), &NullSink);
+        let (_, indx_refs, _cluster) = scan_device(&MemImage::new(img), &NullSink, None);
         assert_eq!(indx_refs, vec![((5, 3), (100, 6))]);
     }
 

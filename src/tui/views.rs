@@ -231,7 +231,7 @@ fn draw_legend(frame: &mut Frame, area: Rect) {
 fn draw_actions(frame: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from("[C]heck  f[I]x --yes  [D] deleted  ca[R]ve  [M]ft-carve  [G] image"),
-        Line::from("[S]top  [P]ause  [O]utput  [V]iew tree  [L]og  [Z]oom"),
+        Line::from("[S]/P] stop  [O]utput  [V]iew tree  [L]og  [Z]oom"),
     ];
     frame.render_widget(
         Paragraph::new(lines).block(Block::default().title(" Actions ").borders(Borders::ALL)),

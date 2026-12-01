@@ -138,8 +138,11 @@ resume or retry bad ranges:
 
 ```sh
 chkntfs image /dev/sdX rescue.img --map rescue.map
+chkntfs image /dev/sdX rescue.img --map rescue.map --io-timeout-ms 3000   # adaptive
 chkntfs recover rescue.img --output /tmp/recovered
 ```
+Adaptive timeouts / skip-ahead apply to `image` the same way as `recover --rescue`.
+A missing destination with a valid map keeps bad marks and re-copies finished ranges.
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
 status (`ok` / `deleted` / `carved` / `carved-frag` / `carved-partial` / `mft-carved` / `partial` / `failed` / `skipped` / `encrypted`), optional

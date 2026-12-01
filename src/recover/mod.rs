@@ -11,8 +11,6 @@ pub mod reader;
 pub mod session;
 pub mod usn;
 
-pub use extract::{run_recover_disk, RecoverOptions};
+pub use extract::{run_recover_disk, run_recover_disk_stopped, RecoverOptions};
 pub use image::{run_image, ImageOptions};
 pub use reader::AdaptiveOptions;
-#[cfg(feature = "tui")]
-pub use extract::run_recover_disk_with;
