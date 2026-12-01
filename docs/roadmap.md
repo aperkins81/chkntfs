@@ -20,6 +20,36 @@
 
 ---
 
+## v0.18.0 — polish & hygiene (next)
+
+No new user-facing capability; reliability / docs / code-hygiene gate after
+the v0.13–v0.17 feature dump. Goal: product map matches master tip
+claim-by-claim, and leftover merge debris is gone.
+
+1. **Docs audit (this round)** — claim-check README, man page, `spec-gaps.md`,
+   `out-of-scope-status.md`, and `ntfs-problems-research.md` against shipped
+   v0.13–v0.17; fill man-page gaps for partition-scan / SMART / rescue
+   escalation; rewrite research Verdict (all 10 problems COVERED).
+2. **TUI discovery dedupe (this round)** — delete the private duplicate
+   `discover_ntfs_candidates` in `src/tui/mod.rs`; call
+   `crate::rescue::discover_ntfs_candidates`.
+3. **Dead helper removal (this round)** — delete unused `run_image_phase`
+   (stale `#[allow(dead_code)]` claiming "upcoming TUI auto-rescue").
+4. **Merged-branch cleanup (this round)** — delete leftover merged feature
+   branches (`feat/frag-carve`, `feat/mft-carve`, `feat/sds-rebuild`,
+   `feat/tui-fix-viz`, `feat/tui-recover`).
+5. **`#[allow(dead_code)]` triage** — audit remaining allows for stale
+   justifications (e.g. "future mid-pass imaging hooks"); delete or wire
+   each item rather than silencing.
+6. **cargo-fuzz target expansion** — optional developer fuzz targets for
+   `mst`, `runlist`, `boot`, `mft`, `index`, `sds`, `logfile`, `attrlist`,
+   `compress` (completes the v0.11 fuzzing commitment).
+
+Done when: zero docs drift vs tip, zero merged leftover branches, allow-list
+triaged, and fuzz targets land or are explicitly deferred with a note.
+
+---
+
 ## v0.13.0 — one-command auto rescue (shipped)
 
 `chkntfs rescue [DEVICE] --output DIR` — zero-decision recovery for old

@@ -1,4 +1,4 @@
-.TH CHKNTFS 1 "December 2026" "chkntfs 0.12.0" "User Commands"
+.TH CHKNTFS 1 "December 2026" "chkntfs 0.17.0" "User Commands"
 .SH NAME
 chkntfs \- Linux-native NTFS consistency checker, repair, and recovery
 .SH SYNOPSIS
@@ -22,7 +22,12 @@ your own risk; the author is not responsible for data loss or other damage.
 .SH COMMANDS
 .TP
 .B info \fIDEVICE\fR
-Show volume geometry and metadata (read-only).
+Show volume geometry and metadata (read-only). On a whole-disk image with
+no NTFS boot at LBA 0, lists candidate NTFS volumes (offset, size, serial,
+score) discovered by partition scan. Surfaces best-effort SMART health via
+external
+.B smartctl
+when available (skipped silently when missing).
 .TP
 .B check \fIDEVICE\fR [\-\-quiet] [\-\-json]
 Run consistency checks (read-only). Exits non-zero when errors are found.
@@ -30,7 +35,10 @@ Warns with
 .B volume.hibernated
 when root
 .B hiberfil.sys
-indicates Windows hibernation / Fast Startup.
+indicates Windows hibernation / Fast Startup. Also reports best-effort
+SMART health via external
+.B smartctl
+when available.
 .TP
 .B fix \fIDEVICE\fR [\-\-yes] [\-\-deep] [\-\-rescan\-bad] [\-\-force] [\-\-dry\-run]
 Plan (and optionally apply) repairs. Without
@@ -78,19 +86,7 @@ with a valid map keeps bad marks and re-copies finished ranges. Prefer this befo
 .B recover
 on dying drives.
 .TP
-.B rescue [\fIDEVICE\fR] \-\-output \fIDIR\fR
-One-shot auto rescue for failing drives: probe (Stable / Degraded / Dying),
-image into
-.B DIR/disk.img
-when degraded or dying (resumable mapfile), then recover with deleted +
-hints + hash. Omit
-.I DEVICE
-to auto-pick when exactly one NTFS partition candidate exists under
-.BR /dev ;
-zero or multiple candidates exit non-zero without guessing. Never writes to
-the source. Re-run the same command to resume.
-.TP
-.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-auto\-fallback] [\-\-dry\-run] [\-\-force\-restart]
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-auto\-fallback] [\-\-partition\-scan] [\-\-vol \fIN\fR] [\-\-dry\-run] [\-\-force\-restart]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
 .B \-\-deleted
@@ -136,6 +132,17 @@ after consecutive bad sectors
 .RB ( \-\-io\-timeout\-ms ,
 .BR \-\-skip\-after ,
 .BR \-\-skip\-bytes ).
+.B \-\-partition\-scan
+scans a whole-disk image for NTFS volumes and recovers each into
+.BR DIR/vol\-N/
+(explicit flag only — does not auto-steal bootless recover paths that still
+use R2 discovery).
+.B \-\-vol \fIN\fR
+(requires
+.BR \-\-partition\-scan )
+recovers only volume index
+.I N
+(0-based).
 By default
 .B recover
 resumes a prior session in
@@ -206,6 +213,11 @@ Session phases
 and a recorded
 .B probe
 class make re-runs resume-aware.
+Best-effort SMART health is probed via external
+.B smartctl
+at start and end when available. When the imaging pass shows a worsening
+error rate, rescue tightens recover I/O timeouts and skip-ahead
+automatically (v0.17 health escalation).
 .TP
 .B tui [\fIDEVICE\fR...]
 Win98-style Disk Doctor console (optional
@@ -221,6 +233,8 @@ confirm apply,
 .BR G
 image to
 .BR output/disk.img ,
+.BR A
+auto-rescue (probe → optional image → recover; prefers a completed image),
 .BR D / R / M
 recover deleted / carve / mft-carve (prefer completed image),
 .BR 1 – 8
@@ -237,11 +251,42 @@ quit. Pass devices explicitly or omit to discover
 /
 .B nvme*
 partitions.
-Hibernation/Fast Startup detection (v0.14): \fBcheck\fR emits \fBvolume.hibernated\fR when \fIhiberfil.sys\fR is present; \fBfix\fR skips clear-dirty on those volumes unless \fB\-\-force\fR.
+Header shows
+.B DIRTY
+/
+.B HIBER
+flags when applicable.
+.PP
+Hibernation/Fast Startup detection (v0.14):
+.B check
+emits
+.B volume.hibernated
+when
+.I hiberfil.sys
+is present;
+.B fix
+skips clear-dirty on those volumes unless
+.BR \-\-force .
+Partition scan (v0.16):
+.B info
+lists whole-disk NTFS candidates;
+.B recover \-\-partition\-scan [\-\-vol \fIN\fR]
+recovers into
+.BR vol\-N/ .
+Drive health (v0.17):
+.B info
+/
+.B check
+/
+.B rescue
+surface best-effort SMART via
+.BR smartctl ;
+rescue escalates I/O when imaging error rate worsens.
 .SH SEE ALSO
 .BR ntfs-3g (8),
 .BR ntfsfix (8),
 .BR mount.ntfs (8),
-.BR ddrescue (1)
+.BR ddrescue (1),
+.BR smartctl (8)
 .SH AUTHOR
 chkntfs contributors

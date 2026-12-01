@@ -138,6 +138,11 @@ chkntfs recover broken.img --output /tmp/out --mft-carve  # $MFT runlist itself 
 | `--carve` | free-cluster signature scan (JPEG/PNG/GIF/PDF/ZIP/ELF/PE) into `carved/`; status `carved` |
 | `--carve --fragmented` | PhotoRec-style block-scoring reassembly of files split across discontiguous free clusters (needs `$Bitmap`; falls back to contiguous carve when absent); statuses `carved-frag` (reassembled) and `carved-partial` (best-effort when no chain fully validates); `--fragmented-budget N` caps clusters per file (default 256) |
 | `--auto-fallback` | zero-decision mode: on MFT discovery failure automatically fall back to `--mft-carve`, then signature-carve free clusters (contiguous only) after the tree pass; resume-stable (session fingerprint = mode union) |
+| `--partition-scan` | whole-disk multi-volume recover into `output/vol-N/` (explicit flag; does not auto-steal bootless R2 paths); `--vol N` recovers only volume index N (0-based) |
+
+**Partition scan.** `chkntfs info` on a whole-disk image with no boot at LBA 0
+lists NTFS volume candidates (offset/size/serial/score). Use
+`recover --partition-scan [--vol N]` to extract and recover each volume.
 
 For a dying drive, **image first** and recover from the copy. `image` is
 ddrescue-style: skim → forward/reverse → sector retry, tracked in a resumable
@@ -154,12 +159,18 @@ A missing destination with a valid map keeps bad marks and re-copies finished ra
 
 **One-shot rescue.** `rescue` probes the drive (Stable / Degraded / Dying), images
 into `output/disk.img` + `disk.map` when needed, then recovers with deleted +
-hints + hash (rescue reader when reading the raw source). Re-run to resume:
+hints + hash (rescue reader when reading the raw source). Re-run to resume.
+Best-effort SMART health via external `smartctl` is probed at start/end when
+available; if the imaging pass shows a worsening error rate, recover I/O is
+tightened automatically.
 
 ```sh
 chkntfs rescue /dev/sdX1 --output ~/rescued
 chkntfs rescue --output ~/rescued          # auto-pick when exactly one candidate
 ```
+
+**Drive health.** `info` / `check` also surface best-effort SMART via external
+`smartctl` (optional; skipped silently when missing).
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
 status (`ok` / `deleted` / `carved` / `carved-frag` / `carved-partial` / `mft-carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
@@ -261,9 +272,3 @@ Back up important volumes before running `fix --yes`.
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-**Partition scan (v0.16).** `chkntfs info` on a whole-disk image with no boot at LBA 0 lists NTFS volume candidates (offset/size/serial).
-
-`recover --partition-scan [--vol N]`: whole-disk multi-volume recover into `output/vol-N/` (auto when LBA 0 has no NTFS boot).
-
-**Drive health (v0.17).** `info` / `check` surface best-effort SMART via external `smartctl` (optional; skipped when missing).

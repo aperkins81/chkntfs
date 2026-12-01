@@ -6,9 +6,14 @@ v0.3.0 MFT-based deleted-file recovery (`recover --deleted`),
 v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion,
 v0.5.0 recover `--carve` + `--deleted-hints`,
 v0.6.0 deep view-index prune + `$UsnJrnl` structural reset,
-v0.9.0 `$SDS` rebuild / `$SII`+`$SDH` resync + quota reaccounting, and
+v0.9.0 `$SDS` rebuild / `$SII`+`$SDH` resync + quota reaccounting,
 v0.10.0 Win98-style Disk Doctor TUI (`chkntfs tui`, feature `tui`) —
 no spec coverage changes; presentation only.
+
+Post-v0.17 claim-check (v0.13 auto rescue, v0.14 hibernation/`--rescan-bad`,
+v0.15 TUI auto-rescue, v0.16 partition scan, v0.17 SMART + rescue I/O
+escalation): operational/UX features only — no new rows in the NTFS
+structure matrix below; intentional non-goals unchanged.
 
 ## Spec sources used
 
