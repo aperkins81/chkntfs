@@ -1,4 +1,4 @@
-.TH CHKNTFS 1 "December 2026" "chkntfs 0.6.0" "User Commands"
+.TH CHKNTFS 1 "December 2026" "chkntfs 0.10.0" "User Commands"
 .SH NAME
 chkntfs \- Linux-native NTFS consistency checker, repair, and recovery
 .SH SYNOPSIS
@@ -101,6 +101,32 @@ large volumes); the source is never written. Manifest status
 .B mft\-carved
 (reduced confidence: records may be stale copies); the summary prints
 reference-match statistics (real vs. synthetic record numbers).
+.TP
+.B tui [\fIDEVICE\fR...]
+Win98-style Disk Doctor console (optional
+.B tui
+cargo feature, on by default). One screen: cluster map, permanent legend,
+action bar, toggle row, ticker. No menus. Keys:
+.BR C
+check,
+.BR I
+fix dry-run then
+.BR I / Y
+confirm apply,
+.BR D / R / M
+recover deleted / carve / mft-carve,
+.BR 1 – 6
+toggles (rescue/deep/frag/hints/partial/budget),
+.BR S
+stop between fix write batches,
+.BR V
+manifest pager,
+.BR Q
+quit. Pass devices explicitly or omit to discover
+.BR /dev/sd*
+/
+.B nvme*
+partitions.
 .SH SEE ALSO
 .BR ntfs-3g (8),
 .BR ntfsfix (8),

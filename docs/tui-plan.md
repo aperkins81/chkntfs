@@ -80,24 +80,18 @@ bad sectors.
 
 ## Engineering plan
 
-- **Phase P1 — progress events (headless-first).** New `src/events.rs`:
-  `ProgressSink` trait + `ProgressEvent { PhaseStart/ClusterRead{range}/
-  FixWrite{plan}/Bad{range}/Recovered{..}/Carved{..}/Stats }`. Wire through
-  check → fix → recover cores. CLI keeps a `NullSink` (or quiet bar) so
-  headless behavior and performance are unchanged. This is the refactor
-  that makes the TUI possible; land it before any rendering.
-- **Phase P2 — TUI shell.** New `chkntfs tui` subcommand, `src/tui/` module.
-  ratatui + crossterm deps behind a cargo feature `tui` (default on, so
-  AUR/package builds can opt out and keep the dep tree lean). Drive list,
-  grid renderer + bucket aggregation math, legend/action bars, keymap.
-- **Phase P3 — fix visualization + safe abort.** Write-plan events render
-  yellow; `I` confirm flow mirrors dry-run → `--yes`. Abort rule: `S`/`P`
-  take effect only *between* planned write batches — an in-flight write
-  batch always completes; message states this explicitly.
-- **Phase P4 — recovery console.** Recover screens, rescue grid, manifest
-  browser, all flags surfaced as toggles.
-- **Phase P5 — polish.** Win98 aesthetic pass (palette, glyphs, title),
-  man page `chkntfs.1` TUI section, README screenshots section.
+- **Phase P1 — progress events (headless-first).** ✅ DONE in v0.10.0 —
+  `src/events.rs` `ProgressSink` / `ProgressEvent`; wired through
+  check → fix → recover; CLI keeps `NullSink`.
+- **Phase P2 — TUI shell.** ✅ DONE — `chkntfs tui`, `src/tui/` behind cargo
+  feature `tui` (default on); grid, legend, actions, toggles, keymap.
+- **Phase P3 — fix visualization + safe abort.** ✅ DONE — `I` dry-run →
+  `I`/`Y` apply; yellow Writing cells; stop between write batches;
+  fault-injection test in `fix.rs`.
+- **Phase P4 — recovery console.** ✅ DONE — `D`/`R`/`M` via
+  `run_recover_disk_with` + toggles; `V` manifest pager; rescue default-on.
+- **Phase P5 — polish.** ✅ DONE — Win98 palette/glyphs/title, man page +
+  README TUI section, release v0.10.0.
 
 ## Tests
 

@@ -21,6 +21,7 @@ Commands:
   check    Run consistency checks (read-only)
   fix      Repair problems found on the volume
   recover  Extract files from an unmountable volume (read-only on source)
+  tui      Win98-style Disk Doctor console (cluster map + keyboard recovery)
 ```
 
 ## What it checks
@@ -133,6 +134,32 @@ A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
 status (`ok` / `deleted` / `carved` / `carved-frag` / `carved-partial` / `mft-carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
 stream name, SHA-256, and unreadable byte ranges.
 
+## TUI — Disk Doctor (`chkntfs tui`)
+
+Win98-defrag-style single screen: cluster map, permanent legend, action bar,
+toggle row, and ticker. No menus; every option is a visible single-key shortcut.
+
+```sh
+chkntfs tui                  # discover /dev/sd* / nvme* partitions
+chkntfs tui /dev/sdb1        # or pass devices explicitly
+cargo build --no-default-features   # build without the optional tui feature
+```
+
+| Key | Action |
+|---|---|
+| `Tab` / `B` | next / previous drive |
+| `C` | check (paints the cluster map live) |
+| `I` | fix dry-run plan; `I` / `Y` again applies (`--yes`) |
+| `D` / `R` / `M` | recover deleted / carve(+frag) / mft-carve |
+| `1`–`6` | toggles: rescue, deep, frag, hints, partial, budget |
+| `O` | cycle output directory |
+| `S` / `P` | stop / pause (between fix write batches only) |
+| `V` | browse last recover manifest |
+| `G` / `L` / `Q` | zoom grid / log pane / quit |
+
+Legend glyphs (also work on monochrome terminals): `▓` allocated, `░` free,
+`▒` reading, `█` writing, `◆` bad, `▲` fixed, `♥` recovered, `●` carved.
+
 ## Why the fix semantics are trustworthy
 
 The repair logic was cross-verified by reverse-engineering the actual
@@ -152,6 +179,7 @@ sudo ./target/release/chkntfs check /dev/sdX
 sudo ./target/release/chkntfs fix /dev/sdX          # dry-run, prints plan
 sudo ./target/release/chkntfs fix /dev/sdX --yes    # apply
 ./target/release/chkntfs recover /dev/sdX --output /tmp/out --dry-run
+sudo ./target/release/chkntfs tui /dev/sdX          # Disk Doctor console
 ```
 
 The test suite builds deliberately-corrupted NTFS images with `mkntfs` and

@@ -9,4 +9,6 @@ pub mod mftcarve;
 pub mod reader;
 pub mod usn;
 
-pub use extract::{run_recover_disk, run_recover_disk_with, RecoverOptions};
+pub use extract::{run_recover_disk, RecoverOptions};
+#[cfg(feature = "tui")]
+pub use extract::run_recover_disk_with;
