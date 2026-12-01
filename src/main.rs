@@ -15,6 +15,7 @@ mod logfile;
 mod mft;
 mod mst;
 mod recover;
+mod rescue;
 mod runlist;
 mod sds;
 mod stdinfo;
@@ -155,6 +156,14 @@ enum Cmd {
         #[arg(long)]
         skip_bytes: Option<u64>,
     },
+    /// Probe → (optional) image → recover in one shot (read-only on source)
+    Rescue {
+        /// Device or image (omit to auto-pick when exactly one candidate exists)
+        device: Option<PathBuf>,
+        /// Directory for disk.img / disk.map / recovered files / session.json
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Win98-style Disk Doctor TUI (cluster map + keyboard-first recovery)
     #[cfg(feature = "tui")]
     Tui {
@@ -231,6 +240,10 @@ fn main() -> Result<()> {
             block_size,
             recover::AdaptiveOptions::with_overrides(io_timeout_ms, skip_after, skip_bytes),
         ),
+        Cmd::Rescue { device, output } => {
+            rescue::run_rescue(device, output)?;
+            Ok(())
+        }
         #[cfg(feature = "tui")]
         Cmd::Tui { devices } => tui::run(devices),
     }
