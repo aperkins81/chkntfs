@@ -11,10 +11,7 @@ pub mod reader;
 pub mod usn;
 
 pub use extract::{run_recover_disk, RecoverOptions};
-<<<<<<< HEAD
 pub use image::{run_image, ImageOptions};
-=======
 pub use reader::AdaptiveOptions;
->>>>>>> feat/adaptive-io
 #[cfg(feature = "tui")]
 pub use extract::run_recover_disk_with;
