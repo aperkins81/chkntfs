@@ -429,6 +429,10 @@ pub fn grow_resident_attr_content(
             .try_into()
             .unwrap(),
     ) as usize;
+    // The attribute must lie inside the record before its bounds are trusted.
+    if attr_offset + old_attr_len > record_raw.len() {
+        return Err(NtfsError::Parse("grow: attribute length exceeds record".into()));
+    }
     let new_attr_len = (content_ofs + new_content.len() + 7) & !7;
     if new_attr_len > old_attr_len {
         let next = attr_offset + old_attr_len;
@@ -550,5 +554,20 @@ mod tests {
         let clen = u32::from_le_bytes(rec[off + 16..off + 20].try_into().unwrap());
         assert_eq!(clen, 12);
         assert_eq!(&rec[off + 0x18..off + 0x18 + 12], new.as_slice());
+    }
+
+    // Regression (fuzz): an attribute header claiming a length beyond the
+    // record used to let the content slice go out of range.
+    #[test]
+    fn grow_rejects_attr_len_beyond_record() {
+        let mut rec = vec![0u8; 256];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[20..22].copy_from_slice(&0x38u16.to_le_bytes());
+        let off = 0x38usize;
+        rec[off..off + 4].copy_from_slice(&0x90u32.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&0xFFFFu32.to_le_bytes()); // bogus len
+        rec[off + 8] = 0;
+        rec[off + 20..off + 22].copy_from_slice(&0x8000u16.to_le_bytes()); // content ofs
+        assert!(grow_resident_attr_content(&mut rec, off, &[0u8; 8]).is_err());
     }
 }

@@ -327,7 +327,7 @@ fn clusters_to_bytes<R: SectorReader>(vol: &RecoverVolume<R>) -> u64 {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct NameInfo {
+pub struct NameInfo {
     pub parent: u64,
     pub name: String,
 }

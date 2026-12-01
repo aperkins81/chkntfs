@@ -103,8 +103,12 @@ impl BootSector {
     }
 
     /// Offset (bytes) of the backup boot sector: the last sector of the volume.
+    /// A zero total (corrupt BPB) maps to 0 and a huge total saturates
+    /// instead of overflowing.
     pub fn backup_boot_offset(&self) -> u64 {
-        (self.total_sectors - 1) * u64::from(self.bytes_per_sector)
+        self.total_sectors
+            .saturating_sub(1)
+            .saturating_mul(u64::from(self.bytes_per_sector))
     }
 
     pub fn oem(&self) -> String {
@@ -116,6 +120,10 @@ fn signed_size_encoding(raw: u8, cluster_size: u64) -> u64 {
     let v = raw as i8;
     if v >= 0 {
         cluster_size * (v as u64).max(1)
+    } else if v <= -64 {
+        // Corrupt encoding (shift >= 64 would panic); real NTFS only uses
+        // -1..=-12. Treat as "no meaningful size".
+        0
     } else {
         1u64 << (-v)
     }
@@ -165,5 +173,34 @@ mod tests {
     fn positive_mft_size_encoding() {
         let boot = mk_boot(|b| b[64] = 2).unwrap(); // 2 clusters = 8192 bytes
         assert_eq!(boot.mft_record_size(), 8192);
+    }
+
+    // Regression (fuzz): a corrupt signed size byte must not panic.
+    #[test]
+    fn extreme_size_encoding_does_not_panic() {
+        // 0x80 as i8 = -128 -> shift of 128 would overflow; clamps to 0.
+        let boot = mk_boot(|b| b[64] = 0x80).unwrap();
+        assert_eq!(boot.mft_record_size(), 0);
+        // 0xFF as i8 = -1 is a legal encoding: 2^1 bytes.
+        let boot = mk_boot(|b| b[69] = 0xFF).unwrap();
+        assert_eq!(boot.index_record_size(), 2);
+    }
+
+    // Regression (fuzz): total_sectors == 0 must not underflow.
+    #[test]
+    fn zero_total_sectors_backup_offset() {
+        let boot = mk_boot(|b| b[40..48].copy_from_slice(&0u64.to_le_bytes())).unwrap();
+        assert_eq!(boot.backup_boot_offset(), 0);
+        assert_eq!(boot.total_clusters(), 0);
+    }
+
+    // Regression (fuzz): u64::MAX total_sectors must saturate, not overflow.
+    #[test]
+    fn huge_total_sectors_backup_offset_saturates() {
+        let boot = mk_boot(|b| {
+            b[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        })
+        .unwrap();
+        assert_eq!(boot.backup_boot_offset(), u64::MAX);
     }
 }

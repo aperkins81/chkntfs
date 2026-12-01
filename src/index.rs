@@ -205,6 +205,12 @@ pub fn read_index_block(
     let byte_off = (lcn + run_off) * cluster as u64;
     let mut buf = vec![0u8; index_block_size];
     vol.disk.read_exact_at(&mut buf, byte_off)?;
+    if buf.len() < 4 {
+        return Err(NtfsError::Parse(format!(
+            "index block VCN {vcn} too small ({}) for magic",
+            buf.len()
+        )));
+    }
     if &buf[0..4] != b"INDX" {
         return Err(NtfsError::Parse(format!(
             "index block VCN {vcn} magic is not INDX ({:?})",
@@ -228,13 +234,18 @@ impl<'a> IndexBlockView<'a> {
         Self { raw, disk_offset }
     }
     pub fn block_vcn(&self) -> u64 {
-        u64::from_le_bytes(self.raw[16..24].try_into().unwrap())
+        self.raw
+            .get(16..24)
+            .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+            .unwrap_or(0)
     }
     pub fn entries_offset(&self) -> usize {
-        24 + u32::from_le_bytes(self.raw[24..28].try_into().unwrap()) as usize
+        24 + u32::from_le_bytes(self.raw.get(24..28).map(|s| s.try_into().unwrap()).unwrap_or([0; 4]))
+            as usize
     }
     pub fn index_length(&self) -> usize {
-        24 + u32::from_le_bytes(self.raw[28..32].try_into().unwrap()) as usize
+        24 + u32::from_le_bytes(self.raw.get(28..32).map(|s| s.try_into().unwrap()).unwrap_or([0; 4]))
+            as usize
     }
     pub fn entries(&self) -> EntryIter<'a> {
         entries_in(self.raw, self.entries_offset(), self.index_length(), self.disk_offset)
@@ -589,11 +600,16 @@ fn check_order(
 /// own USA header (usa_ofs/usa_count at +4/+6) and existing USN.
 pub fn apply_usa_transform(block: &mut [u8], sector_size: u16) -> Result<()> {
     let sector_size = usize::from(sector_size);
+    if sector_size == 0 || block.len() < 8 {
+        return Err(NtfsError::Parse("invalid USA header for transform".into()));
+    }
     let usa_ofs = u16::from_le_bytes(block[4..6].try_into().unwrap()) as usize;
     let usa_count = u16::from_le_bytes(block[6..8].try_into().unwrap()) as usize;
     if usa_count < 1
-        || usa_ofs + 2 * usa_count > block.len()
         || !block.len().is_multiple_of(sector_size)
+        // Each fixup saves one sector tail: count must match the sectors.
+        || usa_count > block.len() / sector_size + 1
+        || usa_ofs + 2 * usa_count > block.len()
     {
         return Err(NtfsError::Parse("invalid USA header for transform".into()));
     }
@@ -611,10 +627,16 @@ pub fn apply_usa_transform(block: &mut [u8], sector_size: u16) -> Result<()> {
 /// `insert_at` is the block-relative byte offset where the entry belongs;
 /// bytes shift right and index_length is updated. Returns the new end offset.
 pub fn insert_entry_in_block_view(block: &mut [u8], insert_at: usize, entry: &[u8]) -> Result<usize> {
+    if block.len() < 36 {
+        return Err(NtfsError::Parse("index block too small".into()));
+    }
     let entries_offset = u32::from_le_bytes(block[24..28].try_into().unwrap()) as usize + 24;
     let index_length = u32::from_le_bytes(block[28..32].try_into().unwrap()) as usize;
     let allocated = u32::from_le_bytes(block[32..36].try_into().unwrap()) as usize;
     let end = 24 + index_length;
+    if end > block.len() || 24 + allocated > block.len() {
+        return Err(NtfsError::Parse("index header fields exceed block".into()));
+    }
     if insert_at < entries_offset || insert_at > end {
         return Err(NtfsError::Parse("insert position outside entries region".into()));
     }
@@ -633,9 +655,17 @@ pub fn insert_entry_in_block_view(block: &mut [u8], insert_at: usize, entry: &[u
 /// bytes shift left, index_length shrinks. The removed bytes are lost from
 /// the tail (caller re-serializes with USA transform).
 pub fn remove_entry_in_block_view(block: &mut [u8], at: usize, len: usize) -> Result<()> {
+    if block.len() < 32 {
+        return Err(NtfsError::Parse("index block too small".into()));
+    }
     let index_length = u32::from_le_bytes(block[28..32].try_into().unwrap()) as usize;
     let end = 24 + index_length;
-    if at + len > end {
+    if end > block.len() {
+        return Err(NtfsError::Parse("index header fields exceed block".into()));
+    }
+    // `at` must name a real entry start (at/after the INDEX_HEADER), which
+    // also guarantees `len <= index_length` below.
+    if at < 24 || at + len > end {
         return Err(NtfsError::Parse("entry to remove outside entries region".into()));
     }
     block.copy_within(at + len..end, at);
@@ -840,9 +870,13 @@ pub fn collect_index_entries(view: &[u8]) -> Result<Vec<OwnedIndexEntry>> {
 pub fn collect_index_entries_with_end_child(
     view: &[u8],
 ) -> Result<(Vec<OwnedIndexEntry>, Option<u64>)> {
+    if view.len() < 32 {
+        return Err(NtfsError::Parse("index block too small".into()));
+    }
     let entries_offset = u32::from_le_bytes(view[24..28].try_into().unwrap()) as usize + 24;
     let index_length = u32::from_le_bytes(view[28..32].try_into().unwrap()) as usize;
-    let end = 24 + index_length;
+    // The header's index_length is corrupt data: clamp to the actual view.
+    let end = (24 + index_length).min(view.len());
     let mut out = Vec::new();
     let mut end_child = None;
     let mut pos = entries_offset;
@@ -861,6 +895,10 @@ pub fn collect_index_entries_with_end_child(
             break;
         }
         let key_len = u16::from_le_bytes(view[pos + 10..pos + 12].try_into().unwrap()) as usize;
+        if 16 + key_len > len {
+            // key_length must stay inside the entry (and thus the block).
+            return Err(NtfsError::Parse("malformed index entry during split".into()));
+        }
         let mft_ref = u64::from_le_bytes(view[pos..pos + 8].try_into().unwrap());
         let key = view[pos + 16..pos + 16 + key_len].to_vec();
         let child_vcn = if flags & IE_NODE != 0 && len >= 8 {
@@ -1002,6 +1040,93 @@ pub fn split_index_block(
     left_view[28..32].copy_from_slice(&((pos - 24) as u32).to_le_bytes());
 
     Ok((med, right_specs, end_child))
+}
+
+#[cfg(test)]
+mod fuzz_regressions {
+    use super::*;
+
+    // Regression (fuzz): INDEX_HEADER index_length beyond the block used to
+    // drive entry reads past the slice (range start out of range). With the
+    // clamp it scans the real block; a short view must error.
+    #[test]
+    fn collect_handles_index_length_beyond_block() {
+        let mut block = build_leaf_indx_block(0, 4096, 512, &[(1, vec![0u8; 8])], 1).unwrap();
+        crate::mst::apply_usa_fixups(&mut block, 512, "t").unwrap();
+        block[28..32].copy_from_slice(&0xFFFFu32.to_le_bytes()); // index_length
+        // Clamped to the block: still terminates at the end marker.
+        assert!(collect_index_entries_with_end_child(&block).is_ok());
+        // Truncated view (header reads themselves) must not panic either.
+        assert!(collect_index_entries_with_end_child(&block[..16]).is_err());
+    }
+
+    // Regression (fuzz): key_length larger than the entry used to slice past
+    // the block. Must error instead.
+    #[test]
+    fn collect_rejects_key_len_beyond_entry() {
+        let mut block = build_leaf_indx_block(0, 4096, 512, &[(1, vec![0u8; 8])], 1).unwrap();
+        crate::mst::apply_usa_fixups(&mut block, 512, "t").unwrap();
+        // Entry at first_entry: set key_length = 0xFFFF (way past entry len).
+        let first = u32::from_le_bytes(block[24..28].try_into().unwrap()) as usize + 24;
+        block[first + 10..first + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert!(collect_index_entries_with_end_child(&block).is_err());
+    }
+
+    // Regression (fuzz): a USA header claiming more fixups than sectors (or a
+    // block shorter than the header fields) used to panic in the transform.
+    #[test]
+    fn usa_transform_rejects_bad_header() {
+        // usa_count 0xFFFF on a 2-sector block: tails would overflow.
+        let mut block = vec![0u8; 1024];
+        block[4..6].copy_from_slice(&0x28u16.to_le_bytes());
+        block[6..8].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert!(apply_usa_transform(&mut block, 512).is_err());
+        // Short block: header reads themselves must not panic.
+        let mut tiny = vec![0u8; 4];
+        assert!(apply_usa_transform(&mut tiny, 512).is_err());
+    }
+
+    // Regression (fuzz): index_length / allocated fields pointing past the
+    // block used to panic in insert/remove helpers.
+    #[test]
+    fn insert_remove_reject_header_past_block() {
+        let mut block = vec![0u8; 64];
+        block[24..28].copy_from_slice(&0xFFFFu32.to_le_bytes()); // entries_offset
+        block[28..32].copy_from_slice(&0xFFFFu32.to_le_bytes()); // index_length
+        block[32..36].copy_from_slice(&0xFFFFu32.to_le_bytes()); // allocated
+        let entry = [0u8; 16];
+        assert!(insert_entry_in_block_view(&mut block, 0, &entry).is_err());
+        assert!(remove_entry_in_block_view(&mut block, 0, 8).is_err());
+        // Tiny block: header field reads must not panic.
+        let mut tiny = vec![0u8; 8];
+        assert!(insert_entry_in_block_view(&mut tiny, 0, &entry).is_err());
+        assert!(remove_entry_in_block_view(&mut tiny, 0, 8).is_err());
+    }
+
+    // Regression (fuzz): removing at offset 0 with a length spanning the
+    // header used to underflow `index_length - len`.
+    #[test]
+    fn remove_rejects_span_into_header() {
+        let mut block = vec![0u8; 512];
+        block[24..28].copy_from_slice(&16u32.to_le_bytes()); // entries_offset
+        block[28..32].copy_from_slice(&64u32.to_le_bytes()); // index_length
+        // at = 0, len = 88 (= 24 + index_length): passes the old bound but
+        // underflows. Must error.
+        assert!(remove_entry_in_block_view(&mut block, 0, 88).is_err());
+        // A legal removal still works.
+        assert!(remove_entry_in_block_view(&mut block, 40, 16).is_ok());
+    }
+
+    // Regression (fuzz): IndexBlockView getters on a short (corrupt) block
+    // used to panic; they must degrade to 0 instead.
+    #[test]
+    fn index_block_view_short_buffer_is_safe() {
+        let view = IndexBlockView::new(&[0u8; 10], 0);
+        assert_eq!(view.block_vcn(), 0);
+        assert_eq!(view.entries_offset(), 24);
+        assert_eq!(view.index_length(), 24);
+        assert_eq!(view.entries().count(), 0);
+    }
 }
 
 #[cfg(test)]
