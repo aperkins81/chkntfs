@@ -32,7 +32,9 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
     draw_toggles(frame, chunks[4], app);
     draw_ticker(frame, chunks[5], app);
 
-    if app.log_expanded {
+    if app.manifest_view {
+        draw_manifest_pager(frame, area, app);
+    } else if app.log_expanded {
         let log_area = Rect {
             x: area.x + 2,
             y: area.y + 2,
@@ -53,6 +55,40 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
             .style(Style::default().bg(Color::Black));
         frame.render_widget(Paragraph::new(lines).block(block), log_area);
     }
+}
+
+fn draw_manifest_pager(frame: &mut Frame, area: Rect, app: &AppState) {
+    let pager_area = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let visible = pager_area.height.saturating_sub(2) as usize;
+    let start = app.manifest_scroll.min(app.manifest_lines.len().saturating_sub(1));
+    let end = (start + visible).min(app.manifest_lines.len());
+    let lines: Vec<Line> = app.manifest_lines[start..end]
+        .iter()
+        .map(|s| {
+            // Truncate long JSONL rows so the pager stays readable.
+            let shown = if s.len() > 200 {
+                format!("{}…", &s[..200])
+            } else {
+                s.clone()
+            };
+            Line::from(shown)
+        })
+        .collect();
+    let title = format!(
+        " Manifest {}/{} (V/Esc close · ↑↓ scroll) ",
+        start.saturating_add(1).min(app.manifest_lines.len()),
+        app.manifest_lines.len()
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Black).fg(Color::Cyan));
+    frame.render_widget(Paragraph::new(lines).block(block), pager_area);
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -245,6 +281,9 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             paused: false,
             last_manifest: None,
+            manifest_view: false,
+            manifest_lines: Vec::new(),
+            manifest_scroll: 0,
         };
         app.grid.paint_range(0, 50, CellState::Reading);
         let snap = snapshot_80x24(&app);

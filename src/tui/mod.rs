@@ -23,10 +23,20 @@ use ratatui::Terminal;
 
 use crate::check::run_check_with;
 use crate::events::{ProgressEvent, ProgressSink};
+use crate::recover::{run_recover_disk_with, RecoverOptions};
+use crate::recover::manifest::RecoverStats;
 use crate::volume::{volume_metadata, NtfsVolume};
 
 use grid::{CellState, ClusterGrid};
 use keys::{map_key, KeyAction};
+
+/// Which recover path `D` / `R` / `M` should launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoverMode {
+    Deleted,
+    Carve,
+    MftCarve,
+}
 
 #[derive(Debug, Clone)]
 pub struct Toggles {
@@ -67,6 +77,10 @@ pub struct AppState {
     pub stop: Arc<AtomicBool>,
     pub paused: bool,
     pub last_manifest: Option<PathBuf>,
+    /// Simple pager over `recover-manifest.jsonl` (V key).
+    pub manifest_view: bool,
+    pub manifest_lines: Vec<String>,
+    pub manifest_scroll: usize,
 }
 
 struct UiSink {
@@ -202,6 +216,9 @@ pub fn run(devices: Vec<PathBuf>) -> Result<()> {
         stop: Arc::new(AtomicBool::new(false)),
         paused: false,
         last_manifest: None,
+        manifest_view: false,
+        manifest_lines: Vec::new(),
+        manifest_scroll: 0,
     };
 
     enable_raw_mode()?;
@@ -242,8 +259,45 @@ fn event_loop(
         if key.kind != KeyEventKind::Press {
             continue;
         }
+        // Manifest pager scroll (simple Up/Down / PgUp/PgDn).
+        if app.manifest_view {
+            use crossterm::event::KeyCode;
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.manifest_scroll = app.manifest_scroll.saturating_sub(1);
+                    continue;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let max = app.manifest_lines.len().saturating_sub(1);
+                    app.manifest_scroll = (app.manifest_scroll + 1).min(max);
+                    continue;
+                }
+                KeyCode::PageUp => {
+                    app.manifest_scroll = app.manifest_scroll.saturating_sub(10);
+                    continue;
+                }
+                KeyCode::PageDown => {
+                    let max = app.manifest_lines.len().saturating_sub(1);
+                    app.manifest_scroll = (app.manifest_scroll + 10).min(max);
+                    continue;
+                }
+                KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('q') => {
+                    app.manifest_view = false;
+                    app.ticker = "closed manifest view".into();
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match map_key(key.code) {
-            KeyAction::Quit => break,
+            KeyAction::Quit => {
+                if app.manifest_view {
+                    app.manifest_view = false;
+                    app.ticker = "closed manifest view".into();
+                } else {
+                    break;
+                }
+            }
             KeyAction::NextDrive => {
                 if !app.drives.is_empty() {
                     app.drive_idx = (app.drive_idx + 1) % app.drives.len();
@@ -268,9 +322,14 @@ fn event_loop(
                         "fix plan ready — press I again to confirm --yes (P3 wires apply)".into();
                 }
             }
-            KeyAction::RecoverDeleted | KeyAction::RecoverCarve | KeyAction::RecoverMftCarve => {
-                app.ticker =
-                    "recover console arrives in P4 — use CLI recover flags for now".into();
+            KeyAction::RecoverDeleted => {
+                run_recover_ui(terminal, app, RecoverMode::Deleted)?;
+            }
+            KeyAction::RecoverCarve => {
+                run_recover_ui(terminal, app, RecoverMode::Carve)?;
+            }
+            KeyAction::RecoverMftCarve => {
+                run_recover_ui(terminal, app, RecoverMode::MftCarve)?;
             }
             KeyAction::Stop => {
                 app.stop.store(true, Ordering::Relaxed);
@@ -326,12 +385,7 @@ fn event_loop(
             KeyAction::ToggleLog => {
                 app.log_expanded = !app.log_expanded;
             }
-            KeyAction::ViewManifest => {
-                app.ticker = match &app.last_manifest {
-                    Some(p) => format!("manifest: {}", p.display()),
-                    None => "no manifest yet — run recover first".into(),
-                };
-            }
+            KeyAction::ViewManifest => open_manifest_view(app),
             KeyAction::ConfirmYes | KeyAction::Ignore => {}
         }
     }
@@ -386,6 +440,150 @@ fn run_check_ui(
     app.busy = false;
     app.dirty = report.has_errors;
     Ok(())
+}
+
+/// Build [`RecoverOptions`] from the live toggle row + recover mode key.
+fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOptions {
+    let t = &app.toggles;
+    let mut opts = RecoverOptions {
+        output: app.output.clone(),
+        rescue: t.rescue,
+        hash: false,
+        include: None,
+        max_size: None,
+        deleted: false,
+        deleted_partial: false,
+        carve: false,
+        fragmented: false,
+        fragmented_budget: None,
+        deleted_hints: false,
+        mft_carve: false,
+        dry_run: false,
+    };
+    match mode {
+        RecoverMode::Deleted => {
+            opts.deleted = true;
+            opts.deleted_partial = t.partial;
+            opts.deleted_hints = t.hints;
+        }
+        RecoverMode::Carve => {
+            opts.carve = true;
+            opts.fragmented = t.frag;
+            if t.frag {
+                opts.fragmented_budget = Some(t.budget);
+            }
+        }
+        RecoverMode::MftCarve => {
+            opts.mft_carve = true;
+        }
+    }
+    opts
+}
+
+fn mode_label(mode: RecoverMode) -> &'static str {
+    match mode {
+        RecoverMode::Deleted => "recover deleted",
+        RecoverMode::Carve => "carve",
+        RecoverMode::MftCarve => "mft-carve",
+    }
+}
+
+fn format_recover_ticker(stats: &RecoverStats, manifest: &Path) -> String {
+    format!(
+        "recover done — ok:{} deleted:{} carved:{} errors:{} · V: {}",
+        stats.extracted,
+        stats.deleted,
+        stats.carved + stats.mft_carved,
+        stats.failed,
+        manifest.display()
+    )
+}
+
+fn run_recover_ui(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut AppState,
+    mode: RecoverMode,
+) -> Result<()> {
+    let path = app.drives[app.drive_idx].clone();
+    let opts = recover_options_from_toggles(app, mode);
+    let label = mode_label(mode);
+
+    app.busy = true;
+    app.manifest_view = false;
+    app.stop.store(false, Ordering::Relaxed);
+    app.ticker = format!("{label} on {} → {} …", path.display(), opts.output.display());
+    terminal.draw(|f| views::draw(f, app))?;
+
+    let grid = Arc::new(Mutex::new(app.grid.clone()));
+    let ticker = Arc::new(Mutex::new(app.ticker.clone()));
+    let log = Arc::new(Mutex::new(app.log.clone()));
+    let sink = UiSink {
+        grid: Arc::clone(&grid),
+        ticker: Arc::clone(&ticker),
+        log: Arc::clone(&log),
+    };
+
+    let result = run_recover_disk_with(&path, &opts, &sink);
+
+    if let Ok(g) = grid.lock() {
+        app.grid = g.clone();
+    }
+    if let Ok(t) = ticker.lock() {
+        app.ticker = t.clone();
+    }
+    if let Ok(l) = log.lock() {
+        app.log = l.clone();
+    }
+
+    let manifest = opts.output.join("recover-manifest.jsonl");
+    match result {
+        Ok(stats) => {
+            app.last_manifest = Some(manifest.clone());
+            app.ticker = format_recover_ticker(&stats, &manifest);
+            app.log.push(app.ticker.clone());
+            if app.log.len() > 200 {
+                let drain = app.log.len() - 200;
+                app.log.drain(0..drain);
+            }
+        }
+        Err(e) => {
+            app.ticker = format!("{label} failed: {e}");
+            app.log.push(app.ticker.clone());
+        }
+    }
+    app.busy = false;
+    Ok(())
+}
+
+fn open_manifest_view(app: &mut AppState) {
+    if app.manifest_view {
+        app.manifest_view = false;
+        app.ticker = "closed manifest view".into();
+        return;
+    }
+    let Some(path) = app.last_manifest.clone() else {
+        app.ticker = "no manifest yet — run recover (D/R/M) first".into();
+        return;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            app.manifest_lines = text.lines().map(|s| s.to_string()).collect();
+            if app.manifest_lines.is_empty() {
+                app.manifest_lines.push("(empty manifest)".into());
+            }
+            app.manifest_scroll = 0;
+            app.manifest_view = true;
+            app.log_expanded = false;
+            app.ticker = format!(
+                "manifest {} ({} lines) — ↑↓/jk scroll, V/Esc close",
+                path.display(),
+                app.manifest_lines.len()
+            );
+        }
+        Err(e) => {
+            app.ticker = format!("cannot read {}: {e}", path.display());
+        }
+    }
 }
 
 fn reload_drive(app: &mut AppState) {
@@ -477,9 +675,91 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             paused: false,
             last_manifest: None,
+            manifest_view: false,
+            manifest_lines: Vec::new(),
+            manifest_scroll: 0,
         };
         let snap = views::snapshot_80x24(&app);
         assert!(snap.lines().count() >= 8);
         assert!(snap.contains("[C]heck"));
+    }
+
+    #[test]
+    fn toggles_default_rescue_on() {
+        let t = Toggles::default();
+        assert!(t.rescue);
+        assert!(t.frag);
+        assert!(t.hints);
+        assert!(!t.partial);
+    }
+
+    #[test]
+    fn recover_options_map_toggles_per_mode() {
+        let app = AppState {
+            drives: vec![PathBuf::from("/dev/sdb")],
+            drive_idx: 0,
+            grid: ClusterGrid::new(100, 10, 4),
+            toggles: Toggles {
+                rescue: true,
+                deep: false,
+                frag: true,
+                hints: true,
+                partial: true,
+                budget: 4096,
+            },
+            output: PathBuf::from("/tmp/out"),
+            ticker: String::new(),
+            busy: false,
+            dirty: false,
+            log: vec![],
+            log_expanded: false,
+            fix_pending_confirm: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            paused: false,
+            last_manifest: None,
+            manifest_view: false,
+            manifest_lines: Vec::new(),
+            manifest_scroll: 0,
+        };
+
+        let d = recover_options_from_toggles(&app, RecoverMode::Deleted);
+        assert!(d.deleted);
+        assert!(d.deleted_partial);
+        assert!(d.deleted_hints);
+        assert!(d.rescue);
+        assert!(!d.carve);
+        assert!(!d.mft_carve);
+        assert_eq!(d.output, PathBuf::from("/tmp/out"));
+
+        let r = recover_options_from_toggles(&app, RecoverMode::Carve);
+        assert!(r.carve);
+        assert!(r.fragmented);
+        assert_eq!(r.fragmented_budget, Some(4096));
+        assert!(!r.deleted);
+        assert!(!r.mft_carve);
+
+        let m = recover_options_from_toggles(&app, RecoverMode::MftCarve);
+        assert!(m.mft_carve);
+        assert!(m.rescue);
+        assert!(!m.deleted);
+        assert!(!m.carve);
+    }
+
+    #[test]
+    fn format_recover_ticker_includes_counts() {
+        let stats = RecoverStats {
+            extracted: 3,
+            deleted: 2,
+            carved: 5,
+            failed: 1,
+            mft_carved: 4,
+            ..RecoverStats::default()
+        };
+        let s = format_recover_ticker(&stats, Path::new("/tmp/out/recover-manifest.jsonl"));
+        assert!(s.contains("ok:3"));
+        assert!(s.contains("deleted:2"));
+        assert!(s.contains("carved:9")); // carved + mft_carved
+        assert!(s.contains("errors:1"));
+        assert!(s.contains("recover-manifest.jsonl"));
     }
 }
