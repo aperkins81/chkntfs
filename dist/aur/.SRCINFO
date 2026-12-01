@@ -10,6 +10,6 @@ pkgbase = chkntfs
 	depends = gcc-libs
 	optdepends = ntfs-3g: mount/probe the volume after repair; userspace NTFS utilities
 	source = chkntfs-0.12.0.tar.gz::https://github.com/aperkins81/chkntfs/archive/refs/tags/v0.12.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = e9140b23e6397d9c6a089727b2008f04af81a765e523c3670a22c1cece5e1900
 
 pkgname = chkntfs
