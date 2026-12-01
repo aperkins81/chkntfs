@@ -4678,6 +4678,99 @@ pub fn verify(vol: &NtfsVolume) -> Result<CheckReport> {
 }
 
 #[cfg(test)]
+mod apply_stop_tests {
+    use super::*;
+    use crate::disk::Disk;
+    use crate::events::ProgressSink;
+    use crate::volume::NtfsVolume;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Flips `stop` on the first [`ProgressEvent::FixWrite`] (mid-action).
+    struct StopOnFirstFixWrite {
+        stop: Arc<AtomicBool>,
+        codes: Mutex<Vec<String>>,
+    }
+
+    impl ProgressSink for StopOnFirstFixWrite {
+        fn emit(&self, event: ProgressEvent) {
+            if let ProgressEvent::FixWrite { desc, .. } = event {
+                self.codes.lock().unwrap().push(desc);
+                self.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_plan_with_stops_between_actions_not_mid_action() {
+        let path = std::env::temp_dir().join(format!(
+            "chkntfs-apply-stop-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, vec![0u8; 64]).expect("temp image");
+        let disk = Disk::open_rw(&path).expect("open_rw temp");
+        let vol = NtfsVolume::from_disk_unchecked(disk);
+
+        let plan = FixPlan {
+            actions: vec![
+                FixAction {
+                    code: "a".into(),
+                    description: "first batch (2 writes)".into(),
+                    writes: vec![
+                        PlannedWrite {
+                            offset: 0,
+                            old: vec![0],
+                            new: vec![0xAA],
+                            live_source: None,
+                        },
+                        PlannedWrite {
+                            offset: 1,
+                            old: vec![0],
+                            new: vec![0xBB],
+                            live_source: None,
+                        },
+                    ],
+                },
+                FixAction {
+                    code: "b".into(),
+                    description: "second batch (must be skipped)".into(),
+                    writes: vec![PlannedWrite {
+                        offset: 2,
+                        old: vec![0],
+                        new: vec![0xCC],
+                        live_source: None,
+                    }],
+                },
+            ],
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = StopOnFirstFixWrite {
+            stop: Arc::clone(&stop),
+            codes: Mutex::new(Vec::new()),
+        };
+
+        let written = apply_plan_with(&vol, &plan, &sink, Some(stop.as_ref())).expect("apply");
+        let codes = sink.codes.lock().unwrap().clone();
+        let data = std::fs::read(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+
+        // Stop flipped on first FixWrite, but action A's remaining write still ran.
+        assert_eq!(codes, vec!["a".to_string(), "a".to_string()]);
+        assert_eq!(written, 2);
+        assert_eq!(data[0], 0xAA);
+        assert_eq!(data[1], 0xBB);
+        // Action B never started.
+        assert_eq!(data[2], 0x00);
+        assert!(stop.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
 mod rebuild_tests {
     use super::*;
     use crate::check::{CheckReport, Finding, Severity};

@@ -44,6 +44,27 @@ impl NtfsVolume {
         Self::with_disk(Disk::open_rw(path)?)
     }
 
+    /// Test-only volume that skips boot/$MFT parsing. Enough for
+    /// [`crate::fix::apply_plan_with`], which only touches `disk`.
+    #[cfg(test)]
+    pub fn from_disk_unchecked(disk: Disk) -> Self {
+        Self {
+            disk,
+            boot: BootSector {
+                raw: vec![0u8; 512],
+                bytes_per_sector: 512,
+                sectors_per_cluster: 8,
+                total_sectors: 8,
+                mft_lcn: 0,
+                mft_mirr_lcn: 0,
+                raw_clusters_per_mft_record: 0xF6, // 1024-byte records
+                raw_clusters_per_index_record: 0,
+                serial: 0,
+            },
+            mft_runs: Vec::new(),
+        }
+    }
+
     fn with_disk(disk: Disk) -> Result<Self> {
         let mut boot_raw = vec![0u8; 512];
         disk.read_exact_at(&mut boot_raw, 0)?;

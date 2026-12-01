@@ -29,7 +29,6 @@ impl CellState {
             CellState::Writing => '█',
         }
     }
-
 }
 
 impl From<ClusterState> for CellState {
@@ -137,6 +136,8 @@ impl ClusterGrid {
         &self.cells
     }
 
+    /// Plain glyph rows for headless snapshots / unit tests.
+    #[cfg(test)]
     pub fn render_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.rows);
         for r in 0..self.rows {

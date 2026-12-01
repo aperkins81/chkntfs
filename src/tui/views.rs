@@ -87,28 +87,41 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &AppState) {
     );
 }
 
+fn cell_style(state: CellState) -> Style {
+    match state {
+        CellState::Writing => Style::default().fg(Color::Yellow),
+        CellState::Reading => Style::default().fg(Color::Cyan),
+        CellState::Bad => Style::default().fg(Color::Red),
+        CellState::Fixed => Style::default().fg(Color::Green),
+        CellState::Recovered | CellState::Carved => Style::default().fg(Color::Magenta),
+        _ => Style::default(),
+    }
+}
+
 fn draw_grid(frame: &mut Frame, area: Rect, grid: &ClusterGrid) {
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
-    let lines = if grid.cols == inner_w && grid.rows == inner_h {
-        grid.render_lines()
-    } else {
-        // Render with current cells stretched into the available area.
-        let mut out = Vec::new();
-        for r in 0..inner_h {
-            let src_r = r * grid.rows / inner_h.max(1);
-            let mut s = String::new();
-            for c in 0..inner_w {
-                let src_c = c * grid.cols / inner_w.max(1);
-                let idx = src_r.min(grid.rows.saturating_sub(1)) * grid.cols
-                    + src_c.min(grid.cols.saturating_sub(1));
-                s.push(grid.cells().get(idx).copied().unwrap_or(CellState::Free).glyph());
-            }
-            out.push(s);
+    let mut text: Vec<Line> = Vec::with_capacity(inner_h);
+    for r in 0..inner_h {
+        let src_r = if grid.rows == inner_h {
+            r
+        } else {
+            r * grid.rows / inner_h.max(1)
+        };
+        let mut spans = Vec::with_capacity(inner_w);
+        for c in 0..inner_w {
+            let src_c = if grid.cols == inner_w {
+                c
+            } else {
+                c * grid.cols / inner_w.max(1)
+            };
+            let idx = src_r.min(grid.rows.saturating_sub(1)) * grid.cols
+                + src_c.min(grid.cols.saturating_sub(1));
+            let state = grid.cells().get(idx).copied().unwrap_or(CellState::Free);
+            spans.push(Span::styled(state.glyph().to_string(), cell_style(state)));
         }
-        out
-    };
-    let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
+        text.push(Line::from(spans));
+    }
     let title = format!(
         " cluster map · {} clusters/cell · [G] zoom ",
         grid.clusters_per_bucket
@@ -120,13 +133,17 @@ fn draw_grid(frame: &mut Frame, area: Rect, grid: &ClusterGrid) {
 }
 
 fn draw_legend(frame: &mut Frame, area: Rect) {
-    let row1 = format!(
-        " {} allocated   {} free        {} reading now   {} writing/fixing ",
-        CellState::Allocated.glyph(),
-        CellState::Free.glyph(),
-        CellState::Reading.glyph(),
-        CellState::Writing.glyph(),
-    );
+    let row1 = Line::from(vec![
+        Span::raw(format!(" {} allocated   {} free        ", CellState::Allocated.glyph(), CellState::Free.glyph())),
+        Span::styled(
+            format!("{} reading now   ", CellState::Reading.glyph()),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(
+            format!("{} writing/fixing ", CellState::Writing.glyph()),
+            Style::default().fg(Color::Yellow),
+        ),
+    ]);
     let row2 = format!(
         " {} bad sector  {} fixed       {} recovered     {} carved hit ",
         CellState::Bad.glyph(),
@@ -135,7 +152,7 @@ fn draw_legend(frame: &mut Frame, area: Rect) {
         CellState::Carved.glyph(),
     );
     frame.render_widget(
-        Paragraph::new(vec![Line::from(row1), Line::from(row2)])
+        Paragraph::new(vec![row1, Line::from(row2)])
             .block(Block::default().title(" Legend ").borders(Borders::ALL)),
         area,
     );
@@ -242,6 +259,7 @@ mod tests {
             log: vec!["hello".into()],
             log_expanded: false,
             fix_pending_confirm: false,
+            pending_fix_plan: None,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             paused: false,
             last_manifest: None,

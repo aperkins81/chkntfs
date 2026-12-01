@@ -23,6 +23,7 @@ use ratatui::Terminal;
 
 use crate::check::run_check_with;
 use crate::events::{ProgressEvent, ProgressSink};
+use crate::fix::{self, FixPlan};
 use crate::volume::{volume_metadata, NtfsVolume};
 
 use grid::{CellState, ClusterGrid};
@@ -62,8 +63,10 @@ pub struct AppState {
     pub dirty: bool,
     pub log: Vec<String>,
     pub log_expanded: bool,
-    /// First `I` plans; second confirms `--yes` (P3 fleshes this out).
+    /// First `I` plans (dry-run); second `I`/`Y` applies with `--yes`.
     pub fix_pending_confirm: bool,
+    /// Plan built on first `I`; consumed on confirm.
+    pub pending_fix_plan: Option<FixPlan>,
     pub stop: Arc<AtomicBool>,
     pub paused: bool,
     pub last_manifest: Option<PathBuf>,
@@ -199,6 +202,7 @@ pub fn run(devices: Vec<PathBuf>) -> Result<()> {
         log: Vec::new(),
         log_expanded: false,
         fix_pending_confirm: false,
+        pending_fix_plan: None,
         stop: Arc::new(AtomicBool::new(false)),
         paused: false,
         last_manifest: None,
@@ -258,14 +262,15 @@ fn event_loop(
             }
             KeyAction::Check => run_check_ui(terminal, app)?,
             KeyAction::Fix => {
-                // P3: dry-run then confirm. Stub: announce pending confirm.
                 if app.fix_pending_confirm {
-                    app.ticker = "fix confirm reserved for P3 (use CLI: chkntfs fix --yes)".into();
-                    app.fix_pending_confirm = false;
+                    run_apply_fix_ui(terminal, app)?;
                 } else {
-                    app.fix_pending_confirm = true;
-                    app.ticker =
-                        "fix plan ready — press I again to confirm --yes (P3 wires apply)".into();
+                    run_plan_fix_ui(terminal, app)?;
+                }
+            }
+            KeyAction::ConfirmYes => {
+                if app.fix_pending_confirm {
+                    run_apply_fix_ui(terminal, app)?;
                 }
             }
             KeyAction::RecoverDeleted | KeyAction::RecoverCarve | KeyAction::RecoverMftCarve => {
@@ -274,7 +279,9 @@ fn event_loop(
             }
             KeyAction::Stop => {
                 app.stop.store(true, Ordering::Relaxed);
-                app.ticker = "stop requested — takes effect between write batches".into();
+                app.ticker =
+                    "stop requested — takes effect between write batches (in-flight batch completes)"
+                        .into();
             }
             KeyAction::Pause => {
                 app.paused = !app.paused;
@@ -332,7 +339,7 @@ fn event_loop(
                     None => "no manifest yet — run recover first".into(),
                 };
             }
-            KeyAction::ConfirmYes | KeyAction::Ignore => {}
+            KeyAction::Ignore => {}
         }
     }
     Ok(())
@@ -385,6 +392,142 @@ fn run_check_ui(
     );
     app.busy = false;
     app.dirty = report.has_errors;
+    Ok(())
+}
+
+fn run_plan_fix_ui(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut AppState,
+) -> Result<()> {
+    let path = app.drives[app.drive_idx].clone();
+    app.busy = true;
+    app.ticker = format!("planning fixes for {} …", path.display());
+    terminal.draw(|f| views::draw(f, app))?;
+
+    let vol = NtfsVolume::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
+    if app.toggles.deep {
+        fix::plan_deep_fixes(&vol, &mut plan)?;
+    }
+
+    app.log.clear();
+    if plan.is_empty() {
+        app.log.push("volume needs no repairs".into());
+        app.ticker = "dry-run: nothing to fix".into();
+        app.fix_pending_confirm = false;
+        app.pending_fix_plan = None;
+        app.busy = false;
+        return Ok(());
+    }
+
+    for action in &plan.actions {
+        let bytes: u64 = action.writes.iter().map(|w| w.size()).sum();
+        app.log.push(format!(
+            "[{}] {} ({} write(s), {bytes} bytes)",
+            action.code,
+            action.description,
+            action.writes.len()
+        ));
+    }
+    app.log.push(format!(
+        "total: {} bytes across {} action(s)",
+        plan.total_bytes(),
+        plan.actions.len()
+    ));
+    app.log.push(
+        "dry-run — press I or Y to apply; S/P stop between write batches only".into(),
+    );
+
+    app.pending_fix_plan = Some(plan);
+    app.fix_pending_confirm = true;
+    app.ticker = format!(
+        "fix plan ready ({} action(s)) — press I or Y to confirm --yes; stop between batches",
+        app.pending_fix_plan
+            .as_ref()
+            .map(|p| p.actions.len())
+            .unwrap_or(0)
+    );
+    app.busy = false;
+    Ok(())
+}
+
+fn run_apply_fix_ui(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut AppState,
+) -> Result<()> {
+    let Some(plan) = app.pending_fix_plan.take() else {
+        app.fix_pending_confirm = false;
+        app.ticker = "no pending fix plan — press I to plan first".into();
+        return Ok(());
+    };
+    app.fix_pending_confirm = false;
+
+    let path = app.drives[app.drive_idx].clone();
+    app.busy = true;
+    app.stop.store(false, Ordering::Relaxed);
+    app.ticker =
+        "applying fixes — Stop/Pause takes effect between write batches (in-flight completes)"
+            .into();
+    terminal.draw(|f| views::draw(f, app))?;
+
+    let grid = Arc::new(Mutex::new(app.grid.clone()));
+    let ticker = Arc::new(Mutex::new(app.ticker.clone()));
+    let log = Arc::new(Mutex::new(app.log.clone()));
+    let sink = UiSink {
+        grid: Arc::clone(&grid),
+        ticker: Arc::clone(&ticker),
+        log: Arc::clone(&log),
+    };
+
+    let vol_rw = NtfsVolume::open_rw(&path).with_context(|| format!("open_rw {}", path.display()))?;
+    let written = fix::apply_plan_with(&vol_rw, &plan, &sink, Some(app.stop.as_ref()))?;
+
+    if let Ok(g) = grid.lock() {
+        app.grid = g.clone();
+    }
+    if let Ok(t) = ticker.lock() {
+        app.ticker = t.clone();
+    }
+    if let Ok(l) = log.lock() {
+        app.log = l.clone();
+    }
+
+    let stopped = app.stop.load(Ordering::Relaxed);
+    if stopped {
+        app.log.push(format!(
+            "apply stopped between actions after {written} byte(s) written"
+        ));
+        app.ticker = format!(
+            "fix aborted between batches — wrote {written} byte(s); press C to re-check"
+        );
+        app.busy = false;
+        return Ok(());
+    }
+
+    app.log.push(format!("wrote {written} bytes"));
+    // Optional post-fix re-check (mirrors CLI verify).
+    match NtfsVolume::open(&path) {
+        Ok(vol) => match fix::verify(&vol) {
+            Ok(report) => {
+                app.dirty = report.has_errors;
+                let errors = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == crate::check::Severity::Error)
+                    .count();
+                app.ticker = format!(
+                    "fix done — wrote {written} B; re-check: {errors} error(s)"
+                );
+            }
+            Err(e) => {
+                app.ticker = format!("fix wrote {written} B; verify failed: {e}");
+            }
+        },
+        Err(e) => {
+            app.ticker = format!("fix wrote {written} B; re-open failed: {e}");
+        }
+    }
+    app.busy = false;
     Ok(())
 }
 
@@ -474,6 +617,7 @@ mod tests {
             log: vec![],
             log_expanded: false,
             fix_pending_confirm: false,
+            pending_fix_plan: None,
             stop: Arc::new(AtomicBool::new(false)),
             paused: false,
             last_manifest: None,
