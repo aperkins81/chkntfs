@@ -102,10 +102,22 @@ pub fn carve_free_clusters<R: SectorReader>(
     opts: &RecoverOptions,
     manifest: &mut ManifestWriter,
 ) -> anyhow::Result<u64> {
+    let bitmap = load_bitmap_bits(vol);
+    carve_clusters(vol, opts, manifest, bitmap)
+}
+
+/// Like [`carve_free_clusters`], but the caller supplies the `$Bitmap` bits
+/// (mft-carve mode loads them from the carved record 6 instead of walking
+/// the destroyed MFT). `None` carves all clusters.
+pub fn carve_clusters<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    opts: &RecoverOptions,
+    manifest: &mut ManifestWriter,
+    bitmap: Option<Vec<u8>>,
+) -> anyhow::Result<u64> {
     let cluster = vol.bytes_per_cluster.max(512);
     let disk_size = vol.reader.size();
     let total_clusters = disk_size / cluster;
-    let bitmap = load_bitmap_bits(vol);
     let carve_root = opts.output.join("carved");
     if !opts.dry_run {
         fs::create_dir_all(&carve_root)?;

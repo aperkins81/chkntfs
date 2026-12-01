@@ -115,6 +115,26 @@ impl<R: SectorReader> RecoverVolume<R> {
         }
     }
 
+    /// Volume view with no MFT runlist (mft-carve mode): runlist-based
+    /// `read_record` is unavailable, but the attribute read paths
+    /// (`read_clustered` / `read_compressed` / `read_attr_bytes`) work off
+    /// recovered geometry alone.
+    pub fn from_parts(
+        reader: R,
+        bytes_per_sector: u16,
+        bytes_per_cluster: u64,
+        mft_record_size: u64,
+    ) -> Self {
+        Self {
+            reader,
+            bytes_per_sector,
+            bytes_per_cluster,
+            mft_record_size,
+            mft_runs: Vec::new(),
+            rescue: false,
+        }
+    }
+
     pub fn with_rescue(mut self, on: bool) -> Self {
         self.rescue = on;
         self
@@ -327,6 +347,9 @@ pub struct RecoverOptions {
     pub carve: bool,
     /// Merge `$UsnJrnl` / `$LogFile` name/parent hints into `--deleted` recovery.
     pub deleted_hints: bool,
+    /// Rebuild the file tree by carving raw FILE records from the device
+    /// (R5): no usable `$MFT` needed; manifest status `mft-carved`.
+    pub mft_carve: bool,
     pub dry_run: bool,
 }
 
@@ -405,6 +428,18 @@ fn finalize_deleted_entry(mut entry: ManifestEntry, reused: bool) -> ManifestEnt
 }
 
 pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<super::manifest::RecoverStats> {
+    // R5: MFT carving is a standalone mode — the whole-device FILE-record
+    // scan replaces every MFT-based path below.
+    if opts.mft_carve {
+        let disk = crate::disk::Disk::open_ro(path)?;
+        if opts.rescue {
+            // Sector size is unknown until records validate; rescue at the
+            // universal 512-byte granularity (never larger than the truth).
+            let rescue = RescueReader::new(disk, 512);
+            return super::mftcarve::carve_mft(rescue, opts);
+        }
+        return super::mftcarve::carve_mft(disk, opts);
+    }
     let disk = crate::disk::Disk::open_ro(path)?;
     // Try boot-based open first.
     let boot_result = (|| {
@@ -438,7 +473,17 @@ pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<su
         }
         Err(_) => {
             // Bootless discovery.
-            let layout = super::discovery::discover_mft(&disk)?;
+            let layout = match super::discovery::discover_mft(&disk) {
+                Ok(l) => l,
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "{e}\nhint: no usable $MFT was found. Try `chkntfs recover \
+                         <dev> --mft-carve` to rebuild the file tree from raw FILE \
+                         records, or `chkntfs recover <dev> --carve` for signature-only \
+                         recovery"
+                    ));
+                }
+            };
             eprintln!(
                 "boot sectors unreadable; discovered MFT at byte {} (cluster {}, record {})",
                 layout.mft_byte_offset, layout.bytes_per_cluster, layout.mft_record_size
@@ -627,7 +672,7 @@ fn extract_all<R: SectorReader>(
                     continue;
                 }
                 vol.reader.clear_unreadable();
-                let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts)?;
+                let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts, false)?;
                 let mut entry = finalize_deleted_entry(entry, reused);
                 if let Some(hr) = super::hints::hint_reason_for(n, &hints) {
                     entry.reason = Some(match entry.reason {
@@ -638,7 +683,7 @@ fn extract_all<R: SectorReader>(
                 manifest.write_entry(&entry)?;
             } else {
                 vol.reader.clear_unreadable();
-                let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts)?;
+                let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts, false)?;
                 manifest.write_entry(&entry)?;
             }
         }
@@ -744,7 +789,7 @@ fn reparse_note<R: SectorReader>(vol: &RecoverVolume<R>, base: &MftRecord) -> Op
     None
 }
 
-fn sanitize_stream_name(name: &str) -> String {
+pub(crate) fn sanitize_stream_name(name: &str) -> String {
     name.chars()
         .map(|c| match c {
             '/' | '\\' | '\0' | ':' => '_',
@@ -755,14 +800,16 @@ fn sanitize_stream_name(name: &str) -> String {
 }
 
 /// Owned copy of the fields we need from an Attribute.
-struct OwnedAttr {
-    encrypted: bool,
-    compressed: bool,
-    compression_unit: u16,
-    data: OwnedAttrData,
+#[derive(Clone)]
+pub(crate) struct OwnedAttr {
+    pub(crate) encrypted: bool,
+    pub(crate) compressed: bool,
+    pub(crate) compression_unit: u16,
+    pub(crate) data: OwnedAttrData,
 }
 
-enum OwnedAttrData {
+#[derive(Clone)]
+pub(crate) enum OwnedAttrData {
     Resident(Vec<u8>),
     NonResident {
         runlist: Vec<Run>,
@@ -772,7 +819,7 @@ enum OwnedAttrData {
 }
 
 impl OwnedAttr {
-    fn from_attribute(a: &Attribute<'_>) -> Result<Self> {
+    pub(crate) fn from_attribute(a: &Attribute<'_>) -> Result<Self> {
         let data = match &a.data {
             AttrData::Resident(d) => OwnedAttrData::Resident(d.to_vec()),
             AttrData::NonResident {
@@ -830,13 +877,14 @@ pub(crate) fn read_attr_bytes<R: SectorReader>(
     }
 }
 
-fn extract_owned<R: SectorReader>(
+pub(crate) fn extract_owned<R: SectorReader>(
     vol: &RecoverVolume<R>,
     n: u64,
     rel_path: &str,
     stream_name: Option<String>,
     owned: OwnedAttr,
     opts: &RecoverOptions,
+    carved: bool,
 ) -> anyhow::Result<ManifestEntry> {
     let stream = stream_name.clone();
     if owned.encrypted {
@@ -876,7 +924,11 @@ fn extract_owned<R: SectorReader>(
             path: rel_path.into(),
             mft_record: n,
             size,
-            status: RecoverStatus::Ok,
+            status: if carved {
+                RecoverStatus::MftCarved
+            } else {
+                RecoverStatus::Ok
+            },
             stream,
             sha256: None,
             unreadable: vec![],
@@ -946,6 +998,8 @@ fn extract_owned<R: SectorReader>(
 
     let status = if partial {
         RecoverStatus::Partial
+    } else if carved {
+        RecoverStatus::MftCarved
     } else {
         RecoverStatus::Ok
     };
@@ -960,6 +1014,12 @@ fn extract_owned<R: SectorReader>(
         unreadable: unreadable.iter().map(UnreadableRangeSer::from).collect(),
         reason: if partial {
             Some("one or more sectors unreadable (zero-filled)".into())
+        } else if carved {
+            Some(
+                "mft-carved: tree rebuilt from raw FILE records; \
+                 numbering/content may be stale"
+                    .into(),
+            )
         } else {
             None
         },
@@ -1087,7 +1147,7 @@ fn extension_hint(name: &str) -> &str {
         .unwrap_or("bin")
 }
 
-fn sanitize_name(name: &str) -> String {
+pub(crate) fn sanitize_name(name: &str) -> String {
     let mut s: String = name
         .chars()
         .map(|c| match c {
@@ -1127,7 +1187,7 @@ fn unique_path(root: &Path, rel: &str) -> PathBuf {
 }
 
 /// Minimal glob: `*` and `?`, matched against full relative path.
-fn glob_match(pat: &str, path: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, path: &str) -> bool {
     fn rec(p: &[u8], s: &[u8]) -> bool {
         match (p.first(), s.first()) {
             (None, None) => true,
@@ -1302,6 +1362,7 @@ mod tests {
             deleted_partial: false,
             carve: false,
             deleted_hints: false,
+            mft_carve: false,
             dry_run: false,
         };
         let stats = extract_all(&rvol, &opts).unwrap();

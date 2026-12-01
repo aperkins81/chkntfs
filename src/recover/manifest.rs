@@ -20,6 +20,10 @@ pub enum RecoverStatus {
     Deleted,
     /// File reconstructed by signature carving (no usable MFT).
     Carved,
+    /// File extracted via MFT carving (R5): reduced confidence — record
+    /// numbering was recovered by reference and records may be stale.
+    #[serde(rename = "mft-carved")] // snake_case would give "mft_carved"
+    MftCarved,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,6 +69,12 @@ pub struct RecoverStats {
     pub carved: u64,
     pub bytes_written: u64,
     pub unreadable_sectors: u64,
+    /// Files extracted with status `mft-carved` (R5 MFT carving).
+    pub mft_carved: u64,
+    /// Carved records whose number was recovered by reference.
+    pub mft_ref_matched: u64,
+    /// Carved records emitted with synthetic `mft-<offset>/` ids.
+    pub mft_synthetic: u64,
 }
 
 impl RecoverStats {
@@ -87,6 +97,10 @@ impl RecoverStats {
             }
             RecoverStatus::Carved => {
                 self.carved += 1;
+                self.bytes_written += entry.size;
+            }
+            RecoverStatus::MftCarved => {
+                self.mft_carved += 1;
                 self.bytes_written += entry.size;
             }
         }
@@ -132,15 +146,22 @@ impl ManifestWriter {
 pub fn print_summary(stats: &RecoverStats, manifest_path: &Path) {
     println!("---");
     println!(
-        "recovered: {} ok, {} deleted, {} carved, {} partial, {} failed, {} skipped, {} encrypted",
+        "recovered: {} ok, {} deleted, {} carved, {} mft-carved, {} partial, {} failed, {} skipped, {} encrypted",
         stats.extracted,
         stats.deleted,
         stats.carved,
+        stats.mft_carved,
         stats.partial,
         stats.failed,
         stats.skipped,
         stats.encrypted
     );
+    if stats.mft_ref_matched > 0 || stats.mft_synthetic > 0 {
+        println!(
+            "mft-carve: {} records matched by reference (real numbers), {} synthetic ids",
+            stats.mft_ref_matched, stats.mft_synthetic
+        );
+    }
     println!(
         "bytes written: {} | unreadable sectors: {}",
         stats.bytes_written, stats.unreadable_sectors
@@ -190,5 +211,25 @@ mod tests {
         stats.note(&e, 512);
         assert_eq!(stats.deleted, 1);
         assert_eq!(stats.bytes_written, 12);
+    }
+
+    #[test]
+    fn mft_carved_status_serializes() {
+        let e = ManifestEntry {
+            path: "mft-1048576/orphan.txt".into(),
+            mft_record: 1048576,
+            size: 5,
+            status: RecoverStatus::MftCarved,
+            stream: None,
+            sha256: None,
+            unreadable: vec![],
+            reason: Some("mft-carved: tree rebuilt from raw FILE records".into()),
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains("\"mft-carved\""));
+        let mut stats = RecoverStats::default();
+        stats.note(&e, 512);
+        assert_eq!(stats.mft_carved, 1);
+        assert_eq!(stats.bytes_written, 5);
     }
 }

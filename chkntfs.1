@@ -37,7 +37,7 @@ conversion (including $ATTRIBUTE_LIST spill into extension MFT records),
 found.000 adoption, view-index prune ($Reparse/$ObjId/$Secure),
 $UsnJrnl reset when corrupt, and related structural repairs.
 .TP
-.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-dry\-run]
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-mft\-carve] [\-\-dry\-run]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
 .B \-\-deleted
@@ -60,6 +60,25 @@ and merges name/parent hints from
 .B \-\-carve
 scans free clusters for JPEG/PNG/GIF/PDF/ZIP/ELF/PE signatures into
 .BR carved/ .
+.TP
+.B \-\-mft\-carve
+rebuilds the file tree by scanning the whole raw device for FILE records
+and INDX index blocks — for volumes whose
+.B $MFT
+runlist itself is destroyed, when no other mode can run. Record numbers
+are recovered by cross-referencing the (record, sequence) pairs found in
+.B $FILE_NAME
+parents and
+.BR $INDEX_ROOT / INDX
+entries; unmatched records are emitted with synthetic
+.B mft\-<offset>/
+ids and dangling parents land in
+.BR lost+found/ .
+The scan reads the entire device sequentially (throughput-bound runtime on
+large volumes); the source is never written. Manifest status
+.B mft\-carved
+(reduced confidence: records may be stale copies); the summary prints
+reference-match statistics (real vs. synthetic record numbers).
 .SH SEE ALSO
 .BR ntfs-3g (8),
 .BR ntfsfix (8),

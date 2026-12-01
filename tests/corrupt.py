@@ -8,6 +8,8 @@ Modes:
   mftmirr      - flip a byte in $MFTMirr record 3 (stale mirror)
   boot         - destroy the primary boot sector
   boot-shred   - destroy primary + backup boot (forces bootless recover)
+  mft-run-shred - shred record 0's $MFT $DATA runlist + zero the boot MFT
+                 LCN pointers (forces recover --mft-carve; R5)
   mft-shred    - zero random mid-range user MFT records (salvage test)
   win-name     - rewrite a user $FILE_NAME to contain a Windows-illegal ':'
   full-leaf    - shrink root leaf allocated_size to index_length (forces split)
@@ -137,6 +139,35 @@ def main():
             f.write(b"\x00" * 512)
             print("primary boot sector destroyed")
             return
+
+        elif mode == "mft-run-shred":
+            # R5 fixture: destroy record 0's $MFT $DATA runlist (the MFT
+            # becomes unlocatable via metadata) and zero the boot sector's
+            # $MFT/$MFTMirr LCN pointers. The MFT records themselves stay
+            # intact, so only recover --mft-carve can rebuild the tree.
+            rec0 = bytearray(rec0)
+            off = u16(rec0, 20)
+            while off + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec0, off)[0]
+                ln = struct.unpack_from("<I", rec0, off + 4)[0]
+                if t in (0xFFFFFFFF, 0):
+                    raise SystemExit("$MFT $DATA (non-resident) not found")
+                if t == 0x80 and rec0[off + 8] != 0:
+                    run_ofs = u16(rec0, off + 32)
+                    for i in range(off + run_ofs, off + ln):
+                        rec0[i] = 0
+                    f.seek(rec0_off)
+                    f.write(rec0)
+                    f.seek(0)
+                    boot = bytearray(f.read(512))
+                    struct.pack_into("<Q", boot, 48, 0)   # mft_lcn
+                    struct.pack_into("<Q", boot, 56, 0)   # mft_mirr_lcn
+                    f.seek(0)
+                    f.write(boot)
+                    print("$MFT $DATA runlist shredded; boot MFT LCNs zeroed")
+                    return
+                off += ln
+            raise SystemExit("no non-resident $DATA in record 0")
 
         elif mode == "parent-ref":
             # Flip the first user file's $FILE_NAME parent to record 0 ($MFT),

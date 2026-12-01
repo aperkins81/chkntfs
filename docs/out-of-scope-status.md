@@ -98,6 +98,31 @@ safety rails — currently a **hard non-goal**, not a missing feature.
 
 **(d) Deps**: Would undermine #3/#4 RO guarantees.
 
+## 6. MFT carving / synthetic tree rebuild (R5)
+
+**(a) Status / touchpoints**
+- **DONE in v0.7.0**: `recover --mft-carve` — full-device scan for FILE
+  records + INDX blocks, record numbers recovered from the
+  `(record, sequence)` reference web (`$FILE_NAME` parents,
+  `$INDEX_ROOT`/INDX entries, `$ATTRIBUTE_LIST`/base refs), synthetic
+  `mft-<offset>/` ids for unmatched records, `lost+found/` fallback,
+  extraction via the existing read paths (manifest status `mft-carved`).
+- `recover/mftcarve.rs`; wired in `recover/extract.rs::run_recover_disk`
+  (normal MFT-discovery failures now suggest `--mft-carve` / `--carve`).
+
+**(b) Done means**: named, structured recovery in the worst case — the
+`$MFT` runlist itself destroyed; stale duplicate copies deduped by content
+hash, preferring higher sequence numbers; summary prints real vs. synthetic
+numbering statistics.
+
+**(c) Difficulty/risk**: **High** (numbering recovery is heuristic; stale
+copies can mislead) — mitigated by tiered matching + ambiguity fallback to
+synthetic ids; read-only, so source-corruption risk is nil.
+
+**(d) Deps**: Independent of #2 LogFile replay (carving reads raw records,
+not the journal); builds on #3/#4 reader + manifest infrastructure; stays
+within #5's RO guarantee.
+
 ## Cross-deps summary
 
 ```
@@ -109,4 +134,5 @@ safety rails — currently a **hard non-goal**, not a missing feature.
 #4 MFT undelete ──DONE──► recover --deleted / --deleted-partial (v0.3.0)
 #4 journal hints ──DONE──► --deleted-hints (v0.5.0); RO ──► #5
 #5 source writes in recover ──forbidden──► keeps #3/#4 safe
+#6 R5 mft-carve ──DONE──► recover --mft-carve (v0.7.0); independent of #2 replay; RO ──► #5
 ```

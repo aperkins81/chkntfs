@@ -103,6 +103,7 @@ chkntfs recover broken.img --output /tmp/out --dry-run   # list only
 chkntfs recover broken.img --output /tmp/out --deleted   # also undelete free MFT records
 chkntfs recover broken.img --output /tmp/out --carve     # signature-carve free clusters
 chkntfs recover broken.img --output /tmp/out --deleted-hints
+chkntfs recover broken.img --output /tmp/out --mft-carve  # $MFT runlist itself destroyed
 ```
 
 | capability | notes |
@@ -111,6 +112,7 @@ chkntfs recover broken.img --output /tmp/out --deleted-hints
 | boot destroyed | bootless MFT discovery (FILE scan + self-validating cluster size via `$MFT` runlist) |
 | `--rescue` | on I/O error, retry sector-by-sector (ntfsclone-style); zero-fill bad sectors; mark file `partial` |
 | shredded MFT | extracts every file whose records still parse; others appear in the JSONL manifest |
+| destroyed `$MFT` runlist | `--mft-carve`: full-device FILE/INDX record scan, record numbers recovered from the `(record, sequence)` reference web, synthetic `mft-<offset>/` ids for unmatched records, `lost+found/` fallback (whole-device sequential scan, so expect throughput-bound runtime) |
 | lost+found | cycles / missing parents land under `lost+found/` with sanitized names |
 | named streams (ADS) | extracted as `path:stream`; `stream` field in the manifest |
 | reparse / junctions | noted in the manifest (tag decoded); targets are not followed |
@@ -121,7 +123,7 @@ chkntfs recover broken.img --output /tmp/out --deleted-hints
 | `--carve` | free-cluster signature scan (JPEG/PNG/GIF/PDF/ZIP/ELF/PE) into `carved/`; status `carved` |
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
-status (`ok` / `deleted` / `carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
+status (`ok` / `deleted` / `carved` / `mft-carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
 stream name, SHA-256, and unreadable byte ranges.
 
 ## Why the fix semantics are trustworthy

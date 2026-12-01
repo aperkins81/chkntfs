@@ -45,7 +45,7 @@ v0.6.0 deep view-index prune + `$UsnJrnl` structural reset.
 | 25 | Index leaf / parent split + root conversion | COVERED (v0.2.0) |
 | 26 | Recover ADS + reparse notes | COVERED (E3) |
 
-## Recover coverage (R1–R3)
+## Recover coverage (R1–R5)
 
 | phase | capability | status |
 |---|---|---|
@@ -57,6 +57,7 @@ v0.6.0 deep view-index prune + `$UsnJrnl` structural reset.
 | U2 | Reused-cluster skip / `--deleted-partial` | COVERED (v0.3.0) |
 | U3 | `$UsnJrnl`/`$LogFile` hint undeletion (`--deleted-hints`) | COVERED (v0.5.0) |
 | R4 | Signature carving without MFT (`--carve`) | COVERED (v0.5.0 contiguous) |
+| R5 | MFT carving / synthetic tree rebuild (`--mft-carve`) when the `$MFT` runlist itself is destroyed | COVERED (v0.7.0) |
 
 ## Remaining gaps (intentional)
 

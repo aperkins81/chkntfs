@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod extract;
 pub mod hints;
 pub mod manifest;
+pub mod mftcarve;
 pub mod reader;
 pub mod usn;
 

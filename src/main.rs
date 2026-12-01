@@ -98,6 +98,10 @@ enum Cmd {
         /// With --deleted: use $UsnJrnl/$LogFile name/parent hints for paths
         #[arg(long)]
         deleted_hints: bool,
+        /// Rebuild the file tree by carving raw FILE records from the device
+        /// (for volumes whose $MFT runlist itself is destroyed); status mft-carved
+        #[arg(long)]
+        mft_carve: bool,
         /// Build the file list and write the manifest without extracting contents
         #[arg(long)]
         dry_run: bool,
@@ -127,6 +131,7 @@ fn main() -> Result<()> {
             deleted_partial,
             carve,
             deleted_hints,
+            mft_carve,
             dry_run,
         } => cmd_recover(
             &device,
@@ -139,6 +144,7 @@ fn main() -> Result<()> {
             deleted_partial,
             carve,
             deleted_hints,
+            mft_carve,
             dry_run,
         ),
     }
@@ -155,6 +161,7 @@ fn cmd_recover(
     deleted_partial: bool,
     carve: bool,
     deleted_hints: bool,
+    mft_carve: bool,
     dry_run: bool,
 ) -> Result<()> {
     let deleted = deleted || deleted_partial || deleted_hints;
@@ -168,11 +175,15 @@ fn cmd_recover(
         deleted_partial,
         carve,
         deleted_hints,
+        mft_carve,
         dry_run,
     };
     let mut extras = Vec::new();
     if rescue {
         extras.push("rescue");
+    }
+    if mft_carve {
+        extras.push("mft-carve");
     }
     if deleted {
         extras.push(if deleted_partial {
