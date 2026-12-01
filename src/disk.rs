@@ -4,7 +4,6 @@
 use std::fs::OpenOptions;
 use std::io::Seek;
 use std::os::unix::fs::{FileExt, FileTypeExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::error::{NtfsError, Result};
@@ -98,10 +97,4 @@ fn device_size(file: &std::fs::File) -> std::io::Result<u64> {
     let end = f.seek(std::io::SeekFrom::End(0))?;
     f.seek(std::io::SeekFrom::Start(0))?;
     Ok(end)
-}
-
-// Silence unused warning for AsRawFd import kept for future ioctl use.
-#[allow(dead_code)]
-fn _fd(d: &Disk) -> i32 {
-    d.file.as_raw_fd()
 }

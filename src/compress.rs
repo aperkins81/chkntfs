@@ -7,7 +7,7 @@
 //! a token stream: each tag byte describes 8 tokens — bit 1 = phrase token
 //! (two bytes: back-reference with length), bit 0 = symbol (literal byte).
 
-use crate::error::{NtfsError, Result};
+use crate::error::Result;
 
 pub const NTFS_SB_SIZE: usize = 0x1000;
 pub const SB_SIZE_MASK: u16 = 0x0FFF;
@@ -208,12 +208,6 @@ pub fn verify_unit(
         return Err("expected output exceeds unit size".into());
     }
     Ok(())
-}
-
-// Silence unused import lint helper.
-#[allow(dead_code)]
-fn _unused(e: NtfsError) -> String {
-    e.to_string()
 }
 
 #[cfg(test)]

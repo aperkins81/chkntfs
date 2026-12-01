@@ -112,11 +112,11 @@ impl MftRecord {
     pub fn is_directory(&self) -> bool {
         self.flags() & FLAG_DIRECTORY != 0
     }
-    #[allow(dead_code)]
+    #[allow(dead_code)] // exercised by mutational fuzz_smoke; not used in check/fix paths
     pub fn used_size(&self) -> u32 {
         u32::from_le_bytes(self.raw[24..28].try_into().unwrap())
     }
-    #[allow(dead_code)]
+    #[allow(dead_code)] // exercised by mutational fuzz_smoke; not used in check/fix paths
     pub fn allocated_size(&self) -> u32 {
         u32::from_le_bytes(self.raw[28..32].try_into().unwrap())
     }

@@ -17,7 +17,7 @@ pub struct DiscoveredLayout {
     pub mft_record_size: u64,
     pub mft_byte_offset: u64,
     pub mft_runs: Vec<Run>,
-    #[allow(dead_code)] // geometry from discovery; size comes from the reader
+    #[allow(dead_code)] // filled during discovery; callers use SectorReader::size
     pub total_sectors: u64,
 }
 

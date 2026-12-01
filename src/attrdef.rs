@@ -6,26 +6,26 @@ use crate::error::Result;
 use crate::volume::{NtfsVolume, MFT_ATTRDEF};
 
 // Flag meanings beyond ATTRDEF_RESIDENT are uncertain in the NTFS headers;
-// keep the bit definitions for documentation / future checks.
-#[allow(dead_code)]
+// keep the bit definitions as documentation alongside the enforced RESIDENT bit.
+#[allow(dead_code)] // $AttrDef flag bit; only RESIDENT is enforced
 pub const ATTRDEF_INDEXABLE: u32 = 0x0000_0002;
-#[allow(dead_code)]
+#[allow(dead_code)] // $AttrDef flag bit; only RESIDENT is enforced
 pub const ATTRDEF_MULTIPLE: u32 = 0x0000_0004;
-#[allow(dead_code)]
+#[allow(dead_code)] // $AttrDef flag bit; only RESIDENT is enforced
 pub const ATTRDEF_NOT_ZERO: u32 = 0x0000_0008;
-#[allow(dead_code)]
+#[allow(dead_code)] // $AttrDef flag bit; only RESIDENT is enforced
 pub const ATTRDEF_INDEXED_UNIQUE: u32 = 0x0000_0010;
-#[allow(dead_code)]
+#[allow(dead_code)] // $AttrDef flag bit; only RESIDENT is enforced
 pub const ATTRDEF_NAMED_UNIQUE: u32 = 0x0000_0020;
 pub const ATTRDEF_RESIDENT: u32 = 0x0000_0040;
-#[allow(dead_code)]
+#[allow(dead_code)] // $AttrDef flag bit; only RESIDENT is enforced
 pub const ATTRDEF_ALWAYS_LOG: u32 = 0x0000_0080;
 
 #[derive(Debug, Clone)]
 pub struct AttrDefEntry {
     pub name: String,
     pub type_id: u32,
-    #[allow(dead_code)] // stored from $AttrDef; not enforced yet
+    #[allow(dead_code)] // parsed from $AttrDef; collation not enforced beyond INDEX_ROOT
     pub collation_rule: u32,
     pub flags: u32,
     pub min_size: u64,

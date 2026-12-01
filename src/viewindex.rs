@@ -58,16 +58,16 @@ pub fn collate_keys(rule: u32, a: &[u8], b: &[u8]) -> Ordering {
 #[derive(Debug, Clone)]
 pub struct ViewEntry {
     pub key: Vec<u8>,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed header field; payload lives in `data`
     pub data_offset: u16,
-    #[allow(dead_code)] // retained for SDS/data-payload cross-checks
+    #[allow(dead_code)] // parsed header field; payload lives in `data`
     pub data_length: u16,
     /// The entry's data payload (starting `data_offset` bytes into the raw
     /// entry) — used by the v0.9.0 $SDS/$Quota cross-checks and repairs.
     pub data: Vec<u8>,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed during walk; non-end entries returned to callers
     pub child_vcn: Option<u64>,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // walk skips end markers; field kept for structural completeness
     pub is_end: bool,
 }
 

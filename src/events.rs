@@ -121,32 +121,28 @@ impl ProgressSink for NullSink {
     fn emit(&self, _event: ProgressEvent) {}
 }
 
-/// Recording sink for tests / NullSink conformance helpers.
-///
-/// Kept public so the TUI (and integration tests) can assert on event streams.
+/// Recording sink for unit tests that assert on event streams
+/// (`events`, `recover/image`, `recover/mftcarve`).
+#[cfg(test)]
 #[derive(Debug, Default)]
-#[allow(dead_code)] // constructed by tests + upcoming TUI snapshot harness
 pub struct RecordingSink {
     pub events: std::sync::Mutex<Vec<ProgressEvent>>,
 }
 
+#[cfg(test)]
 impl RecordingSink {
-    #[allow(dead_code)] // used by unit tests and TUI harness
     pub fn new() -> Self {
         Self::default()
     }
 
-    #[allow(dead_code)] // used by unit tests and TUI harness
     pub fn len(&self) -> usize {
         self.events.lock().map(|v| v.len()).unwrap_or(0)
     }
 
-    #[allow(dead_code)] // used by unit tests and TUI harness
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    #[allow(dead_code)] // used by unit tests and TUI harness
     pub fn phase_names(&self) -> Vec<&'static str> {
         self.events
             .lock()
@@ -161,8 +157,7 @@ impl RecordingSink {
             .unwrap_or_default()
     }
 
-    /// Render every captured event (forces field reads for dead_code).
-    #[allow(dead_code)] // used by unit tests and TUI harness
+    /// Render every captured event as one line per event.
     pub fn summary(&self) -> String {
         self.events
             .lock()
@@ -176,6 +171,7 @@ impl RecordingSink {
     }
 }
 
+#[cfg(test)]
 impl ProgressSink for RecordingSink {
     fn emit(&self, event: ProgressEvent) {
         if let Ok(mut v) = self.events.lock() {
@@ -246,6 +242,7 @@ mod tests {
         ]
         .map(|s| s.to_string());
         assert_eq!(s.phase_names(), vec!["boot", "mft-scan"]);
+        assert!(!s.is_empty());
         assert!(s.len() >= 3);
         let summary = s.summary();
         assert!(summary.contains("phase:boot"));

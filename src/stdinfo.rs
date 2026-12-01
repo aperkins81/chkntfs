@@ -10,11 +10,11 @@ use crate::mft::MftRecord;
 pub struct StandardInfo {
     pub creation_time: i64,
     pub last_data_change_time: i64,
-    #[allow(dead_code)] // parsed; repair currently focuses on zeroed create/data times
+    #[allow(dead_code)] // parsed; repair focuses on zeroed create/data times
     pub last_mft_change_time: i64,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed; repair focuses on zeroed create/data times
     pub last_access_time: i64,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed; not checked beyond presence of $STANDARD_INFORMATION
     pub file_attributes: u32,
 }
 

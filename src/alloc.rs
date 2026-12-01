@@ -176,9 +176,9 @@ pub struct PlannedI30BitmapGrow {
 #[derive(Debug)]
 pub struct PlannedIndexBlockAlloc {
     pub new_vcn: u64,
-    #[allow(dead_code)] // useful when debugging allocation plans
+    #[allow(dead_code)] // filled by planner; apply path uses disk_offset
     pub first_lcn: u64,
-    #[allow(dead_code)] // useful when debugging allocation plans
+    #[allow(dead_code)] // filled by planner; apply path uses disk_offset
     pub clusters: u64,
     pub disk_offset: u64,
     pub volume_bitmap_writes: Vec<(u64, u8, u8)>,

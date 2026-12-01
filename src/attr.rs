@@ -73,7 +73,6 @@ pub mod types {
 
 pub const ATTR_FLAG_COMPRESSED: u16 = 0x0001;
 pub const ATTR_FLAG_ENCRYPTED: u16 = 0x4000;
-#[allow(dead_code)] // NTFS attribute flag; sparse handling not yet wired
 pub const ATTR_FLAG_SPARSE: u16 = 0x8000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +207,7 @@ impl<'a> Attribute<'a> {
     pub fn is_encrypted(&self) -> bool {
         self.flags & ATTR_FLAG_ENCRYPTED != 0
     }
-    #[allow(dead_code)] // sparse detection for future check/repair paths
+    #[allow(dead_code)] // ATTR_FLAG_SPARSE helper; exercised by fuzz_smoke
     pub fn is_sparse(&self) -> bool {
         self.flags & ATTR_FLAG_SPARSE != 0
     }

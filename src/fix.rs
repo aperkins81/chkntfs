@@ -1306,8 +1306,6 @@ fn deep_found000(
 /// One frame on the path from INDEX_ROOT down to a leaf (INDX blocks only).
 #[derive(Clone)]
 struct IndexPathFrame {
-    #[allow(dead_code)] // kept for debugging split paths
-    vcn: u64,
     disk_off: u64,
     view: Vec<u8>,
 }
@@ -1359,7 +1357,6 @@ fn path_to_leaf(
     while let Some(vcn) = cur {
         let (off, view) = blocks.get(&vcn)?.clone();
         chain.push(IndexPathFrame {
-            vcn,
             disk_off: off,
             view,
         });

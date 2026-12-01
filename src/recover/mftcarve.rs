@@ -25,7 +25,9 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::attr::{types, AttrData};
-use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
+use crate::events::{ClusterState, ProgressEvent, ProgressSink};
+#[cfg(test)]
+use crate::events::NullSink;
 use crate::filename::{FileNameAttr, NAME_DOS};
 use crate::index::{IndexBlockView, IndexRoot};
 use crate::mft::MftRecord;
@@ -872,20 +874,12 @@ fn carved_reconstruct_path(
 /// synthetic tree rebuild, extraction via the existing read paths.
 /// The source device is only ever read; everything is written to
 /// `opts.output` plus a JSONL manifest with status `mft-carved`.
-#[allow(dead_code)] // public NullSink wrapper; CLI/tests call `_with` or this
+#[cfg(test)]
 pub fn carve_mft<R: SectorReader>(
     reader: R,
     opts: &RecoverOptions,
 ) -> anyhow::Result<RecoverStats> {
-    carve_mft_with(reader, opts, &NullSink)
-}
-
-pub fn carve_mft_with<R: SectorReader>(
-    reader: R,
-    opts: &RecoverOptions,
-    sink: &dyn ProgressSink,
-) -> anyhow::Result<RecoverStats> {
-    carve_mft_with_stop(reader, opts, sink, None)
+    carve_mft_with_stop(reader, opts, &NullSink, None)
 }
 
 pub fn carve_mft_with_stop<R: SectorReader>(

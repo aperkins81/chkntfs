@@ -38,15 +38,20 @@ claim-by-claim, and leftover merge debris is gone.
 4. **Merged-branch cleanup (this round)** — delete leftover merged feature
    branches (`feat/frag-carve`, `feat/mft-carve`, `feat/sds-rebuild`,
    `feat/tui-fix-viz`, `feat/tui-recover`).
-5. **`#[allow(dead_code)]` triage** — audit remaining allows for stale
-   justifications (e.g. "future mid-pass imaging hooks"); delete or wire
-   each item rather than silencing.
+5. **`#[allow(dead_code)]` triage (this round)** — deleted unused helpers
+   (`error_rate`, `_fd`, `_unused`, `is_sparse`, unused MFT size accessors,
+   dead `carve_clusters` wrapper, unused `IndexPathFrame.vcn`); moved
+   test-only APIs behind `#[cfg(test)]` (`RecordingSink`, index leaf helpers,
+   NullSink carve/mft-carve wrappers); remaining allows are present-tense
+   (parsed NTFS fields, well-known constants, planner diagnostics,
+   `RescueReader` test/library layer).
 6. **cargo-fuzz target expansion** — optional developer fuzz targets for
    `mst`, `runlist`, `boot`, `mft`, `index`, `sds`, `logfile`, `attrlist`,
-   `compress` (completes the v0.11 fuzzing commitment).
+   `compress` (completes the v0.11 fuzzing commitment; still open).
 
 Done when: zero docs drift vs tip, zero merged leftover branches, allow-list
-triaged, and fuzz targets land or are explicitly deferred with a note.
+triaged (**done**), and fuzz targets land or are explicitly deferred (item 6
+still open).
 
 ---
 

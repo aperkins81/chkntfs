@@ -14,7 +14,9 @@ use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
 use crate::attr::types;
-use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
+use crate::events::{ClusterState, ProgressEvent, ProgressSink};
+#[cfg(test)]
+use crate::events::NullSink;
 use crate::volume::MFT_BITMAP;
 
 use super::extract::{RecoverOptions, RecoverVolume};
@@ -863,7 +865,7 @@ fn emit_carved(
 }
 
 /// Carve free (or all, when bitmap missing) clusters for known signatures.
-#[allow(dead_code)] // public NullSink wrapper; tests + external callers use it
+#[cfg(test)]
 pub fn carve_free_clusters<R: SectorReader>(
     vol: &RecoverVolume<R>,
     opts: &RecoverOptions,
@@ -882,19 +884,9 @@ pub fn carve_free_clusters_with<R: SectorReader>(
     carve_clusters_with(vol, opts, manifest, bitmap, sink)
 }
 
-/// Like [`carve_free_clusters`], but the caller supplies the `$Bitmap` bits
-/// (mft-carve mode loads them from the carved record 6 instead of walking
-/// the destroyed MFT). `None` carves all clusters.
-#[allow(dead_code)] // public NullSink wrapper; mft-carve / tests use `_with`
-pub fn carve_clusters<R: SectorReader>(
-    vol: &RecoverVolume<R>,
-    opts: &RecoverOptions,
-    manifest: &mut ManifestWriter,
-    bitmap: Option<Vec<u8>>,
-) -> anyhow::Result<u64> {
-    carve_clusters_with(vol, opts, manifest, bitmap, &NullSink)
-}
-
+/// Like [`carve_free_clusters_with`], but the caller supplies the `$Bitmap`
+/// bits (mft-carve mode loads them from the carved record 6 instead of
+/// walking the destroyed MFT). `None` carves all clusters.
 pub fn carve_clusters_with<R: SectorReader>(
     vol: &RecoverVolume<R>,
     opts: &RecoverOptions,

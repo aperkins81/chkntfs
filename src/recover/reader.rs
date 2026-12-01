@@ -43,16 +43,17 @@ impl SectorReader for Disk {
 /// Wraps a reader and, on I/O error for a multi-sector request, retries
 /// sector-by-sector. Failed sectors are zero-filled and recorded — mirrors
 /// ntfsclone's `rescue_sector` / `read_rescue` behaviour.
-// Superseded by `AdaptiveReader` in the recover pipeline; kept as the
-// minimal rescue layer (library API, tests).
-#[allow(dead_code)]
+///
+/// The recover pipeline uses [`AdaptiveReader`]; this type remains as the
+/// minimal no-timeout rescue layer exercised by unit tests.
+#[allow(dead_code)] // constructed only by unit tests; AdaptiveReader is the pipeline path
 pub struct RescueReader<R: SectorReader> {
     inner: R,
     sector_size: u64,
     unreadable: RefCell<Vec<UnreadableRange>>,
 }
 
-#[allow(dead_code)] // see RescueReader
+#[allow(dead_code)] // constructors/accessors only reached from unit tests
 impl<R: SectorReader> RescueReader<R> {
     pub fn new(inner: R, sector_size: u64) -> Self {
         Self {
@@ -107,7 +108,7 @@ impl<R: SectorReader> SectorReader for RescueReader<R> {
     }
 }
 
-#[allow(dead_code)] // see RescueReader
+#[allow(dead_code)] // only reached via SectorReader when tests construct RescueReader
 impl<R: SectorReader> RescueReader<R> {
     fn rescue_read(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         let sector = self.sector_size;

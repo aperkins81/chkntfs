@@ -170,10 +170,6 @@ impl<'a> IndexRoot<'a> {
     pub fn index_length(&self) -> usize {
         16 + u32::from_le_bytes(self.header()[4..8].try_into().unwrap()) as usize
     }
-    #[allow(dead_code)]
-    pub fn allocated_size(&self) -> usize {
-        u32::from_le_bytes(self.header()[8..12].try_into().unwrap()) as usize
-    }
     pub fn flags(&self) -> u32 {
         u16::from_le_bytes(self.header()[12..14].try_into().unwrap()) as u32
     }
@@ -694,7 +690,7 @@ impl IndexEntrySpec {
             child_vcn: None,
         }
     }
-    #[allow(dead_code)] // used by unit tests and callers building NODE specs
+    #[cfg(test)]
     pub fn node(mft_ref: u64, key: Vec<u8>, child_vcn: u64) -> Self {
         Self {
             mft_ref,
@@ -829,8 +825,9 @@ pub fn build_indx_block(
 }
 
 /// One leaf entry as owned bytes (mft_ref + key), excluding end markers.
+#[cfg(test)]
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // retained for leaf-only callers / unit tests
+#[allow(dead_code)] // test helper; callers typically assert on Vec length
 pub struct OwnedLeafEntry {
     pub mft_ref: u64,
     pub key: Vec<u8>,
@@ -843,12 +840,12 @@ pub struct OwnedIndexEntry {
     pub mft_ref: u64,
     pub key: Vec<u8>,
     pub child_vcn: Option<u64>,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // retained for callers that need the original entry bytes
     pub raw: Vec<u8>,
 }
 
 /// Parse non-end entries from a fixup-applied leaf view.
-#[allow(dead_code)] // leaf-only helper; splits use collect_index_entries_with_end_child
+#[cfg(test)]
 pub fn collect_leaf_entries(view: &[u8]) -> Result<Vec<OwnedLeafEntry>> {
     Ok(collect_index_entries(view)?
         .into_iter()
@@ -861,8 +858,7 @@ pub fn collect_leaf_entries(view: &[u8]) -> Result<Vec<OwnedLeafEntry>> {
 }
 
 /// Parse non-end entries (leaf or node) from a fixup-applied INDX view.
-/// Also returns the end-marker child VCN when the block is a node.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn collect_index_entries(view: &[u8]) -> Result<Vec<OwnedIndexEntry>> {
     let (entries, _) = collect_index_entries_with_end_child(view)?;
     Ok(entries)
@@ -940,7 +936,7 @@ pub fn build_median_node_entry(mft_ref: u64, key: &[u8], right_vcn: u64) -> Vec<
 /// Split a leaf: keep entries[0..median) in `left_view` (cut in place), return
 /// the median entry (to promote, with NODE + child_vcn = `right_vcn`), and the
 /// right-side entries (median+1..). Requires at least 3 entries.
-#[allow(dead_code)] // convenience wrapper over split_index_block
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 pub fn split_leaf_entries(
     left_view: &mut [u8],
