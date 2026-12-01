@@ -128,6 +128,24 @@ impl ClusterGrid {
         }
     }
 
+    /// Replace `from` with `to` across the buckets covering the range
+    /// (used to settle a transient `Reading` cursor once the read is done).
+    pub fn replace_range(&mut self, start: u64, count: u64, from: CellState, to: CellState) {
+        if count == 0 {
+            return;
+        }
+        let end = start.saturating_add(count).saturating_sub(1);
+        let Some(b0) = self.bucket_for_lcn(start) else {
+            return;
+        };
+        let b1 = self.bucket_for_lcn(end).unwrap_or(b0);
+        for i in b0..=b1 {
+            if self.cells[i] == from {
+                self.cells[i] = to;
+            }
+        }
+    }
+
     pub fn paint_cluster_state(&mut self, start: u64, count: u64, state: ClusterState) {
         self.paint_range(start, count, CellState::from(state));
     }
