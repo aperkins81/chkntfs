@@ -17,9 +17,12 @@ pub enum KeyAction {
     ToggleFrag,
     ToggleHints,
     TogglePartial,
+    ToggleHash,
+    ToggleDryRun,
     CycleBudget,
     SetOutput,
     ZoomGrid,
+    Image,
     ToggleLog,
     ViewManifest,
     ConfirmYes,
@@ -45,8 +48,11 @@ pub fn map_key(code: crossterm::event::KeyCode) -> KeyAction {
         KeyCode::Char('4') => KeyAction::ToggleHints,
         KeyCode::Char('5') => KeyAction::TogglePartial,
         KeyCode::Char('6') => KeyAction::CycleBudget,
+        KeyCode::Char('7') => KeyAction::ToggleHash,
+        KeyCode::Char('8') => KeyAction::ToggleDryRun,
         KeyCode::Char('o') => KeyAction::SetOutput,
-        KeyCode::Char('g') => KeyAction::ZoomGrid,
+        KeyCode::Char('z') => KeyAction::ZoomGrid,
+        KeyCode::Char('g') => KeyAction::Image,
         KeyCode::Char('l') => KeyAction::ToggleLog,
         KeyCode::Char('v') => KeyAction::ViewManifest,
         KeyCode::Char('y') => KeyAction::ConfirmYes,
@@ -68,5 +74,10 @@ mod tests {
         assert_eq!(map_key(KeyCode::Char('m')), KeyAction::RecoverMftCarve);
         assert_eq!(map_key(KeyCode::Tab), KeyAction::NextDrive);
         assert_eq!(map_key(KeyCode::Char('s')), KeyAction::Stop);
+        assert_eq!(map_key(KeyCode::Char('g')), KeyAction::Image);
+        assert_eq!(map_key(KeyCode::Char('z')), KeyAction::ZoomGrid);
+        assert_eq!(map_key(KeyCode::Char('7')), KeyAction::ToggleHash);
+        assert_eq!(map_key(KeyCode::Char('8')), KeyAction::ToggleDryRun);
+        assert_eq!(map_key(KeyCode::Char('6')), KeyAction::CycleBudget);
     }
 }

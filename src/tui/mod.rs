@@ -4,13 +4,16 @@
 //! toggle row + ticker. Every option is a single-key shortcut shown on
 //! screen. Progress comes from [`crate::events::ProgressSink`].
 
+mod eta;
 mod grid;
 mod keys;
+mod tree;
 mod views;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use crossterm::event::{self, Event, KeyEventKind};
@@ -22,14 +25,24 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::check::run_check_with;
-use crate::events::{ProgressEvent, ProgressSink};
+use crate::events::{ClusterState, ProgressEvent, ProgressSink};
 use crate::fix::{self, FixPlan};
-use crate::recover::manifest::RecoverStats;
-use crate::recover::{run_recover_disk_with, RecoverOptions};
+use crate::recover::image::{MapFile, Status};
+use crate::recover::manifest::{RecoverStats, MANIFEST_FILE};
+use crate::recover::{run_recover_disk_with, ImageOptions, RecoverOptions};
 use crate::volume::{volume_metadata, NtfsVolume};
 
+use eta::{format_size, EtaTracker};
 use grid::{CellState, ClusterGrid};
 use keys::{map_key, KeyAction};
+use tree::{build_tree, TreeEntry};
+
+/// Fixed names under `--output` for the TUI imaging flow.
+const IMAGE_FILE: &str = "disk.img";
+const MAP_FILE: &str = "disk.map";
+/// Sector granularity and first-pass block size used by the `G` action.
+const IMAGE_SECTOR: u64 = 512;
+const IMAGE_BLOCK: u64 = 64 * 1024;
 
 /// Which recover path `D` / `R` / `M` should launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +59,8 @@ pub struct Toggles {
     pub frag: bool,
     pub hints: bool,
     pub partial: bool,
+    pub hash: bool,
+    pub dry_run: bool,
     pub budget: u64,
 }
 
@@ -57,6 +72,8 @@ impl Default for Toggles {
             frag: true,
             hints: true,
             partial: false,
+            hash: false,
+            dry_run: false,
             budget: 256,
         }
     }
@@ -80,57 +97,225 @@ pub struct AppState {
     pub stop: Arc<AtomicBool>,
     pub paused: bool,
     pub last_manifest: Option<PathBuf>,
-    /// Simple pager over `recover-manifest.jsonl` (V key).
-    pub manifest_view: bool,
-    pub manifest_lines: Vec<String>,
-    pub manifest_scroll: usize,
+    /// Recovered-output tree browser (V key).
+    pub tree_view: bool,
+    pub tree: Vec<TreeEntry>,
+    pub tree_cursor: usize,
+    /// Detail line for the selected tree row (Enter toggles).
+    pub tree_detail: Option<String>,
+    /// Imaged copy of the drive (`output/disk.img`); preferred by D/R/M.
+    pub image_path: Option<PathBuf>,
+    /// Bytes per NTFS cluster of the selected drive (grid scale).
+    pub cluster_bytes: u64,
+    /// Live throughput / ETA, filled while a long run is in flight.
+    pub eta_secs: Option<u64>,
+    pub rate_bps: Option<f64>,
+}
+
+impl AppState {
+    pub fn new(drives: Vec<PathBuf>, grid: ClusterGrid, dirty: bool, cluster_bytes: u64) -> Self {
+        Self {
+            drives,
+            drive_idx: 0,
+            grid,
+            toggles: Toggles::default(),
+            output: PathBuf::from("./recover-out"),
+            ticker: "ready — C check, I fix, D/R/M recover, G image".into(),
+            busy: false,
+            dirty,
+            log: Vec::new(),
+            log_expanded: false,
+            fix_pending_confirm: false,
+            pending_fix_plan: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            paused: false,
+            last_manifest: None,
+            tree_view: false,
+            tree: Vec::new(),
+            tree_cursor: 0,
+            tree_detail: None,
+            image_path: None,
+            cluster_bytes: cluster_bytes.max(1),
+            eta_secs: None,
+            rate_bps: None,
+        }
+    }
+
+    /// Device D/R/M read from: the imaged copy when present, else the drive.
+    pub fn recover_source(&self) -> PathBuf {
+        match &self.image_path {
+            Some(p) if p.is_file() => p.clone(),
+            _ => self.drives[self.drive_idx].clone(),
+        }
+    }
+
+    fn using_image(&self) -> bool {
+        matches!(&self.image_path, Some(p) if p.is_file())
+    }
+}
+
+/// State shared between a worker thread (via [`UiSink`]) and the draw loop.
+struct Live {
+    grid: Arc<Mutex<ClusterGrid>>,
+    ticker: Arc<Mutex<String>>,
+    log: Arc<Mutex<Vec<String>>>,
+    eta: Arc<Mutex<EtaTracker>>,
+}
+
+impl Live {
+    fn new(app: &AppState, total_bytes: Option<u64>) -> Self {
+        Self::from_parts(&app.grid, &app.ticker, &app.log, total_bytes)
+    }
+
+    fn from_parts(
+        grid: &ClusterGrid,
+        ticker: &str,
+        log: &[String],
+        total_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            grid: Arc::new(Mutex::new(grid.clone())),
+            ticker: Arc::new(Mutex::new(ticker.to_string())),
+            log: Arc::new(Mutex::new(log.to_vec())),
+            eta: Arc::new(Mutex::new(EtaTracker::new(total_bytes))),
+        }
+    }
+
+    /// `range_bytes`: bytes per `ClusterRange` unit (cluster for check /
+    /// recover / carve, sector for image and MFT carving).
+    fn sink(
+        &self,
+        cluster_bytes: u64,
+        range_bytes: u64,
+        image_mode: bool,
+        total_bytes: Option<u64>,
+    ) -> UiSink {
+        UiSink {
+            grid: Arc::clone(&self.grid),
+            ticker: Arc::clone(&self.ticker),
+            log: Arc::clone(&self.log),
+            eta: Arc::clone(&self.eta),
+            cluster_bytes: cluster_bytes.max(1),
+            range_bytes: range_bytes.max(1),
+            image_mode,
+            total_bytes,
+            last_reading: Mutex::new(None),
+            bad_bytes: AtomicU64::new(0),
+            out_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn note(&self, msg: &str) {
+        if let Ok(mut t) = self.ticker.lock() {
+            *t = msg.to_string();
+        }
+    }
+
+    /// Copy the worker-visible state into the app for the next frame.
+    fn sync(&self, app: &mut AppState) {
+        if let Ok(g) = self.grid.lock() {
+            app.grid = g.clone();
+        }
+        if let Ok(t) = self.ticker.lock() {
+            app.ticker = t.clone();
+        }
+        if let Ok(l) = self.log.lock() {
+            app.log = l.clone();
+        }
+        if let Ok(e) = self.eta.lock() {
+            app.eta_secs = e.eta_secs();
+            app.rate_bps = e.rate_bps();
+        }
+    }
 }
 
 struct UiSink {
     grid: Arc<Mutex<ClusterGrid>>,
     ticker: Arc<Mutex<String>>,
     log: Arc<Mutex<Vec<String>>>,
+    eta: Arc<Mutex<EtaTracker>>,
+    cluster_bytes: u64,
+    range_bytes: u64,
+    /// Imaging: `Reading` is a transient cursor that settles to `Allocated`.
+    image_mode: bool,
+    total_bytes: Option<u64>,
+    last_reading: Mutex<Option<(u64, u64)>>,
+    bad_bytes: AtomicU64,
+    out_bytes: AtomicU64,
+}
+
+impl UiSink {
+    fn set_ticker(&self, msg: String) {
+        if let Ok(mut t) = self.ticker.lock() {
+            *t = msg;
+        }
+    }
+
+    /// Settle the final transient `Reading` cell after a run ends.
+    fn finish(&self) {
+        if !self.image_mode {
+            return;
+        }
+        let prev = self.last_reading.lock().ok().and_then(|mut l| l.take());
+        if let (Some((s, n)), Ok(mut g)) = (prev, self.grid.lock()) {
+            g.replace_range(s, n, CellState::Reading, CellState::Allocated);
+        }
+    }
 }
 
 impl ProgressSink for UiSink {
     fn emit(&self, event: ProgressEvent) {
+        let now = Instant::now();
         match &event {
             ProgressEvent::PhaseStart { name } => {
-                if let Ok(mut t) = self.ticker.lock() {
-                    *t = format!("phase: {name}");
-                }
+                self.set_ticker(format!("phase: {name}"));
             }
             ProgressEvent::ClusterRange {
                 start,
                 count,
                 state,
             } => {
+                let byte_start = start.saturating_mul(self.range_bytes);
+                let byte_len = count.saturating_mul(self.range_bytes);
+                let lcn = byte_start / self.cluster_bytes;
+                let n = byte_len.div_ceil(self.cluster_bytes).max(1);
                 if let Ok(mut g) = self.grid.lock() {
-                    g.paint_cluster_state(*start, *count, *state);
+                    if self.image_mode {
+                        let prev = self.last_reading.lock().ok().and_then(|mut l| l.take());
+                        if let Some((ps, pn)) = prev {
+                            g.replace_range(ps, pn, CellState::Reading, CellState::Allocated);
+                        }
+                        if *state == ClusterState::Reading {
+                            if let Ok(mut l) = self.last_reading.lock() {
+                                *l = Some((lcn, n));
+                            }
+                        }
+                    }
+                    g.paint_cluster_state(lcn, n, *state);
                 }
-                if let Ok(mut t) = self.ticker.lock() {
-                    *t = format!("reading/writing cluster {start} (+{count}) · {state}");
+                if !self.image_mode {
+                    if self.total_bytes.is_some() {
+                        if let Ok(mut e) = self.eta.lock() {
+                            e.update(byte_start.saturating_add(byte_len), now);
+                        }
+                    }
+                    self.set_ticker(format!("reading cluster {lcn} (+{n}) · {state}"));
                 }
             }
             ProgressEvent::Bad { offset, len } => {
+                let lcn = offset / self.cluster_bytes;
+                let n = len.div_ceil(self.cluster_bytes).max(1);
                 if let Ok(mut g) = self.grid.lock() {
-                    // Approximate LCN from byte offset using current bucket scale.
-                    let bpc = g.clusters_per_bucket.max(1);
-                    let lcn = offset / (512u64); // sector-ish; refined when volume known
-                    g.paint_range(lcn / bpc, (len / 512).max(1), CellState::Bad);
+                    g.paint_range(lcn, n, CellState::Bad);
                 }
-                if let Ok(mut t) = self.ticker.lock() {
-                    *t = format!("bad sector @{offset:#x}+{len}");
-                }
+                self.set_ticker(format!("bad sector @{offset:#x}+{len}"));
             }
             ProgressEvent::FixWrite { desc, offset, len } => {
                 if let Ok(mut g) = self.grid.lock() {
-                    let lcn = offset / 512;
-                    g.paint_range(lcn, (len / 512).max(1), CellState::Writing);
+                    let lcn = offset / self.cluster_bytes;
+                    g.paint_range(lcn, len.div_ceil(self.cluster_bytes).max(1), CellState::Writing);
                 }
-                if let Ok(mut t) = self.ticker.lock() {
-                    *t = format!("writing {desc} @{offset:#x}+{len}");
-                }
+                self.set_ticker(format!("writing {desc} @{offset:#x}+{len}"));
             }
             ProgressEvent::Recovered { path, bytes } => {
                 if let Ok(mut g) = self.grid.lock() {
@@ -143,9 +328,11 @@ impl ProgressSink for UiSink {
                         g.paint_range(start, per, CellState::Recovered);
                     }
                 }
-                if let Ok(mut t) = self.ticker.lock() {
-                    *t = format!("recovered {path} ({bytes} B)");
-                }
+                let total = self.out_bytes.fetch_add(*bytes, Ordering::Relaxed) + bytes;
+                self.set_ticker(format!(
+                    "recovered {path} ({bytes} B) · {} out",
+                    format_size(total)
+                ));
             }
             ProgressEvent::Carved { path, bytes } => {
                 if let Ok(mut g) = self.grid.lock() {
@@ -157,32 +344,56 @@ impl ProgressSink for UiSink {
                         g.paint_range(start, per, CellState::Carved);
                     }
                 }
-                if let Ok(mut t) = self.ticker.lock() {
-                    *t = format!("carved {path} ({bytes} B)");
-                }
+                let total = self.out_bytes.fetch_add(*bytes, Ordering::Relaxed) + bytes;
+                self.set_ticker(format!(
+                    "carved {path} ({bytes} B) · {} out",
+                    format_size(total)
+                ));
             }
             ProgressEvent::CheckFinding { severity, code } => {
                 if let Ok(mut log) = self.log.lock() {
                     log.push(format!("{}: {code}", severity.label()));
-                    if log.len() > 200 {
-                        let drain = log.len() - 200;
-                        log.drain(0..drain);
+                    trim_log(&mut log);
+                }
+            }
+            ProgressEvent::Stats { label, value } => match *label {
+                "image_copied" => {
+                    if let Ok(mut e) = self.eta.lock() {
+                        e.update(*value, now);
                     }
+                    let bad = self.bad_bytes.load(Ordering::Relaxed);
+                    let of = self
+                        .total_bytes
+                        .map(|t| format!(" / {}", format_size(t)))
+                        .unwrap_or_default();
+                    self.set_ticker(format!(
+                        "imaging {}{of} · bad {}",
+                        format_size(*value),
+                        format_size(bad)
+                    ));
                 }
-            }
-            ProgressEvent::Stats { label, value } => {
-                if let Ok(mut t) = self.ticker.lock() {
-                    *t = format!("{label}={value}");
-                }
-            }
+                "image_bad" => self.bad_bytes.store(*value, Ordering::Relaxed),
+                _ => self.set_ticker(format!("{label}={value}")),
+            },
         }
         if let Ok(mut log) = self.log.lock() {
-            log.push(event.to_string());
-            if log.len() > 200 {
-                let drain = log.len() - 200;
-                log.drain(0..drain);
+            // Imaging emits several events per block; keep the log readable.
+            let noisy = matches!(
+                event,
+                ProgressEvent::ClusterRange { .. } | ProgressEvent::Stats { .. }
+            );
+            if !(self.image_mode && noisy) {
+                log.push(event.to_string());
+                trim_log(&mut log);
             }
         }
+    }
+}
+
+fn trim_log(log: &mut Vec<String>) {
+    if log.len() > 200 {
+        let drain = log.len() - 200;
+        log.drain(0..drain);
     }
 }
 
@@ -197,33 +408,15 @@ pub fn run(devices: Vec<PathBuf>) -> Result<()> {
         bail!("no devices given and none discovered under /dev/sd* / /dev/nvme*");
     }
 
-    let mut total_clusters = 1u64;
-    let mut dirty = false;
-    if let Ok(meta) = probe_volume(&drives[0]) {
-        total_clusters = meta.0.max(1);
-        dirty = meta.1;
-    }
-
-    let mut app = AppState {
+    let (total_clusters, dirty, cluster_bytes) = probe_geometry(&drives[0]);
+    let mut app = AppState::new(
         drives,
-        drive_idx: 0,
-        grid: ClusterGrid::new(total_clusters, 72, 12),
-        toggles: Toggles::default(),
-        output: PathBuf::from("./recover-out"),
-        ticker: "ready — press C to check, I to fix, D/R/M to recover".into(),
-        busy: false,
+        ClusterGrid::new(total_clusters, 72, 12),
         dirty,
-        log: Vec::new(),
-        log_expanded: false,
-        fix_pending_confirm: false,
-        pending_fix_plan: None,
-        stop: Arc::new(AtomicBool::new(false)),
-        paused: false,
-        last_manifest: None,
-        manifest_view: false,
-        manifest_lines: Vec::new(),
-        manifest_scroll: 0,
-    };
+        cluster_bytes,
+    );
+    detect_image(&mut app);
+    reload_overlay(&mut app);
 
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
@@ -247,7 +440,7 @@ fn event_loop(
         // Keep grid geometry roughly matched to the terminal.
         let size = terminal.size()?;
         let cols = size.width.saturating_sub(2).max(10) as usize;
-        let rows = size.height.saturating_sub(16).max(4) as usize;
+        let rows = size.height.saturating_sub(17).max(4) as usize;
         if app.grid.cols != cols || app.grid.rows != rows {
             app.grid.resize(cols, rows);
         }
@@ -263,45 +456,63 @@ fn event_loop(
         if key.kind != KeyEventKind::Press {
             continue;
         }
-        // Manifest pager scroll (simple Up/Down / PgUp/PgDn).
-        if app.manifest_view {
+        // Tree browser: navigation keys are consumed here; Esc closes the
+        // view (never quits the app) after first clearing an open detail.
+        if app.tree_view {
             use crossterm::event::KeyCode;
+            let last = app.tree.len().saturating_sub(1);
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    app.manifest_scroll = app.manifest_scroll.saturating_sub(1);
+                    app.tree_cursor = app.tree_cursor.saturating_sub(1);
+                    app.tree_detail = None;
                     continue;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    let max = app.manifest_lines.len().saturating_sub(1);
-                    app.manifest_scroll = (app.manifest_scroll + 1).min(max);
+                    app.tree_cursor = (app.tree_cursor + 1).min(last);
+                    app.tree_detail = None;
                     continue;
                 }
                 KeyCode::PageUp => {
-                    app.manifest_scroll = app.manifest_scroll.saturating_sub(10);
+                    app.tree_cursor = app.tree_cursor.saturating_sub(10);
+                    app.tree_detail = None;
                     continue;
                 }
                 KeyCode::PageDown => {
-                    let max = app.manifest_lines.len().saturating_sub(1);
-                    app.manifest_scroll = (app.manifest_scroll + 10).min(max);
+                    app.tree_cursor = (app.tree_cursor + 10).min(last);
+                    app.tree_detail = None;
                     continue;
                 }
-                KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('q') => {
-                    app.manifest_view = false;
-                    app.ticker = "closed manifest view".into();
+                KeyCode::Home => {
+                    app.tree_cursor = 0;
+                    app.tree_detail = None;
+                    continue;
+                }
+                KeyCode::End => {
+                    app.tree_cursor = last;
+                    app.tree_detail = None;
+                    continue;
+                }
+                KeyCode::Enter => {
+                    toggle_tree_detail(app);
+                    continue;
+                }
+                KeyCode::Esc => {
+                    if app.tree_detail.is_some() {
+                        app.tree_detail = None;
+                    } else {
+                        close_tree_view(app);
+                    }
+                    continue;
+                }
+                KeyCode::Char('v') | KeyCode::Char('q') => {
+                    close_tree_view(app);
                     continue;
                 }
                 _ => {}
             }
         }
         match map_key(key.code) {
-            KeyAction::Quit => {
-                if app.manifest_view {
-                    app.manifest_view = false;
-                    app.ticker = "closed manifest view".into();
-                } else {
-                    break;
-                }
-            }
+            KeyAction::Quit => break,
             KeyAction::NextDrive => {
                 if !app.drives.is_empty() {
                     app.drive_idx = (app.drive_idx + 1) % app.drives.len();
@@ -314,6 +525,7 @@ fn event_loop(
                     reload_drive(app);
                 }
             }
+            KeyAction::Image => run_image_ui(terminal, app)?,
             KeyAction::Check => run_check_ui(terminal, app)?,
             KeyAction::Fix => {
                 if app.fix_pending_confirm {
@@ -363,6 +575,12 @@ fn event_loop(
             KeyAction::TogglePartial => {
                 app.toggles.partial = !app.toggles.partial;
             }
+            KeyAction::ToggleHash => {
+                app.toggles.hash = !app.toggles.hash;
+            }
+            KeyAction::ToggleDryRun => {
+                app.toggles.dry_run = !app.toggles.dry_run;
+            }
             KeyAction::CycleBudget => {
                 app.toggles.budget = match app.toggles.budget {
                     64 => 256,
@@ -378,10 +596,13 @@ fn event_loop(
                     "/tmp/chkntfs-recover" => PathBuf::from("./out"),
                     _ => PathBuf::from("./recover-out"),
                 };
+                detect_image(app);
+                reload_overlay(app);
                 app.ticker = format!("output → {}", app.output.display());
             }
             KeyAction::ZoomGrid => {
                 app.grid.cycle_zoom();
+                reload_overlay(app);
                 app.ticker = format!(
                     "zoom: {} clusters/cell",
                     app.grid.clusters_per_bucket
@@ -390,7 +611,7 @@ fn event_loop(
             KeyAction::ToggleLog => {
                 app.log_expanded = !app.log_expanded;
             }
-            KeyAction::ViewManifest => open_manifest_view(app),
+            KeyAction::ViewManifest => open_tree_view(app),
             KeyAction::Ignore => {}
         }
     }
@@ -407,27 +628,12 @@ fn run_check_ui(
     app.ticker = format!("checking {} …", path.display());
     terminal.draw(|f| views::draw(f, app))?;
 
-    let grid = Arc::new(Mutex::new(app.grid.clone()));
-    let ticker = Arc::new(Mutex::new(app.ticker.clone()));
-    let log = Arc::new(Mutex::new(app.log.clone()));
-    let sink = UiSink {
-        grid: Arc::clone(&grid),
-        ticker: Arc::clone(&ticker),
-        log: Arc::clone(&log),
-    };
+    let live = Live::new(app, None);
+    let sink = live.sink(app.cluster_bytes, app.cluster_bytes, false, None);
 
     let vol = NtfsVolume::open(&path).with_context(|| format!("open {}", path.display()))?;
     let report = run_check_with(&vol, &sink)?;
-
-    if let Ok(g) = grid.lock() {
-        app.grid = g.clone();
-    }
-    if let Ok(t) = ticker.lock() {
-        app.ticker = t.clone();
-    }
-    if let Ok(l) = log.lock() {
-        app.log = l.clone();
-    }
+    live.sync(app);
     let errors = report
         .findings
         .iter()
@@ -453,7 +659,7 @@ fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOpt
     let mut opts = RecoverOptions {
         output: app.output.clone(),
         rescue: t.rescue,
-        hash: false,
+        hash: t.hash,
         include: None,
         max_size: None,
         deleted: false,
@@ -463,7 +669,7 @@ fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOpt
         fragmented_budget: None,
         deleted_hints: false,
         mft_carve: false,
-        dry_run: false,
+        dry_run: t.dry_run,
         adaptive: Default::default(),
         // The TUI lets the user switch modes against one --output dir; a
         // session fingerprint mismatch would otherwise block that. Use the
@@ -510,56 +716,186 @@ fn format_recover_ticker(stats: &RecoverStats, manifest: &Path) -> String {
     )
 }
 
+/// Run `work` on a scoped thread while the UI keeps redrawing (live grid,
+/// ticker, ETA). `S` / `P` / `Esc` / `Q` request a cooperative stop; no
+/// other key is acted on until the run ends.
+fn run_live<T: Send>(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut AppState,
+    live: &Live,
+    work: impl FnOnce() -> T + Send,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(work);
+        let stop = Arc::clone(&app.stop);
+        let ui = (|| -> Result<()> {
+            loop {
+                live.sync(app);
+                terminal.draw(|f| views::draw(f, app))?;
+                if handle.is_finished() {
+                    return Ok(());
+                }
+                if !event::poll(Duration::from_millis(100))? {
+                    continue;
+                }
+                let Event::Key(key) = event::read()? else {
+                    continue;
+                };
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                use crossterm::event::KeyCode;
+                match key.code {
+                    KeyCode::Char('s' | 'p' | 'q') | KeyCode::Esc => {
+                        stop.store(true, Ordering::Relaxed);
+                        live.note("stopping — progress is saved; run again to resume");
+                    }
+                    _ => {}
+                }
+            }
+        })();
+        if ui.is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let out = handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("worker thread panicked"));
+        ui?;
+        live.sync(app);
+        out
+    })
+}
+
 fn run_recover_ui(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut AppState,
     mode: RecoverMode,
 ) -> Result<()> {
-    let path = app.drives[app.drive_idx].clone();
+    detect_image(app);
+    let path = app.recover_source();
     let opts = recover_options_from_toggles(app, mode);
     let label = mode_label(mode);
+    let src_note = if app.using_image() { "image" } else { "device" };
 
     app.busy = true;
-    app.manifest_view = false;
+    app.tree_view = false;
     app.stop.store(false, Ordering::Relaxed);
-    app.ticker = format!("{label} on {} → {} …", path.display(), opts.output.display());
+    app.eta_secs = None;
+    app.rate_bps = None;
+    reload_overlay(app);
+    app.ticker = format!(
+        "{label} on {src_note} {} → {} …",
+        path.display(),
+        opts.output.display()
+    );
     terminal.draw(|f| views::draw(f, app))?;
 
-    let grid = Arc::new(Mutex::new(app.grid.clone()));
-    let ticker = Arc::new(Mutex::new(app.ticker.clone()));
-    let log = Arc::new(Mutex::new(app.log.clone()));
-    let sink = UiSink {
-        grid: Arc::clone(&grid),
-        ticker: Arc::clone(&ticker),
-        log: Arc::clone(&log),
+    // Whole-device scans have a meaningful total; MFT-record walks do not.
+    let device_bytes = app.grid.total_clusters.saturating_mul(app.cluster_bytes);
+    let (range_bytes, total) = match mode {
+        RecoverMode::Deleted => (app.cluster_bytes, None),
+        RecoverMode::Carve => (app.cluster_bytes, Some(device_bytes)),
+        RecoverMode::MftCarve => (512, Some(device_bytes)),
     };
+    let live = Live::new(app, total);
+    let sink = live.sink(app.cluster_bytes, range_bytes, false, total);
 
-    let result = run_recover_disk_with(&path, &opts, &sink);
+    let result = run_live(terminal, app, &live, || {
+        run_recover_disk_with(&path, &opts, &sink)
+    })?;
+    app.eta_secs = None;
+    app.rate_bps = None;
 
-    if let Ok(g) = grid.lock() {
-        app.grid = g.clone();
-    }
-    if let Ok(t) = ticker.lock() {
-        app.ticker = t.clone();
-    }
-    if let Ok(l) = log.lock() {
-        app.log = l.clone();
-    }
-
-    let manifest = opts.output.join("recover-manifest.jsonl");
+    let manifest = opts.output.join(MANIFEST_FILE);
     match result {
         Ok(stats) => {
             app.last_manifest = Some(manifest.clone());
             app.ticker = format_recover_ticker(&stats, &manifest);
-            app.log.push(app.ticker.clone());
-            if app.log.len() > 200 {
-                let drain = app.log.len() - 200;
-                app.log.drain(0..drain);
+            if opts.dry_run {
+                app.ticker.push_str(" (dry-run: nothing written)");
             }
+            app.log.push(app.ticker.clone());
+            trim_log(&mut app.log);
         }
         Err(e) => {
             app.ticker = format!("{label} failed: {e}");
             app.log.push(app.ticker.clone());
+            trim_log(&mut app.log);
+        }
+    }
+    app.busy = false;
+    Ok(())
+}
+
+/// `G`: image the selected drive into `output/disk.img` (+ `disk.map`),
+/// resuming from the map when one exists. Stop/pause saves the map.
+fn run_image_ui(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut AppState,
+) -> Result<()> {
+    let source = app.drives[app.drive_idx].clone();
+    let dest = app.output.join(IMAGE_FILE);
+    let map = app.output.join(MAP_FILE);
+    std::fs::create_dir_all(&app.output)
+        .with_context(|| format!("create {}", app.output.display()))?;
+
+    app.busy = true;
+    app.tree_view = false;
+    app.stop.store(false, Ordering::Relaxed);
+    app.eta_secs = None;
+    app.rate_bps = None;
+    reload_overlay(app);
+    app.ticker = format!("imaging {} → {} …", source.display(), dest.display());
+    terminal.draw(|f| views::draw(f, app))?;
+
+    let total = crate::disk::Disk::open_ro(&source).map(|d| d.size).ok();
+    let iopts = ImageOptions {
+        source,
+        dest: dest.clone(),
+        map,
+        sector_size: IMAGE_SECTOR,
+        block_size: IMAGE_BLOCK,
+    };
+    let live = Live::new(app, total);
+    let sink = live.sink(app.cluster_bytes, IMAGE_SECTOR, true, total);
+    let stop = Arc::clone(&app.stop);
+
+    let result = run_live(terminal, app, &live, || {
+        crate::recover::image::run_image_with(&iopts, &sink, Some(stop.as_ref()))
+    })?;
+    sink.finish();
+    live.sync(app);
+    app.eta_secs = None;
+    app.rate_bps = None;
+
+    match result {
+        Ok(st) => {
+            reload_overlay(app);
+            let msg = if st.stopped {
+                format!(
+                    "image paused — {} of {} copied, {} bad; map saved, press G to resume",
+                    format_size(st.finished),
+                    format_size(st.size),
+                    format_size(st.bad)
+                )
+            } else {
+                app.image_path = Some(dest.clone());
+                format!(
+                    "image done — {} copied, {} bad, {} untried → {} (D/R/M now read the image)",
+                    format_size(st.finished),
+                    format_size(st.bad),
+                    format_size(st.nontried),
+                    dest.display()
+                )
+            };
+            app.ticker = msg.clone();
+            app.log.push(msg);
+            trim_log(&mut app.log);
+        }
+        Err(e) => {
+            app.ticker = format!("image failed: {e}");
+            app.log.push(app.ticker.clone());
+            trim_log(&mut app.log);
         }
     }
     app.busy = false;
@@ -641,27 +977,12 @@ fn run_apply_fix_ui(
             .into();
     terminal.draw(|f| views::draw(f, app))?;
 
-    let grid = Arc::new(Mutex::new(app.grid.clone()));
-    let ticker = Arc::new(Mutex::new(app.ticker.clone()));
-    let log = Arc::new(Mutex::new(app.log.clone()));
-    let sink = UiSink {
-        grid: Arc::clone(&grid),
-        ticker: Arc::clone(&ticker),
-        log: Arc::clone(&log),
-    };
+    let live = Live::new(app, None);
+    let sink = live.sink(app.cluster_bytes, app.cluster_bytes, false, None);
 
     let vol_rw = NtfsVolume::open_rw(&path).with_context(|| format!("open_rw {}", path.display()))?;
     let written = fix::apply_plan_with(&vol_rw, &plan, &sink, Some(app.stop.as_ref()))?;
-
-    if let Ok(g) = grid.lock() {
-        app.grid = g.clone();
-    }
-    if let Ok(t) = ticker.lock() {
-        app.ticker = t.clone();
-    }
-    if let Ok(l) = log.lock() {
-        app.log = l.clone();
-    }
+    live.sync(app);
 
     let stopped = app.stop.load(Ordering::Relaxed);
     if stopped {
@@ -701,59 +1022,119 @@ fn run_apply_fix_ui(
     Ok(())
 }
 
-fn open_manifest_view(app: &mut AppState) {
-    if app.manifest_view {
-        app.manifest_view = false;
-        app.ticker = "closed manifest view".into();
+fn close_tree_view(app: &mut AppState) {
+    app.tree_view = false;
+    app.tree_detail = None;
+    app.ticker = "closed output browser".into();
+}
+
+fn toggle_tree_detail(app: &mut AppState) {
+    if app.tree_detail.is_some() {
+        app.tree_detail = None;
+    } else {
+        app.tree_detail = app.tree.get(app.tree_cursor).map(|e| e.detail());
+    }
+}
+
+fn open_tree_view(app: &mut AppState) {
+    if app.tree_view {
+        close_tree_view(app);
         return;
     }
-    let Some(path) = app.last_manifest.clone() else {
-        app.ticker = "no manifest yet — run recover (D/R/M) first".into();
+    let manifest = app
+        .last_manifest
+        .clone()
+        .unwrap_or_else(|| app.output.join(MANIFEST_FILE));
+    let manifest = manifest.is_file().then_some(manifest);
+    app.tree = build_tree(&app.output, manifest.as_deref());
+    if app.tree.is_empty() {
+        app.ticker = format!(
+            "nothing recovered under {} — run D/R/M first",
+            app.output.display()
+        );
         return;
+    }
+    app.tree_cursor = 0;
+    app.tree_detail = None;
+    app.tree_view = true;
+    app.log_expanded = false;
+    app.ticker = format!(
+        "{} — {} file(s) · ↑↓ move · Enter detail · V/Esc close",
+        app.output.display(),
+        app.tree.len()
+    );
+}
+
+/// Paint `disk.map` onto the grid: finished → allocated, bad → bad.
+/// Nontried ranges stay free. Safe to call repeatedly (paint only raises).
+fn apply_map_overlay(grid: &mut ClusterGrid, map: &MapFile, cluster_bytes: u64) {
+    let cb = cluster_bytes.max(1);
+    for r in map.ranges() {
+        let state = match r.status {
+            Status::Finished => CellState::Allocated,
+            Status::Bad => CellState::Bad,
+            Status::Nontried => continue,
+        };
+        grid.paint_range(r.offset / cb, r.len.div_ceil(cb).max(1), state);
+    }
+}
+
+/// Reload the durable bad/finished overlay from `output/disk.map`.
+fn reload_overlay(app: &mut AppState) {
+    let map_path = app.output.join(MAP_FILE);
+    if let Ok(Some(map)) = MapFile::load(&map_path) {
+        apply_map_overlay(&mut app.grid, &map, app.cluster_bytes);
+    }
+}
+
+/// Adopt `output/disk.img` as the recover source when it matches the
+/// selected drive's size; otherwise fall back to the live device.
+fn detect_image(app: &mut AppState) {
+    let img = app.output.join(IMAGE_FILE);
+    let drive = &app.drives[app.drive_idx];
+    let matches = std::fs::metadata(&img).is_ok_and(|m| m.is_file())
+        && image_matches_drive(&img, drive)
+        // An interrupted image still has unread ranges: not a recover source.
+        && matches!(MapFile::load(&app.output.join(MAP_FILE)), Ok(Some(m)) if m.bytes(Status::Nontried) == 0);
+    app.image_path = matches.then_some(img);
+}
+
+fn image_matches_drive(img: &Path, drive: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (crate::disk::Disk::open_ro(img), crate::disk::Disk::open_ro(drive))
+    else {
+        return false;
     };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            app.manifest_lines = text.lines().map(|s| s.to_string()).collect();
-            if app.manifest_lines.is_empty() {
-                app.manifest_lines.push("(empty manifest)".into());
-            }
-            app.manifest_scroll = 0;
-            app.manifest_view = true;
-            app.log_expanded = false;
-            app.ticker = format!(
-                "manifest {} ({} lines) — ↑↓/jk scroll, V/Esc close",
-                path.display(),
-                app.manifest_lines.len()
-            );
-        }
-        Err(e) => {
-            app.ticker = format!("cannot read {}: {e}", path.display());
-        }
-    }
+    a.size == b.size
 }
 
 fn reload_drive(app: &mut AppState) {
-    let path = &app.drives[app.drive_idx];
-    match probe_volume(path) {
-        Ok((clusters, dirty)) => {
-            app.grid = ClusterGrid::new(clusters.max(1), app.grid.cols, app.grid.rows);
-            app.dirty = dirty;
-            app.ticker = format!("selected {}", path.display());
-        }
-        Err(e) => {
-            app.ticker = format!("cannot probe {}: {e}", path.display());
-        }
-    }
+    let path = app.drives[app.drive_idx].clone();
+    let (clusters, dirty, cluster_bytes) = probe_geometry(&path);
+    app.grid = ClusterGrid::new(clusters.max(1), app.grid.cols, app.grid.rows);
+    app.dirty = dirty;
+    app.cluster_bytes = cluster_bytes;
+    app.eta_secs = None;
+    app.rate_bps = None;
+    detect_image(app);
+    reload_overlay(app);
+    app.ticker = format!("selected {}", path.display());
 }
 
-fn probe_volume(path: &Path) -> Result<(u64, bool)> {
-    let vol = NtfsVolume::open(path)?;
-    let clusters = vol.boot.total_clusters();
-    let dirty = volume_metadata(&vol)
-        .ok()
-        .map(|(_, info)| info.is_dirty())
-        .unwrap_or(false);
-    Ok((clusters, dirty))
+/// `(clusters, dirty, bytes_per_cluster)`. A dying drive often has an
+/// unreadable boot sector: fall back to raw size / 4 KiB so the grid (and
+/// imaging) still work.
+fn probe_geometry(path: &Path) -> (u64, bool, u64) {
+    if let Ok(vol) = NtfsVolume::open(path) {
+        let dirty = volume_metadata(&vol)
+            .ok()
+            .map(|(_, info)| info.is_dirty())
+            .unwrap_or(false);
+        return (vol.boot.total_clusters().max(1), dirty, vol.bytes_per_cluster());
+    }
+    match crate::disk::Disk::open_ro(path) {
+        Ok(d) => ((d.size / 4096).max(1), false, 4096),
+        Err(_) => (1, false, 4096),
+    }
 }
 
 fn discover_ntfs_candidates() -> Result<Vec<PathBuf>> {
@@ -776,18 +1157,31 @@ fn discover_ntfs_candidates() -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{ClusterState, NullSink};
+    use crate::events::NullSink;
+
+    fn test_app(cols: usize, rows: usize, clusters: u64) -> AppState {
+        let mut app = AppState::new(
+            vec![PathBuf::from("/dev/sdb")],
+            ClusterGrid::new(clusters, cols, rows),
+            false,
+            4096,
+        );
+        app.output = PathBuf::from("/tmp/out");
+        app.ticker = "idle".into();
+        app
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("chkntfs_tui_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
 
     #[test]
     fn ui_sink_paints_grid() {
-        let grid = Arc::new(Mutex::new(ClusterGrid::new(1000, 20, 5)));
-        let ticker = Arc::new(Mutex::new(String::new()));
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let sink = UiSink {
-            grid: Arc::clone(&grid),
-            ticker: Arc::clone(&ticker),
-            log: Arc::clone(&log),
-        };
+        let live = Live::from_parts(&ClusterGrid::new(1000, 20, 5), "", &[], None);
+        let sink = live.sink(512, 512, false, None);
         sink.emit(ProgressEvent::PhaseStart { name: "boot" });
         sink.emit(ProgressEvent::ClusterRange {
             start: 0,
@@ -799,33 +1193,133 @@ mod tests {
             offset: 0,
             len: 512,
         });
-        let g = grid.lock().unwrap();
+        let g = live.grid.lock().unwrap();
         assert!(g.cells().iter().any(|c| *c == CellState::Reading || *c == CellState::Writing));
         let _ = NullSink; // keep import warm in test profile
     }
 
     #[test]
+    fn image_mode_settles_reading_and_keeps_bad() {
+        // 100 clusters of 4096 B in a 10x1 grid: 10 clusters per cell.
+        let live = Live::from_parts(&ClusterGrid::new(100, 10, 1), "", &[], Some(409_600));
+        let sink = live.sink(4096, 512, true, Some(409_600));
+        // Sector units: 8 sectors per cluster. First cell, then second cell.
+        sink.emit(ProgressEvent::ClusterRange {
+            start: 0,
+            count: 8,
+            state: ClusterState::Reading,
+        });
+        sink.emit(ProgressEvent::ClusterRange {
+            start: 80, // cluster 10 → cell 1
+            count: 8,
+            state: ClusterState::Reading,
+        });
+        sink.emit(ProgressEvent::Bad {
+            offset: 10 * 4096,
+            len: 4096,
+        });
+        sink.emit(ProgressEvent::Stats {
+            label: "image_copied",
+            value: 4096,
+        });
+        {
+            let g = live.grid.lock().unwrap();
+            assert_eq!(g.cells()[0], CellState::Allocated, "previous read settled");
+            assert_eq!(g.cells()[1], CellState::Bad);
+        }
+        assert!(live.ticker.lock().unwrap().contains("imaging 4.0K / 400K"));
+        sink.finish();
+        let g = live.grid.lock().unwrap();
+        assert!(!g.cells().contains(&CellState::Reading));
+    }
+
+    #[test]
+    fn scan_sink_feeds_eta() {
+        let live = Live::from_parts(&ClusterGrid::new(1000, 10, 1), "", &[], Some(4_096_000));
+        let sink = live.sink(4096, 4096, false, Some(4_096_000));
+        sink.emit(ProgressEvent::ClusterRange {
+            start: 0,
+            count: 100,
+            state: ClusterState::Reading,
+        });
+        let e = live.eta.lock().unwrap();
+        // First sample only anchors the clock.
+        assert_eq!(e.eta_secs(), None);
+    }
+
+    #[test]
+    fn map_overlay_paints_bad_and_finished() {
+        use crate::recover::image::MapFile;
+        // 100 clusters × 4096 B, 10 cells of 10 clusters each.
+        let mut grid = ClusterGrid::new(100, 10, 1);
+        let mut map = MapFile::new(100 * 4096, 512);
+        map.set(0, 20 * 4096, Status::Finished);
+        map.set(50 * 4096, 4096, Status::Bad);
+        apply_map_overlay(&mut grid, &map, 4096);
+        let c = grid.cells();
+        assert_eq!(c[0], CellState::Allocated);
+        assert_eq!(c[1], CellState::Allocated);
+        assert_eq!(c[2], CellState::Free);
+        assert_eq!(c[5], CellState::Bad);
+    }
+
+    #[test]
+    fn overlay_reloads_from_disk_map() {
+        use crate::recover::image::MapFile;
+        let d = scratch("overlay");
+        let mut map = MapFile::new(100 * 4096, 512);
+        map.set(0, 100 * 4096, Status::Finished);
+        map.set(90 * 4096, 4096, Status::Bad);
+        map.save(&d.join(MAP_FILE)).unwrap();
+
+        let mut app = test_app(10, 1, 100);
+        app.output = d.clone();
+        reload_overlay(&mut app);
+        assert_eq!(app.grid.cells()[0], CellState::Allocated);
+        assert_eq!(app.grid.cells()[9], CellState::Bad);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recover_source_prefers_existing_image() {
+        let d = scratch("source");
+        let mut app = test_app(10, 1, 100);
+        assert_eq!(app.recover_source(), PathBuf::from("/dev/sdb"));
+        assert!(!app.using_image());
+        let img = d.join(IMAGE_FILE);
+        app.image_path = Some(img.clone());
+        assert_eq!(app.recover_source(), PathBuf::from("/dev/sdb")); // not created yet
+        std::fs::write(&img, b"x").unwrap();
+        assert_eq!(app.recover_source(), img);
+        assert!(app.using_image());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tree_detail_toggles_with_enter() {
+        let mut app = test_app(10, 1, 100);
+        app.tree = vec![TreeEntry {
+            path: "a.txt".into(),
+            status: None,
+            size: 3,
+            on_disk: true,
+            mft_record: None,
+            sha256: None,
+            unreadable: 0,
+            reason: None,
+        }];
+        app.tree_view = true;
+        toggle_tree_detail(&mut app);
+        assert!(app.tree_detail.as_deref().unwrap().contains("a.txt"));
+        toggle_tree_detail(&mut app);
+        assert!(app.tree_detail.is_none());
+        close_tree_view(&mut app);
+        assert!(!app.tree_view);
+    }
+
+    #[test]
     fn snapshot_stable_shape() {
-        let app = AppState {
-            drives: vec![PathBuf::from("/dev/sdb")],
-            drive_idx: 0,
-            grid: ClusterGrid::new(500, 40, 8),
-            toggles: Toggles::default(),
-            output: PathBuf::from("./out"),
-            ticker: "idle".into(),
-            busy: false,
-            dirty: false,
-            log: vec![],
-            log_expanded: false,
-            fix_pending_confirm: false,
-            pending_fix_plan: None,
-            stop: Arc::new(AtomicBool::new(false)),
-            paused: false,
-            last_manifest: None,
-            manifest_view: false,
-            manifest_lines: Vec::new(),
-            manifest_scroll: 0,
-        };
+        let app = test_app(40, 8, 500);
         let snap = views::snapshot_80x24(&app);
         assert!(snap.lines().count() >= 8);
         assert!(snap.contains("[C]heck"));
@@ -838,36 +1332,22 @@ mod tests {
         assert!(t.frag);
         assert!(t.hints);
         assert!(!t.partial);
+        assert!(!t.hash);
+        assert!(!t.dry_run);
     }
 
     #[test]
     fn recover_options_map_toggles_per_mode() {
-        let app = AppState {
-            drives: vec![PathBuf::from("/dev/sdb")],
-            drive_idx: 0,
-            grid: ClusterGrid::new(100, 10, 4),
-            toggles: Toggles {
-                rescue: true,
-                deep: false,
-                frag: true,
-                hints: true,
-                partial: true,
-                budget: 4096,
-            },
-            output: PathBuf::from("/tmp/out"),
-            ticker: String::new(),
-            busy: false,
-            dirty: false,
-            log: vec![],
-            log_expanded: false,
-            fix_pending_confirm: false,
-            pending_fix_plan: None,
-            stop: Arc::new(AtomicBool::new(false)),
-            paused: false,
-            last_manifest: None,
-            manifest_view: false,
-            manifest_lines: Vec::new(),
-            manifest_scroll: 0,
+        let mut app = test_app(10, 4, 100);
+        app.toggles = Toggles {
+            rescue: true,
+            deep: false,
+            frag: true,
+            hints: true,
+            partial: true,
+            hash: true,
+            dry_run: true,
+            budget: 4096,
         };
 
         let d = recover_options_from_toggles(&app, RecoverMode::Deleted);
@@ -875,6 +1355,8 @@ mod tests {
         assert!(d.deleted_partial);
         assert!(d.deleted_hints);
         assert!(d.rescue);
+        assert!(d.hash);
+        assert!(d.dry_run);
         assert!(!d.carve);
         assert!(!d.mft_carve);
         assert_eq!(d.output, PathBuf::from("/tmp/out"));
@@ -891,6 +1373,12 @@ mod tests {
         assert!(m.rescue);
         assert!(!m.deleted);
         assert!(!m.carve);
+
+        app.toggles.hash = false;
+        app.toggles.dry_run = false;
+        let off = recover_options_from_toggles(&app, RecoverMode::Deleted);
+        assert!(!off.hash);
+        assert!(!off.dry_run);
     }
 
     #[test]

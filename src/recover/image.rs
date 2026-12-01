@@ -113,7 +113,6 @@ impl MapFile {
         }
     }
 
-    #[cfg(test)]
     pub fn ranges(&self) -> &[MapRange] {
         &self.ranges
     }
