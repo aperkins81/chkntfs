@@ -13,6 +13,7 @@
 | v0.12.0 | dying-drive rescue: `chkntfs image` + mapfile, adaptive I/O, resumable recover sessions, TUI image/ETA/tree | DONE |
 | v0.12.1 | patch: image-resume map/dest size validation, adaptive I/O wired into `image` (timeout/skip CLI flags), recover/mft-carve stop + TUI session resume; non-tui zero-warning fix; man page image synopsis | DONE |
 | v0.13.0 | one-command auto rescue: `chkntfs rescue` (probe → image → recover) + `recover --auto-fallback` | DONE |
+| v0.14.0 | hibernation/Fast Startup detection + dirty-clear refusal; `fix --deep --rescan-bad` for stale `$BadClus` | DONE |
 
 ---
 
