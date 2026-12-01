@@ -1855,4 +1855,59 @@ mod tests {
         assert_eq!(fs::read_to_string(&manifest_path).unwrap().lines().count(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn auto_fallback_carves_after_mft_carve_phase() {
+        // v0.13 --auto-fallback on a volume with no locatable $MFT: the
+        // discovery failure falls back into this module's tree pass and
+        // the expanded contiguous signature carve must run AFTER it (one
+        // manifest, tree entries first, no carve-first ordering).
+        use crate::events::RecordingSink;
+        use crate::recover::extract::run_recover_disk_with;
+
+        let dir = std::env::temp_dir().join(format!(
+            "chkntfs_mftcarve_auto_order_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // e2e_image has no boot sector and no self-validating $MFT, so both
+        // the boot-based open and bootless discovery fail — the exact
+        // condition that routes an auto-fallback run into mft-carve.
+        let src = dir.join("src.img");
+        fs::write(&src, e2e_image()).unwrap();
+        let out = dir.join("out");
+        let opts = RecoverOptions {
+            output: out.clone(),
+            rescue: false,
+            hash: false,
+            include: None,
+            max_size: None,
+            deleted: false,
+            deleted_partial: false,
+            carve: false,
+            fragmented: false,
+            fragmented_budget: None,
+            deleted_hints: false,
+            mft_carve: false,
+            auto_fallback: true,
+            dry_run: false,
+            adaptive: Default::default(),
+            resume: true,
+            force_restart: false,
+        };
+
+        let sink = RecordingSink::new();
+        let stats = run_recover_disk_with(&src, &opts, &sink).unwrap();
+
+        // The auto-expanded carve ran after the mft-carve tree pass.
+        let phases = sink.phase_names();
+        assert_eq!(phases, vec!["mft-carve", "carve"], "phases: {phases:?}");
+        assert_eq!(stats.mft_carved, 3);
+        // Tree entries were written by the mft-carve pass itself.
+        let manifest = fs::read_to_string(out.join("recover-manifest.jsonl")).unwrap();
+        assert!(manifest.contains("\"mft-carved\""));
+        assert!(out.join("carved").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
