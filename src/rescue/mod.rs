@@ -8,7 +8,7 @@ use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::disk::Disk;
 use crate::recover::image::{MapFile, Status};
@@ -382,34 +382,6 @@ fn print_summary(s: &RescueSummary) {
     } else if s.image_bad > 0 {
         println!("  probe bad bytes: {}", s.image_bad);
     }
-}
-
-/// Image-phase helper used by resume tests / future TUI wiring: run imaging
-/// with an explicit class. Kept public so callers do not re-implement tunables.
-#[allow(dead_code)] // exercised via library callers / upcoming TUI auto-rescue
-pub fn run_image_phase(
-    device: &Path,
-    output: &Path,
-    class: DriveClass,
-) -> Result<crate::recover::image::ImageStats> {
-    if matches!(class, DriveClass::Stable) {
-        return Err(anyhow!("Stable class skips imaging"));
-    }
-    fs::create_dir_all(output)?;
-    let adaptive = if class == DriveClass::Dying {
-        dying_adaptive()
-    } else {
-        degraded_adaptive()
-    };
-    let opts = ImageOptions {
-        source: device.to_path_buf(),
-        dest: output.join(IMAGE_FILE),
-        map: output.join(MAP_FILE),
-        sector_size: 512,
-        block_size: 65_536,
-        adaptive,
-    };
-    run_image(&opts)
 }
 
 #[cfg(test)]

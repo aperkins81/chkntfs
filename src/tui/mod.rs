@@ -406,7 +406,7 @@ fn trim_log(log: &mut Vec<String>) {
 /// Entry point for `chkntfs tui`.
 pub fn run(devices: Vec<PathBuf>) -> Result<()> {
     let drives = if devices.is_empty() {
-        discover_ntfs_candidates()?
+        crate::rescue::discover_ntfs_candidates()?
     } else {
         devices
     };
@@ -1224,23 +1224,6 @@ fn probe_geometry(path: &Path) -> (u64, bool, u64, bool) {
         Ok(d) => ((d.size / 4096).max(1), false, 4096, false),
         Err(_) => (1, false, 4096, false),
     }
-}
-
-fn discover_ntfs_candidates() -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir("/dev")? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        // Prefer partitions (sdXN / nvmeXnYpY), skip whole disks when a partition exists.
-        let looks = (s.starts_with("sd") && s.chars().any(|c| c.is_ascii_digit()))
-            || (s.starts_with("nvme") && s.contains('p'));
-        if looks {
-            out.push(entry.path());
-        }
-    }
-    out.sort();
-    Ok(out)
 }
 
 #[cfg(test)]
