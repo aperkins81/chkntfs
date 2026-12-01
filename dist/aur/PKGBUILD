@@ -13,6 +13,7 @@ license=('MIT')
 depends=('gcc-libs')
 optdepends=(
   'ntfs-3g: mount/probe the volume after repair; userspace NTFS utilities'
+  'smartmontools: optional SMART health in info/check/rescue'
 )
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")

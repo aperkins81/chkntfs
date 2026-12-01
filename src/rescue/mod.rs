@@ -184,6 +184,16 @@ pub fn run_rescue(device: Option<PathBuf>, output: PathBuf) -> Result<RescueSumm
 pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
     fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
 
+    let health_start = crate::health::probe(device);
+    if let Some(ref h) = health_start {
+        println!(
+            "health: start overall={} reallocated={:?} pending={:?}",
+            h.overall.as_str(),
+            h.reallocated,
+            h.pending
+        );
+    }
+
     // Session / recover options are anchored on the live device; imaging may
     // later switch the recover *source* to disk.img.
     let mut opts = recover_opts(output.clone(), true, AdaptiveOptions::default());
@@ -328,6 +338,28 @@ pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
         },
     };
     print_summary(&summary);
+    if let Some(h_end) = crate::health::probe(device) {
+        match &health_start {
+            Some(h0) if h0.overall != h_end.overall
+                || h0.reallocated != h_end.reallocated
+                || h0.pending != h_end.pending =>
+            {
+                println!(
+                    "health: end overall={} reallocated={:?} pending={:?} (changed since start)",
+                    h_end.overall.as_str(),
+                    h_end.reallocated,
+                    h_end.pending
+                );
+            }
+            Some(_) => println!("health: end unchanged"),
+            None => println!(
+                "health: end overall={} reallocated={:?} pending={:?}",
+                h_end.overall.as_str(),
+                h_end.reallocated,
+                h_end.pending
+            ),
+        }
+    }
     Ok(summary)
 }
 
