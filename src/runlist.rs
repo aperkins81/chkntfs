@@ -89,7 +89,15 @@ pub fn decode(data: &[u8]) -> Result<Vec<Run>> {
             lcn: run_lcn,
             length,
         });
-        vcn += length;
+        // Guard against VCN accumulation overflow (hostile lengths).
+        vcn = match vcn.checked_add(length) {
+            Some(v) => v,
+            None => {
+                return Err(NtfsError::Parse(format!(
+                    "runlist VCN overflow at byte {pos}"
+                )))
+            }
+        };
     }
 
     Ok(runs)
@@ -284,5 +292,16 @@ mod tests {
     fn rejects_bad_header() {
         assert!(decode(&[0x01]).is_err()); // len_size = 0
         assert!(decode(&[0xF2, 0, 0]).is_err()); // len_size = 2 ok? off=15 > 8
+    }
+
+    // Regression (fuzz): repeated maximal lengths must overflow-check, not
+    // panic on `vcn += length`.
+    #[test]
+    fn decode_rejects_vcn_accumulation_overflow() {
+        // run 1: len 8 bytes = u64::MAX @ lcn 0; run 2: any length.
+        let data = [
+            0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x11, 1, 0x00,
+        ];
+        assert!(decode(&data).is_err());
     }
 }

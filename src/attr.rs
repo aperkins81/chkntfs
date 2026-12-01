@@ -155,6 +155,13 @@ impl<'a> Attribute<'a> {
             }
             AttrData::Resident(&raw[start..end])
         } else {
+            // Non-resident header is 0x40 bytes; the record must contain it
+            // (a `len`-only check is not enough when len < 0x40).
+            if offset + 0x40 > raw.len() {
+                return Err(NtfsError::Parse(format!(
+                    "non-resident attribute at {offset:#x} header truncated"
+                )));
+            }
             let runlist_ofs = le(offset + 32, 2) as usize;
             let compression_unit = le(offset + 34, 2) as u16;
             let allocated = le(offset + 40, 8);
@@ -208,5 +215,33 @@ impl<'a> Attribute<'a> {
 
     pub fn type_name(&self) -> &'static str {
         types::name(self.type_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mft::MftRecord;
+
+    // Regression (fuzz): a non-resident attribute header whose 16-byte
+    // length ends exactly at the record end used to read past the slice
+    // when decoding the 0x40-byte non-resident fields.
+    #[test]
+    fn nonresident_header_truncated_at_record_end() {
+        let mut raw = vec![0u8; 512];
+        raw[0..4].copy_from_slice(b"FILE");
+        raw[4..6].copy_from_slice(&48u16.to_le_bytes());
+        raw[6..8].copy_from_slice(&2u16.to_le_bytes());
+        raw[20..22].copy_from_slice(&56u16.to_le_bytes());
+        raw[48..50].copy_from_slice(&1u16.to_le_bytes()); // USN
+        raw[510..512].copy_from_slice(&1u16.to_le_bytes()); // sector tail = USN
+        // Non-resident attribute at 496: only 16 bytes remain, so the
+        // 0x40-byte header cannot fit. Must be an error, not a panic.
+        raw[20..22].copy_from_slice(&496u16.to_le_bytes()); // first attr = 496
+        raw[496..500].copy_from_slice(&0x80u32.to_le_bytes()); // $DATA
+        raw[500..504].copy_from_slice(&16u32.to_le_bytes()); // len = 16
+        raw[504] = 1; // non-resident
+        let rec = MftRecord::parse(raw, 512, 0).unwrap();
+        let mut it = rec.attributes();
+        assert!(it.next().unwrap().is_err());
     }
 }
