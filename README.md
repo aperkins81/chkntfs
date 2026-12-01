@@ -43,6 +43,9 @@ Commands:
 - `$STANDARD_INFORMATION` presence and timestamp sanity
 - View indexes: `$Secure` `$SDH`/`$SII` (with security-id cross-checks),
   `$ObjId` `$O`, `$Quota` `$Q`, `$Reparse` `$R` per-index collation
+- `$Secure:$SDS` descriptor stream: entry hash/offset/second-copy validation,
+  orphan descriptors, `$SII` ↔ `$SDS` data agreement
+- `$Quota $Q` usage vs. per-owner byte totals recomputed from the MFT walk
 - USN change journal reporting; extended attribute (`$EA`) chain validation
 - Compressed file data: compression units are actually decompressed and
   verified (libntfs-3g `ntfs_decompress` port)
@@ -75,6 +78,8 @@ rather than mounting with `force`.
 | `$ATTRIBUTE_LIST` spill | when the base MFT record has no room, move `$INDEX_ALLOCATION` / `$I30` into an extension record and insert `$ATTRIBUTE_LIST` so INDEX_ROOT growth and conversion can proceed |
 | view-index prune | `--deep`: drop dangling/mismatched `$Reparse`/`$ObjId`/`$Secure` view-index entries; attribute side wins on mismatch |
 | `$UsnJrnl` reset | `--deep`: truncate/reset corrupt `$UsnJrnl:$J` header region (not content replay) |
+| `$SDS` rebuild | `--deep`: rewrite `$Secure:$SDS` sorted by security hash with valid offsets (ntfs-3g `secure.c` 16-byte alignment + 256 KiB double-copy rules), heal hash-mangled entries, drop orphan descriptors, and resync `$SII`/`$SDH` (resident roots or index-block trees); files whose descriptor was lost are re-pointed to an equivalent/inherited descriptor via their `$STANDARD_INFORMATION` security_id |
+| quota reaccount | `--deep`: recompute `$Quota $Q` `bytes_used` per owner from the MFT walk and prune dangling `$O` owner-id↔SID map entries |
 | `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
 | link counts | MFT record link count repaired to match `$FILE_NAME` count |
 | `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
@@ -162,8 +167,10 @@ cargo test
 ## Out of scope (for now)
 
 - Full `$LogFile` redo/undo transaction replay (reset ≠ replay).
-- EFS decryption; inventing `$SDS` descriptors; quota usage accounting;
-  USN journal content rewrite (structural reset/prune only).
+- EFS decryption; USN journal content rewrite (structural reset/prune only).
+- Inventing `$SDS` descriptor *content* — the v0.9.0 rebuild re-points files
+  with lost descriptors to equivalent/inherited descriptors and never
+  fabricates ACLs.
 - Writing anything to the source volume during recovery.
 
 ## Packaging (AUR)

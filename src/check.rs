@@ -1121,10 +1121,14 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
     }
 
     // Collect per-record facts for cross-checks: SI security_id, object ids,
-    // reparse tags.
+    // reparse tags. Since v0.9.0 also per-owner quota usage (owner_id from
+    // $STANDARD_INFORMATION at +48, summed $DATA sizes attributed to the
+    // owning base record — the walk input for $Q reaccounting).
     let mut sec_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut object_ids: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
     let mut reparse_tags: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut owner_of: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut data_sizes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     for n in 0..total {
         let rec = match vol.read_record(n) {
             Ok(r) => r,
@@ -1133,23 +1137,62 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         if !rec.is_in_use() {
             continue;
         }
+        let base = if rec.base_record_number() != 0 && rec.base_record_number() < total {
+            rec.base_record_number()
+        } else {
+            n
+        };
         for attr in rec.attributes() {
             let Ok(a) = attr else { continue };
-            if a.non_resident {
-                continue;
-            }
-            let Ok(d) = rec.resident_data(&a) else { continue };
             match a.type_id {
-                types::STANDARD_INFORMATION if d.len() >= 56 => {
-                    sec_ids.insert(u32::from_le_bytes(d[52..56].try_into().unwrap()));
+                types::STANDARD_INFORMATION => {
+                    if a.non_resident {
+                        continue;
+                    }
+                    let Ok(d) = rec.resident_data(&a) else { continue };
+                    if d.len() >= 56 {
+                        sec_ids.insert(u32::from_le_bytes(d[52..56].try_into().unwrap()));
+                    }
+                    // owner_id only lives in the base record's SI.
+                    if d.len() >= 52 && n == base {
+                        owner_of.insert(n, u32::from_le_bytes(d[48..52].try_into().unwrap()));
+                    }
                 }
-                types::OBJECT_ID if d.len() >= 16 => {
-                    object_ids.insert(n, d[..16].to_vec());
+                types::OBJECT_ID => {
+                    if a.non_resident {
+                        continue;
+                    }
+                    let Ok(d) = rec.resident_data(&a) else { continue };
+                    if d.len() >= 16 {
+                        object_ids.insert(n, d[..16].to_vec());
+                    }
                 }
-                types::REPARSE_POINT if d.len() >= 4 => {
-                    reparse_tags.insert(n, u32::from_le_bytes(d[..4].try_into().unwrap()));
+                types::REPARSE_POINT => {
+                    if a.non_resident {
+                        continue;
+                    }
+                    let Ok(d) = rec.resident_data(&a) else { continue };
+                    if d.len() >= 4 {
+                        reparse_tags.insert(n, u32::from_le_bytes(d[..4].try_into().unwrap()));
+                    }
+                }
+                types::DATA => {
+                    let size = match &a.data {
+                        AttrData::Resident(d) => d.len() as u64,
+                        AttrData::NonResident { size, .. } => *size,
+                    };
+                    *data_sizes.entry(base).or_insert(0) += size;
                 }
                 _ => {}
+            }
+        }
+    }
+    let mut owner_usage: std::collections::HashMap<u32, u64> =
+        std::collections::HashMap::new();
+    for (rec, size) in &data_sizes {
+        if let Some(&owner) = owner_of.get(rec) {
+            if owner != 0 {
+                *owner_usage.entry(owner).or_insert(0) += size;
             }
         }
     }
@@ -1212,6 +1255,9 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                 format!("all {} file security_ids resolve in $SII", sec_ids.len()),
             );
         }
+        // v0.9.0: $SDS stream scan — entry hash/offset/second-copy
+        // consistency vs $SII, orphan descriptors.
+        check_secure_sds(vol, rep, &records, &sec_ids)?;
     }
 
     // $Extend children: walk their named indexes and cross-check.
@@ -1227,10 +1273,13 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         }
         let indexes: &[(&str, u32)] = match name.as_str() {
             "$ObjId" => &[("$O", 19u32)],
-            "$Quota" => &[("$Q", 16u32), ("$O", 16u32)], // owner_id + SID index
+            // $Q keys are owner ids (COLLATION_NTOFS_ULONG); $O keys are
+            // SIDs (COLLATION_NTOFS_SID = 17, per layout.h).
+            "$Quota" => &[("$Q", 16u32), ("$O", 17u32)],
             "$Reparse" => &[("$R", 19u32)],
             _ => continue,
         };
+        let mut q_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for &(idx_name, rule) in indexes {
             let mut findings = Vec::new();
             let entries =
@@ -1304,8 +1353,52 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                             }
                         }
                     }
-                    ("$Quota", _) => {
-                        // Structural walk only — usage accounting is out of scope.
+                    ("$Quota", "$Q") => {
+                        // v0.9.0 usage accounting: bytes_used must match the
+                        // per-owner byte totals recomputed from the MFT walk.
+                        let owner = match crate::sds::quota_owner_id(&e.key) {
+                            Some(o) => o,
+                            None => continue,
+                        };
+                        q_ids.insert(owner);
+                        if owner == 0 || owner == crate::sds::QUOTA_DEFAULTS_ID {
+                            continue; // invalid + defaults entries carry settings
+                        }
+                        let Some(claimed) = crate::sds::quota_bytes_used(&e.key, &e.data)
+                        else {
+                            continue; // not a reaccountable version-2 entry
+                        };
+                        let actual = owner_usage.get(&owner).copied().unwrap_or(0);
+                        if claimed != actual {
+                            if bad < 8 {
+                                rep.push(
+                                    Severity::Error,
+                                    "quota.usage-mismatch",
+                                    format!(
+                                        "$Quota $Q owner {owner}: bytes_used {claimed} != actual usage {actual} (from the MFT walk)"
+                                    ),
+                                );
+                            }
+                            bad += 1;
+                        }
+                    }
+                    ("$Quota", "$O") => {
+                        // Dangling SID ↔ owner_id map entry: the owner_id
+                        // resolves to no $Q entry.
+                        if let Some(owner) = crate::sds::quota_o_owner(&e.key, &e.data) {
+                            if owner != 0 && !q_ids.contains(&owner) {
+                                if bad < 8 {
+                                    rep.push(
+                                        Severity::Warn,
+                                        "quota.dangling-o",
+                                        format!(
+                                            "$Quota $O entry maps a SID to owner {owner}, which has no $Q entry"
+                                        ),
+                                    );
+                                }
+                                bad += 1;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1465,6 +1558,105 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         rep.push(Severity::Ok, "ea.consistent", "extended attribute records consistent");
     }
 
+    Ok(())
+}
+
+/// v0.9.0: `$SDS` deep checks — scan the descriptor stream for structural
+/// damage (hash / offset / length / second copy), flag orphan descriptors,
+/// and cross-check every `$SII` entry's data against the stream
+/// (`fix --deep` sds-rebuild repairs all of these).
+fn check_secure_sds(
+    vol: &NtfsVolume,
+    rep: &mut CheckReport,
+    records: &[crate::mft::MftRecord],
+    sec_ids: &std::collections::HashSet<u32>,
+) -> Result<()> {
+    // $SDS is the named $DATA stream of $Secure.
+    let Some(sds_attr) = records.iter().find_map(|r| {
+        r.find_attrs(types::DATA)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name == "$SDS"))
+    }) else {
+        return Ok(()); // no $SDS stream: nothing to check
+    };
+    let stream = match vol.read_attr_data_all(&sds_attr) {
+        Ok(s) => s,
+        Err(e) => {
+            rep.push(
+                Severity::Error,
+                "secure.sds-unreadable",
+                format!("$SDS stream unreadable: {e}"),
+            );
+            return Ok(());
+        }
+    };
+    if stream.is_empty() {
+        rep.push(Severity::Info, "secure.sds-empty", "$SDS stream is empty");
+        return Ok(());
+    }
+    let scan = crate::sds::scan_sds_stream(&stream);
+    for problem in &scan.problems {
+        let code = match problem {
+            crate::sds::SdsProblem::HashMismatch { .. } => "secure.sds-hash",
+            crate::sds::SdsProblem::OffsetFieldBad { .. } => "secure.sds-offset",
+            crate::sds::SdsProblem::LengthBad { .. } => "secure.sds-length",
+            crate::sds::SdsProblem::CopyMismatch { .. } => "secure.sds-copy",
+            crate::sds::SdsProblem::DescriptorUnusable { .. } => "secure.sds-unusable",
+        };
+        rep.push(Severity::Error, code, problem.describe());
+    }
+    if scan.problems.is_empty() {
+        rep.push(
+            Severity::Ok,
+            "secure.sds-consistent",
+            format!(
+                "$SDS: {} descriptor(s), hashes, offsets and second copies valid",
+                scan.entries.len()
+            ),
+        );
+    }
+    // Orphan descriptors: referenced by no file. Windows never deletes
+    // $Secure entries, so this is a warning — but sds-rebuild drops them.
+    let orphans: Vec<u32> = scan
+        .entries
+        .iter()
+        .map(|(_, e)| e.security_id)
+        .filter(|id| !sec_ids.contains(id))
+        .collect();
+    if !orphans.is_empty() {
+        rep.push(
+            Severity::Warn,
+            "secure.sds-orphan",
+            format!(
+                "{} $SDS descriptor(s) referenced by no file (ids {:?})",
+                orphans.len(),
+                &orphans[..orphans.len().min(8)]
+            ),
+        );
+    }
+    // $SII data cross-check: every entry's offset/length/hash must land on
+    // exactly the matching descriptor in $SDS.
+    let mut findings = Vec::new();
+    let sii = crate::viewindex::walk_named_index(vol, records, "$SII", 16, &mut findings)?;
+    let summaries: Vec<crate::sds::SiiSummary> = sii
+        .iter()
+        .filter_map(|e| crate::sds::parse_sii_entry(&e.key, &e.data))
+        .collect();
+    let mismatches = crate::sds::crosscheck_sii(&summaries, &scan);
+    let mut m = 0usize;
+    for msg in mismatches {
+        if m < 8 {
+            rep.push(Severity::Error, "secure.sii-mismatch", msg);
+        }
+        m += 1;
+    }
+    if m > 8 {
+        rep.push(
+            Severity::Error,
+            "secure.sii-mismatch",
+            format!("...and {} more $SII ↔ $SDS data mismatches", m - 8),
+        );
+    }
     Ok(())
 }
 

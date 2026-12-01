@@ -15,6 +15,7 @@ mod mft;
 mod mst;
 mod recover;
 mod runlist;
+mod sds;
 mod stdinfo;
 mod upcase;
 mod viewindex;

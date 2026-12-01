@@ -3,9 +3,10 @@
 Updated after M4 phases A–C, recover R1–R3, enhancements E1–E3,
 v0.2.0 recursive index parent splits / INDEX_ROOT conversion / $I30 grow,
 v0.3.0 MFT-based deleted-file recovery (`recover --deleted`),
-v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion, and
-v0.5.0 recover `--carve` + `--deleted-hints`, and
-v0.6.0 deep view-index prune + `$UsnJrnl` structural reset.
+v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion,
+v0.5.0 recover `--carve` + `--deleted-hints`,
+v0.6.0 deep view-index prune + `$UsnJrnl` structural reset, and
+v0.9.0 `$SDS` rebuild / `$SII`+`$SDH` resync + quota reaccounting.
 
 ## Spec sources used
 
@@ -38,8 +39,8 @@ v0.6.0 deep view-index prune + `$UsnJrnl` structural reset.
 | 18 | Per-directory `$I30` bitmap | COVERED (check + alloc + grow) |
 | 19 | Hard-link counts | COVERED |
 | 20 | Named `$DATA` vs `$AttrDef` | PARTIAL — AttrDef checked; ADS recovered |
-| 21 | `$Secure/$SDS` repair | PARTIAL (v0.6) — orphan `$SII`/`$SDH` prune; no SDS rebuild |
-| 22 | `$UsnJrnl` / quota / `$Reparse` index | COVERED (v0.6) — view walk + `$Quota $O`; prune dangling/mismatch; `usn-reset` (not replay/accounting) |
+| 21 | `$Secure/$SDS` repair | COVERED (v0.9.0) — orphan `$SII`/`$SDH` prune (v0.6) + full `$SDS` rebuild: stream rewritten sorted by security hash with ntfs-3g `secure.c` alignment/double-copy rules, hash-mangled entries healed, orphan descriptors dropped, `$SII`/`$SDH` resynced, files with lost descriptors re-pointed to equivalent/inherited ones (descriptor *content* invention stays out of scope) |
+| 22 | `$UsnJrnl` / quota / `$Reparse` index | COVERED (v0.6 + v0.9.0) — view walk + prune; `usn-reset` (not content replay); v0.9.0 adds `$Q` usage reaccounting (bytes_used recomputed from the MFT walk) and dangling `$O` owner-id↔SID prune |
 | 23 | `$BadClus` sparse `$Bad` | COVERED |
 | 24 | Windows-illegal names (`windows_names`) | COVERED (E1 warn) |
 | 25 | Index leaf / parent split + root conversion | COVERED (v0.2.0) |
@@ -61,8 +62,8 @@ v0.6.0 deep view-index prune + `$UsnJrnl` structural reset.
 
 ## Remaining gaps (intentional)
 
-- Full `$LogFile` transaction replay, EFS decrypt
-- Deep `$SDS` rebuild / quota usage accounting / USN content replay
+- Full `$LogFile` transaction replay, EFS decrypt, USN content replay,
+  `$SDS` descriptor-content invention
 
 ## Validation
 

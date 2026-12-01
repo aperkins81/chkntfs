@@ -26,7 +26,7 @@ bitmap/runlist, mountability; corruption risk if wrong.
 
 **(d) Deps**: ATTRIBUTE_LIST spill (spec-gaps #8) covered in v0.4.0.
 
-## 2. Windows-only: USN repair, quota repair, full $LogFile replay, EFS decrypt
+## 2. Windows-only: USN content replay, full $LogFile replay, EFS decrypt
 
 **(a) Status / touchpoints**
 - **$LogFile**: parse/report `logfile.rs` (`inspect`); `check.rs` `check_logfile`;
@@ -34,14 +34,23 @@ bitmap/runlist, mountability; corruption risk if wrong.
   explicitly OUT OF SCOPE (spec-gaps #11).
 - **USN (v0.6)**: `plan_usn_reset` truncates corrupt `$UsnJrnl:$J` first region
   behind `--deep` (not content replay).
-- **Quota (v0.6)**: check walks `$Q` and `$O`; no usage-accounting repair.
+- **Quota (v0.9.0)**: check walks `$Q`/`$O` and compares `bytes_used` against
+  per-owner byte totals recomputed from the MFT walk (`quota.usage-mismatch`);
+  `fix.rs` `deep_quota_reaccount` rewrites `$Q` `bytes_used` and prunes
+  dangling `$O` owner-id↔SID entries.
 - **View indexes (v0.6)**: `deep_view_indexes` prunes dangling/mismatched
   `$Reparse`/`$ObjId`/`$Secure` entries (attribute authoritative).
+- **$SDS (v0.9.0)**: `src/sds.rs` + `fix.rs` `deep_sds_rebuild` rewrite the
+  descriptor stream (ntfs-3g `secure.c` 16-byte entry alignment, 256 KiB
+  double-copy rules), resync `$SII`/`$SDH` (resident roots or index-block
+  trees), heal hash-mangled entries, drop orphan descriptors, and re-point
+  files whose descriptor was lost to equivalent/inherited descriptors
+  (SI security_id). Descriptor *content* invention remains out of scope.
 - **EFS**: recover skips via `RecoverStatus::Encrypted` (still OOS).
-- **$SDS**: orphan index prune only; no descriptor synthesis (#21 PARTIAL).
 
-**(b) Done means**: structural USN reset + view-index prune (covered);
-true $LogFile redo/undo replay and EFS decrypt remain future/non-goals.
+**(b) Done means**: structural USN reset, view-index prune, full `$SDS`
+rebuild/resync, quota reaccounting (covered); true $LogFile redo/undo
+replay and EFS decrypt remain future/non-goals.
 
 **(c) Difficulty/risk**: **Very high** (replay, EFS crypto/keys); structural
 USN/view prune **medium**. Reset≠replay; do not conflate.
@@ -138,6 +147,7 @@ within #5's RO guarantee.
 #1 index parent splits ──DONE──► $I30 bitmap grow / alloc (v0.2.0)
 #1 ATTRIBUTE_LIST spill ──DONE──► extension records (v0.4.0)
 #2 LogFile replay ──≠── reset (plan_reset_logfile)
+#2 $SDS rebuild + quota reaccount ──DONE──► sds.rs / deep_sds_rebuild / deep_quota_reaccount (v0.9.0)
 #2 EFS ──touches──► recover encrypted skip path
 #3 R4 carve ──DONE──► recover --carve (v0.5.0) + --fragmented reassembly (v0.8.0)
 #4 MFT undelete ──DONE──► recover --deleted / --deleted-partial (v0.3.0)

@@ -2522,11 +2522,64 @@ pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
     deep_boot_checksum(vol, plan)?;
     deep_view_indexes(vol, plan, &scan)?;
     plan_usn_reset(vol, plan)?;
+    // v0.9.0: $SDS rebuild + $SII/$SDH resync and quota reaccount. Both
+    // re-derive their world view from a full MFT walk, so they refuse to run
+    // while the walk reports hard errors a rebuild cannot trust — the same
+    // discipline as the dirty-flag clear.
+    let rebuild_gate = {
+        let report = run_check(vol)?;
+        let blockers = rebuild_gate_blockers(&report);
+        if blockers.is_empty() {
+            true
+        } else {
+            println!(
+                "note: $SDS rebuild and quota reaccount skipped: the volume walk reports hard errors"
+            );
+            for b in blockers.iter().take(8) {
+                println!("  [{}] {}", b.code, b.message);
+            }
+            false
+        }
+    };
+    deep_sds_rebuild(vol, plan, &scan, rebuild_gate)?;
+    deep_quota_reaccount(vol, plan, rebuild_gate)?;
     // found.000 may have modified $MFT's $BITMAP inside record 0, which is
     // mirrored: re-run the mirror planner (it overlays planned writes and
     // stays quiet when already in sync).
     plan_sync_mftmirr(vol, plan)?;
     Ok(())
+}
+
+/// Error-severity findings the v0.9.0 rebuilders tolerate: either this
+/// feature repairs them itself (secure.*, quota.*), or they are orthogonal
+/// to the MFT walk the rebuilds re-derive from (volume state, boot, journal,
+/// view-index ordering the rebuild replaces wholesale). Everything else —
+/// mft.*, index.*, cluster.*, filename.*, attrdef violations, … — makes the
+/// walk untrustworthy and blocks the rebuild.
+pub fn rebuild_gate_blockers(report: &CheckReport) -> Vec<&crate::check::Finding> {
+    const TOLERATED: &[&str] = &[
+        "volume.",
+        "secure.",
+        "quota.",
+        "logfile.",
+        "boot.",
+        "mftmirr.",
+        "usn.",
+        "ea.",
+        "upcase.",
+        "reparse.",
+        "objid.",
+        "viewindex.",
+        "compress.",
+        "attrdef.unreadable",
+    ];
+    report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.severity == Severity::Error && !TOLERATED.iter().any(|p| f.code.starts_with(p))
+        })
+        .collect()
 }
 
 /// Remove dangling / mismatched `$Reparse $R` and `$ObjId $O` view-index
@@ -2890,12 +2943,11 @@ fn filter_view_root_entries(
     let hdr = &root_data[16..];
     let entries_offset = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
     let index_length = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-    let allocated = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
     let flags = u16::from_le_bytes(hdr[12..14].try_into().unwrap());
     // INDEX_HEADER placeholder; fill lengths later.
-    out.extend_from_slice(&entries_offset.to_le_bytes());
+    out.extend_from_slice(&(entries_offset as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&allocated.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // allocated, normalised below
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&[0u8; 2]);
     // Pad to entries_offset from INDEX_HEADER start (16).
@@ -2942,10 +2994,1072 @@ fn filter_view_root_entries(
     }
     let new_index_length = (out.len() - 16) as u32;
     out[20..24].copy_from_slice(&new_index_length.to_le_bytes());
-    if new_index_length > allocated {
-        out[24..28].copy_from_slice(&new_index_length.to_le_bytes());
-    }
+    // ntfs-3g keeps allocated_size == index_length for resident roots and
+    // requires the attribute content to cover allocated_size + 16 — keep
+    // both invariants so a shrunk root stays mountable.
+    out[24..28].copy_from_slice(&new_index_length.to_le_bytes());
     Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.0 — $SDS rebuild, $SII/$SDH resync, quota reaccount (E4)
+// ---------------------------------------------------------------------------
+
+/// Locate a metadata file by its `$FILE_NAME` and gather its base record
+/// plus any extension records (fixups applied, fresh reads).
+fn find_metafile(
+    vol: &NtfsVolume,
+    name: &str,
+) -> Result<Option<(u64, Vec<crate::mft::MftRecord>)>> {
+    let total = vol.mft_record_count();
+    for n in 0..total.min(4096) {
+        let Ok(rec) = vol.read_record(n) else { continue };
+        if !rec.is_in_use() {
+            continue;
+        }
+        let mut is_it = false;
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.type_id == types::FILE_NAME && !a.non_resident {
+                if let Ok(d) = rec.resident_data(&a) {
+                    if let Ok(f) = crate::filename::FileNameAttr::parse(d) {
+                        is_it = f.name == name;
+                    }
+                }
+                break;
+            }
+        }
+        if is_it {
+            let mut records = vec![rec];
+            for num in crate::index::file_record_numbers(vol, &records[0]) {
+                if num != n && num < total {
+                    if let Ok(r) = vol.read_record(num) {
+                        records.push(r);
+                    }
+                }
+            }
+            return Ok(Some((n, records)));
+        }
+    }
+    Ok(None)
+}
+
+/// Iterate the non-end entries of a view-index region: yields
+/// (offset, length, key_len, flags). `buf` is either INDEX_ROOT content
+/// (`is_block == false`, INDEX_HEADER at +16) or a fixup-applied INDX block
+/// (INDEX_HEADER at +24).
+fn view_region_positions(buf: &[u8], is_block: bool) -> Vec<(usize, usize, usize, u16)> {
+    let mut out = Vec::new();
+    let hdr = if is_block { 24usize } else { 16usize };
+    let base = hdr;
+    let Some(eo) = buf.get(hdr..hdr + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    else {
+        return out;
+    };
+    let Some(il) = buf
+        .get(hdr + 4..hdr + 8)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    else {
+        return out;
+    };
+    let mut pos = base + eo as usize;
+    let end = (base + il as usize).min(buf.len());
+    while pos + 16 <= end {
+        let len = u16::from_le_bytes(buf[pos + 8..pos + 10].try_into().unwrap()) as usize;
+        let key_len = u16::from_le_bytes(buf[pos + 10..pos + 12].try_into().unwrap()) as usize;
+        let flags = u16::from_le_bytes(buf[pos + 12..pos + 14].try_into().unwrap());
+        if len < 16 || pos + len > end {
+            break;
+        }
+        out.push((pos, len, key_len, flags));
+        if flags & crate::index::IE_END != 0 {
+            break;
+        }
+        pos += len;
+    }
+    out
+}
+
+/// Rebuild `$SDS` and resync `$SII`/`$SDH` (v0.9.0 repair class):
+///
+/// - collect live SecIds from every in-use file's `$STANDARD_INFORMATION`
+///   during the MFT walk (`scan`);
+/// - rewrite `$SDS` sorted by security hash with valid offsets, honouring
+///   the 16-byte entry alignment and the 256 KiB second-copy rules of
+///   ntfs-3g `secure.c`;
+/// - drop orphan descriptors, heal hash-mangled entries, and re-point files
+///   whose descriptor was lost to the inherited (byte-identical, deduplicated)
+///   descriptor of their parent chain;
+/// - rebuild `$SII` (id→offset) and `$SDH` (hash→id), resident or via the
+///   existing index-block machinery for large indexes.
+///
+/// Refused (with a note, no writes) when the rebuild gate found hard walk
+/// errors, when the new stream does not fit the existing allocation, or when
+/// any index component cannot be rebuilt — the plan is staged and committed
+/// only when everything is plannable.
+fn deep_sds_rebuild(
+    vol: &NtfsVolume,
+    plan: &mut FixPlan,
+    scan: &VolumeScan,
+    gate_ok: bool,
+) -> Result<()> {
+    if !gate_ok {
+        return Ok(()); // note already printed by the gate
+    }
+    let Some((secure_num, records)) = find_metafile(vol, "$Secure")? else {
+        return Ok(());
+    };
+
+    // --- Live security ids + per-file SI content locations from the walk.
+    // Parent claims come from scan.children (first claim wins).
+    let mut parent_of: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for (parent, children) in &scan.children {
+        let parent_key = scan.base_of.get(parent).copied().unwrap_or(*parent);
+        for c in children {
+            parent_of.entry(c.record).or_insert(parent_key);
+        }
+    }
+    let mut sec_id_of: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut files_by_id: std::collections::HashMap<u32, Vec<crate::sds::FileSec>> =
+        std::collections::HashMap::new();
+    let mut si_at: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut live_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (&base, &(_, _, in_use)) in &scan.records {
+        if !in_use {
+            continue;
+        }
+        let Ok(rec) = vol.read_record(base) else { continue };
+        let Some(si) = crate::stdinfo::si_attribute(&rec) else { continue };
+        let Ok(si_raw) = rec.resident_data(&si) else { continue };
+        if si_raw.len() < 56 {
+            continue;
+        }
+        let sec_id = u32::from_le_bytes(si_raw[52..56].try_into().unwrap());
+        sec_id_of.insert(base, sec_id);
+        let content_ofs =
+            u16::from_le_bytes(rec.raw[si.offset + 20..si.offset + 22].try_into().unwrap()) as usize;
+        si_at.insert(
+            base,
+            vol.record_offset(base)? + (si.offset + content_ofs) as u64,
+        );
+        if sec_id != 0 {
+            live_ids.insert(sec_id);
+            files_by_id.entry(sec_id).or_default().push(crate::sds::FileSec {
+                record: base,
+                parent: parent_of.get(&base).copied().unwrap_or(0),
+            });
+        }
+    }
+
+    // --- Read + scan the $SDS stream.
+    let Some(sds_attr) = records.iter().find_map(|r| {
+        r.find_attrs(types::DATA)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name == "$SDS"))
+    }) else {
+        return Ok(());
+    };
+    let (sds_allocated, sds_size) = match &sds_attr.data {
+        crate::attr::AttrData::NonResident { allocated, size, .. } => (*allocated, *size),
+        _ => {
+            println!("note: $SDS rebuild skipped (stream is resident)");
+            return Ok(());
+        }
+    };
+    if sds_size > crate::sds::MAX_REBUILD_STREAM {
+        println!("note: $SDS rebuild skipped (stream larger than the rebuild cap)");
+        return Ok(());
+    }
+    let old_stream = vol.read_attr_data_all(&sds_attr)?;
+    let scan_sds = crate::sds::scan_sds_stream(&old_stream);
+    let (mut kept, orphans, lost) = crate::sds::select_live_descriptors(&scan_sds, &live_ids);
+
+    // --- Is a rebuild warranted at all?
+    let sii_want: std::collections::HashSet<Vec<u8>> = kept
+        .iter()
+        .map(|e| e.security_id.to_le_bytes().to_vec())
+        .collect();
+    let sdh_want: std::collections::HashSet<Vec<u8>> = kept
+        .iter()
+        .map(|e| {
+            let mut k = e.hash.to_le_bytes().to_vec();
+            k.extend_from_slice(&e.security_id.to_le_bytes());
+            k
+        })
+        .collect();
+    let mut sii_desync = false;
+    let mut sdh_desync = false;
+    for (idx_name, rule, want) in [
+        ("$SII", 16u32, sii_want),
+        ("$SDH", 18u32, sdh_want),
+    ] {
+        let mut findings = Vec::new();
+        let entries = crate::viewindex::walk_named_index(vol, &records, idx_name, rule, &mut findings)?;
+        let have: std::collections::HashSet<Vec<u8>> = entries
+            .iter()
+            .filter(|e| e.key.len() >= 4)
+            .map(|e| {
+                let mut k = e.key.clone();
+                k.truncate(if rule == 18 { 8 } else { 4 });
+                k
+            })
+            .collect();
+        let desync = have != want || !findings.is_empty();
+        if idx_name == "$SII" {
+            sii_desync = desync;
+        } else {
+            sdh_desync = desync;
+        }
+    }
+    if scan_sds.problems.is_empty()
+        && orphans.is_empty()
+        && lost.is_empty()
+        && !sii_desync
+        && !sdh_desync
+    {
+        return Ok(()); // $Secure is already consistent
+    }
+
+    // --- Resolve lost descriptors (re-points planned, not yet committed).
+    let resolution = crate::sds::resolve_lost_ids(
+        &lost,
+        &files_by_id,
+        &mut kept,
+        &sec_id_of,
+        &parent_of,
+    );
+    for note in &resolution.notes {
+        println!("note: {note}");
+    }
+
+    // --- Layout + fit check (never grow or remap the allocation).
+    kept.sort_by_key(|e| (e.hash, e.security_id));
+    let layout = match crate::sds::plan_sds_layout(&kept) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("note: $SDS rebuild declined ({e})");
+            return Ok(());
+        }
+    };
+    if layout.stream_len > sds_allocated {
+        println!(
+            "note: $SDS rebuild declined (rebuilt stream {} bytes exceeds the {}-byte allocation)",
+            layout.stream_len, sds_allocated
+        );
+        return Ok(());
+    }
+    let new_stream = crate::sds::render_sds_stream(&layout);
+
+    // --- Stage all writes; commit only when everything plans cleanly.
+    let mut writes: Vec<PlannedWrite> = Vec::new();
+    let mut rec_patches: std::collections::HashMap<u64, Vec<u8>> =
+        std::collections::HashMap::new();
+
+    // $SDS stream: chunked 64 KiB writes through the attribute's own runlist.
+    let chunk = 64 * 1024u64;
+    let mut at = 0u64;
+    while at < layout.stream_len {
+        let n = chunk.min(layout.stream_len - at);
+        let disk = match crate::alloc::attr_byte_disk_offset(vol, &sds_attr, at) {
+            Ok(d) => d,
+            Err(_) => {
+                if new_stream[at as usize..(at + n) as usize].iter().all(|&b| b == 0) {
+                    at += n;
+                    continue; // sparse hole stays zeros
+                }
+                println!("note: $SDS rebuild declined (stream falls in a sparse region)");
+                return Ok(());
+            }
+        };
+        let mut old = vec![0u8; n as usize];
+        if vol.disk.read_exact_at(&mut old, disk).is_err() {
+            println!("note: $SDS rebuild declined (stream region unreadable)");
+            return Ok(());
+        }
+        writes.push(PlannedWrite {
+            offset: disk,
+            old,
+            new: new_stream[at as usize..(at + n) as usize].to_vec(),
+            live_source: None,
+        });
+        at += n;
+    }
+
+    // $SDS attribute data/initialized size fields (same record patches).
+    if layout.stream_len != sds_size {
+        let sds_rec = sds_attr.record.number;
+        if let std::collections::hash_map::Entry::Vacant(slot) = rec_patches.entry(sds_rec) {
+            let raw = match vol.read_record(sds_rec) {
+                Ok(r) => r.raw,
+                Err(_) => {
+                    println!("note: $SDS rebuild declined ($Secure record unreadable)");
+                    return Ok(());
+                }
+            };
+            slot.insert(raw);
+        }
+        let raw = rec_patches.get_mut(&sds_rec).unwrap();
+        let o = sds_attr.offset;
+        raw[o + 0x30..o + 0x38].copy_from_slice(&layout.stream_len.to_le_bytes());
+        raw[o + 0x38..o + 0x40].copy_from_slice(&layout.stream_len.to_le_bytes());
+    }
+
+    // $SII/$SDH rebuild from the placed entries.
+    let sii_entries: Vec<Vec<u8>> = {
+        let mut v: Vec<(u32, Vec<u8>)> = layout
+            .placed
+            .iter()
+            .map(|p| {
+                (
+                    p.entry.security_id,
+                    crate::sds::build_sii_entry(
+                        p.entry.security_id,
+                        p.entry.hash,
+                        p.offset,
+                        p.entry.length(),
+                    ),
+                )
+            })
+            .collect();
+        v.sort_by_key(|(id, _)| *id);
+        v.into_iter().map(|(_, e)| e).collect()
+    };
+    let sdh_entries: Vec<Vec<u8>> = layout
+        .placed
+        .iter()
+        .map(|p| {
+            crate::sds::build_sdh_entry(p.entry.hash, p.entry.security_id, p.offset, p.entry.length())
+        })
+        .collect();
+    for (idx_name, entries, entry_len) in [
+        ("$SII", &sii_entries, 40usize),
+        ("$SDH", &sdh_entries, 48usize),
+    ] {
+        let root_attr = match records.iter().find_map(|r| {
+            r.find_attrs(types::INDEX_ROOT)
+                .ok()
+                .and_then(|v| v.into_iter().find(|a| a.name == idx_name))
+        }) {
+            Some(a) => a,
+            None => {
+                println!("note: $SDS rebuild declined (${idx_name} INDEX_ROOT missing)");
+                return Ok(());
+            }
+        };
+        let root_data = match root_attr.record.resident_data(&root_attr) {
+            Ok(d) => d,
+            Err(_) => {
+                println!("note: $SDS rebuild declined (${idx_name} INDEX_ROOT not resident)");
+                return Ok(());
+            }
+        };
+        if root_data.len() < 32 {
+            println!("note: $SDS rebuild declined (${idx_name} INDEX_ROOT too short)");
+            return Ok(());
+        }
+        let entries_offset = u32::from_le_bytes(root_data[16..20].try_into().unwrap());
+        let allocated = u32::from_le_bytes(root_data[24..28].try_into().unwrap());
+        let large = u16::from_le_bytes(root_data[28..30].try_into().unwrap())
+            & crate::index::IH_LARGE as u16
+            != 0;
+        let block_size = u32::from_le_bytes(root_data[8..12].try_into().unwrap()) as usize;
+        let sector = vol.boot.bytes_per_sector;
+
+        if !large {
+            let new_root = crate::sds::build_view_root_content(
+                &root_data[..16],
+                entries_offset,
+                allocated,
+                entries,
+                None,
+            );
+            let rec_num = root_attr.record.number;
+            if let std::collections::hash_map::Entry::Vacant(slot) = rec_patches.entry(rec_num)
+            {
+                let raw = match vol.read_record(rec_num) {
+                    Ok(r) => r.raw,
+                    Err(_) => {
+                        println!("note: $SDS rebuild declined ($Secure record unreadable)");
+                        return Ok(());
+                    }
+                };
+                slot.insert(raw);
+            }
+            let raw = rec_patches.get_mut(&rec_num).unwrap();
+            if crate::attrlist::grow_resident_attr_content(raw, root_attr.offset, &new_root)
+                .is_err()
+            {
+                println!(
+                    "note: $SDS rebuild declined (${idx_name} INDEX_ROOT does not fit its record)"
+                );
+                return Ok(());
+            }
+            continue;
+        }
+
+        // LARGE index: rebuild leaves over the existing allocation and move
+        // the separators up into the root (found.000-style index machinery).
+        let alloc_attr = match records.iter().find_map(|r| {
+            r.find_attrs(types::INDEX_ALLOCATION)
+                .ok()
+                .and_then(|v| v.into_iter().find(|a| a.name == idx_name))
+        }) {
+            Some(a) => a,
+            None => {
+                println!(
+                    "note: $SDS rebuild declined (${idx_name} marked large but has no allocation)"
+                );
+                return Ok(());
+            }
+        };
+        let bitmap_attr = records.iter().find_map(|r| {
+            r.find_attrs(types::BITMAP)
+                .ok()
+                .and_then(|v| v.into_iter().find(|a| a.name == idx_name))
+        });
+        let tree = match crate::sds::plan_view_tree(entries, entry_len, block_size, sector) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("note: $SDS rebuild declined (${idx_name} tree: {e})");
+                return Ok(());
+            }
+        };
+        let crate::attr::AttrData::NonResident { runlist, .. } = &alloc_attr.data else {
+            println!("note: $SDS rebuild declined (${idx_name} allocation is resident)");
+            return Ok(());
+        };
+        let clusters = crate::alloc::clusters_per_index_block(vol, block_size);
+        let total_vcns = crate::runlist::total_vcn_length(runlist) / clusters.max(1);
+        if tree.leaves.len() as u64 > total_vcns {
+            println!(
+                "note: $SDS rebuild declined (${idx_name} needs {} index blocks, allocation holds {total_vcns})",
+                tree.leaves.len()
+            );
+            return Ok(());
+        }
+        for (i, leaf) in tree.leaves.iter().enumerate() {
+            let block = match crate::sds::build_view_indx_block(
+                i as u64,
+                block_size,
+                sector,
+                leaf,
+                None,
+                1,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    println!("note: $SDS rebuild declined (${idx_name} block {i}: {e})");
+                    return Ok(());
+                }
+            };
+            let disk = match crate::alloc::index_block_disk_offset(vol, &alloc_attr, i as u64, block_size)
+            {
+                Ok(d) => d,
+                Err(_) => {
+                    println!("note: $SDS rebuild declined (${idx_name} block {i} not in allocation)");
+                    return Ok(());
+                }
+            };
+            let mut old = vec![0u8; block_size];
+            if vol.disk.read_exact_at(&mut old, disk).is_err() {
+                println!("note: $SDS rebuild declined (${idx_name} block {i} unreadable)");
+                return Ok(());
+            }
+            writes.push(PlannedWrite {
+                offset: disk,
+                old,
+                new: block,
+                live_source: None,
+            });
+        }
+        // Root becomes the internal node over the leaves.
+        let new_root = crate::sds::build_view_root_content(
+            &root_data[..16],
+            entries_offset,
+            allocated,
+            &tree.root_entries,
+            Some(tree.end_child_vcn),
+        );
+        let rec_num = root_attr.record.number;
+        if let std::collections::hash_map::Entry::Vacant(slot) = rec_patches.entry(rec_num) {
+            let raw = match vol.read_record(rec_num) {
+                Ok(r) => r.raw,
+                Err(_) => {
+                    println!("note: $SDS rebuild declined ($Secure record unreadable)");
+                    return Ok(());
+                }
+            };
+            slot.insert(raw);
+        }
+        let raw = rec_patches.get_mut(&rec_num).unwrap();
+        if crate::attrlist::grow_resident_attr_content(raw, root_attr.offset, &new_root).is_err() {
+            println!("note: $SDS rebuild declined (${idx_name} root does not fit its record)");
+            return Ok(());
+        }
+        // Index bitmap: bits for the leaves we use, cleared beyond.
+        if let Some(bm) = bitmap_attr {
+            let bm_content = vol.read_attr_data_all(&bm)?;
+            if (tree.leaves.len() as u64) > bm_content.len() as u64 * 8 {
+                println!("note: $SDS rebuild declined (${idx_name} bitmap too small)");
+                return Ok(());
+            }
+            let mut new_bm = bm_content.clone();
+            for byte_i in 0..new_bm.len() {
+                let mut b = new_bm[byte_i];
+                for bit in 0..8u64 {
+                    let vcn = byte_i as u64 * 8 + bit;
+                    if vcn < tree.leaves.len() as u64 {
+                        b |= 1 << bit;
+                    } else {
+                        b &= !(1 << bit);
+                    }
+                }
+                new_bm[byte_i] = b;
+            }
+            if new_bm != bm_content {
+                match &bm.data {
+                    crate::attr::AttrData::Resident(_) => {
+                        let rec_num = bm.record.number;
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            rec_patches.entry(rec_num)
+                        {
+                            let raw = match vol.read_record(rec_num) {
+                                Ok(r) => r.raw,
+                                Err(_) => {
+                                    println!("note: $SDS rebuild declined (bitmap record unreadable)");
+                                    return Ok(());
+                                }
+                            };
+                            slot.insert(raw);
+                        }
+                        let raw = rec_patches.get_mut(&rec_num).unwrap();
+                        if crate::attrlist::grow_resident_attr_content(raw, bm.offset, &new_bm)
+                            .is_err()
+                        {
+                            println!("note: $SDS rebuild declined (${idx_name} bitmap patch)");
+                            return Ok(());
+                        }
+                    }
+                    crate::attr::AttrData::NonResident { .. } => {
+                        let mut at = 0u64;
+                        while at < new_bm.len() as u64 {
+                            let n = chunk.min(new_bm.len() as u64 - at);
+                            let disk =
+                                match crate::alloc::attr_byte_disk_offset(vol, &bm, at) {
+                                    Ok(d) => d,
+                                    Err(_) => {
+                                        println!(
+                                            "note: $SDS rebuild declined (${idx_name} bitmap sparse)"
+                                        );
+                                        return Ok(());
+                                    }
+                                };
+                            let mut old = vec![0u8; n as usize];
+                            let _ = vol.disk.read_exact_at(&mut old, disk);
+                            writes.push(PlannedWrite {
+                                offset: disk,
+                                old,
+                                new: new_bm[at as usize..(at + n) as usize].to_vec(),
+                                live_source: None,
+                            });
+                            at += n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Commit: record writes (USA-transformed) first, then stream/blocks.
+    for (rec_num, mut raw) in rec_patches {
+        if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
+            println!("note: $SDS rebuild declined (record {rec_num} USA)");
+            return Ok(());
+        }
+        let off = vol.record_offset(rec_num)?;
+        let mut old = vec![0u8; raw.len()];
+        if vol.disk.read_exact_at(&mut old, off).is_err() {
+            println!("note: $SDS rebuild declined (record {rec_num} unreadable)");
+            return Ok(());
+        }
+        writes.push(PlannedWrite {
+            offset: off,
+            old,
+            new: raw,
+            live_source: None,
+        });
+    }
+    let orphan_note = if orphans.is_empty() {
+        String::new()
+    } else {
+        format!(", {} orphan descriptor(s) dropped", orphans.len())
+    };
+    plan.actions.push(FixAction {
+        code: "sds-rebuild".into(),
+        description: format!(
+            "rebuild $SDS (record {secure_num}): {} live descriptor(s){}, stream {sds_size} -> {} bytes, $SII/$SDH resynced",
+            kept.len(),
+            orphan_note,
+            layout.stream_len
+        ),
+        writes,
+    });
+
+    // --- Re-point files whose descriptor was lost (4-byte SI security_id writes).
+    if !resolution.repoints.is_empty() {
+        let mut rp_writes = Vec::new();
+        for (record, new_id) in &resolution.repoints {
+            let Some(&si_off) = si_at.get(record) else { continue };
+            let Some(&old_id) = sec_id_of.get(record) else { continue };
+            rp_writes.push(PlannedWrite {
+                offset: si_off + 52,
+                old: old_id.to_le_bytes().to_vec(),
+                new: new_id.to_le_bytes().to_vec(),
+                live_source: None,
+            });
+        }
+        if !rp_writes.is_empty() {
+            plan.actions.push(FixAction {
+                code: "sds-repoint".into(),
+                description: format!(
+                    "re-point {} file(s) whose security descriptor was lost to inherited descriptor(s)",
+                    rp_writes.len()
+                ),
+                writes: rp_writes,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Recompute per-owner quota usage from a full MFT walk: owner_id comes from
+/// each base record's `$STANDARD_INFORMATION` (+48), usage is the sum of all
+/// `$DATA` stream sizes (resident + non-resident) attributed to the owning
+/// base record.
+fn collect_owner_usage(vol: &NtfsVolume) -> Result<std::collections::HashMap<u32, u64>> {
+    let total = vol.mft_record_count();
+    let mut owner_of: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut data_sizes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for n in 0..total {
+        let Ok(rec) = vol.read_record(n) else { continue };
+        if !rec.is_in_use() {
+            continue;
+        }
+        let base = if rec.base_record_number() != 0 && rec.base_record_number() < total {
+            rec.base_record_number()
+        } else {
+            n
+        };
+        for attr in rec.attributes().flatten() {
+            match attr.type_id {
+                types::STANDARD_INFORMATION if !attr.non_resident => {
+                    if let Ok(d) = rec.resident_data(&attr) {
+                        if d.len() >= 52 && n == base {
+                            owner_of.insert(n, u32::from_le_bytes(d[48..52].try_into().unwrap()));
+                        }
+                    }
+                }
+                types::DATA => {
+                    let size = match &attr.data {
+                        crate::attr::AttrData::Resident(d) => d.len() as u64,
+                        crate::attr::AttrData::NonResident { size, .. } => *size,
+                    };
+                    *data_sizes.entry(base).or_insert(0) += size;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut usage: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    for (rec, size) in data_sizes {
+        if let Some(&owner) = owner_of.get(&rec) {
+            if owner != 0 {
+                *usage.entry(owner).or_insert(0) += size;
+            }
+        }
+    }
+    Ok(usage)
+}
+
+/// Quota reaccount (v0.9.0 repair class): rewrite every `$Quota $Q` entry's
+/// `bytes_used` from the actual per-owner byte totals of the MFT walk, and
+/// prune dangling `$O` owner-id ↔ SID map entries (v0.6 view-index prune
+/// style). Refused when the rebuild gate found hard walk errors.
+fn deep_quota_reaccount(vol: &NtfsVolume, plan: &mut FixPlan, gate_ok: bool) -> Result<()> {
+    if !gate_ok {
+        return Ok(()); // note already printed by the gate
+    }
+    let Some((quota_num, records)) = find_metafile(vol, "$Quota")? else {
+        return Ok(());
+    };
+    let usage = collect_owner_usage(vol)?;
+
+    // --- $Q rewrite.
+    let mut q_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let root_attr = records.iter().find_map(|r| {
+        r.find_attrs(types::INDEX_ROOT)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name == "$Q"))
+    });
+    let Some(root_attr) = root_attr else { return Ok(()) };
+    let root_data = match root_attr.record.resident_data(&root_attr) {
+        Ok(d) => d,
+        Err(_) => return Ok(()),
+    };
+    if root_data.len() >= 32 {
+        let large = u16::from_le_bytes(root_data[28..30].try_into().unwrap())
+            & crate::index::IH_LARGE as u16
+            != 0;
+        let block_size = u32::from_le_bytes(root_data[8..12].try_into().unwrap()) as usize;
+        let mut q_writes: Vec<PlannedWrite> = Vec::new();
+        let mut rec_patches: std::collections::HashMap<u64, Vec<u8>> =
+            std::collections::HashMap::new();
+        let mut changed_count = 0usize;
+
+        if !large {
+            // Resident $Q: patch bytes_used in place inside the root content.
+            let mut new_root = root_data.to_vec();
+            for (pos, len, _, _) in view_region_positions(root_data, false) {
+                let entry = &root_data[pos..pos + len];
+                let Some(owner) = crate::sds::quota_owner_id(&entry[16..]) else {
+                    continue;
+                };
+                q_ids.insert(owner);
+                let actual = usage.get(&owner).copied().unwrap_or(0);
+                if let Some(patched) = crate::sds::patch_quota_entry(entry, actual) {
+                    if patched != entry {
+                        new_root[pos..pos + len].copy_from_slice(&patched);
+                        changed_count += 1;
+                    }
+                }
+            }
+            if changed_count > 0 {
+                let rec_num = root_attr.record.number;
+                let raw = match vol.read_record(rec_num) {
+                    Ok(r) => r.raw,
+                    Err(_) => return Ok(()),
+                };
+                rec_patches.insert(rec_num, raw);
+                let raw = rec_patches.get_mut(&rec_num).unwrap();
+                if crate::attrlist::grow_resident_attr_content(raw, root_attr.offset, &new_root)
+                    .is_ok()
+                {
+                    let _ = changed_count;
+                } else {
+                    println!("note: quota reaccount declined ($Q root does not fit)");
+                    return Ok(());
+                }
+            }
+        } else {
+            // LARGE $Q: patch root NODE entries in place and leaf entries in
+            // their blocks (same machinery as the v0.6 view-index prune).
+            let mut new_root = root_data.to_vec();
+            for (pos, len, _, _) in view_region_positions(root_data, false) {
+                let entry = &root_data[pos..pos + len];
+                let Some(owner) = crate::sds::quota_owner_id(&entry[16..]) else {
+                    continue;
+                };
+                q_ids.insert(owner);
+                let actual = usage.get(&owner).copied().unwrap_or(0);
+                if let Some(patched) = crate::sds::patch_quota_entry(entry, actual) {
+                    if patched != entry {
+                        new_root[pos..pos + len].copy_from_slice(&patched);
+                        changed_count += 1;
+                    }
+                }
+            }
+            if changed_count > 0 {
+                let rec_num = root_attr.record.number;
+                let raw = match vol.read_record(rec_num) {
+                    Ok(r) => r.raw,
+                    Err(_) => return Ok(()),
+                };
+                rec_patches.insert(rec_num, raw);
+                let raw = rec_patches.get_mut(&rec_num).unwrap();
+                if crate::attrlist::grow_resident_attr_content(raw, root_attr.offset, &new_root)
+                    .is_err()
+                {
+                    println!("note: quota reaccount declined ($Q root does not fit)");
+                    return Ok(());
+                }
+            }
+            let Some(alloc) = records.iter().find_map(|r| {
+                r.find_attrs(types::INDEX_ALLOCATION)
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|a| a.name == "$Q"))
+            }) else {
+                println!("note: quota reaccount declined ($Q marked large, no allocation)");
+                return Ok(());
+            };
+            // Collect child VCNs (node entries + root end marker).
+            let mut queue: Vec<u64> = Vec::new();
+            for (pos, len, _, flags) in view_region_positions(root_data, false) {
+                if flags & crate::index::IE_NODE != 0 {
+                    if let Some(v) = root_data.get(pos + len - 8..pos + len) {
+                        queue.push(u64::from_le_bytes(v.try_into().unwrap()));
+                    }
+                }
+            }
+            let mut visited = std::collections::HashSet::new();
+            while let Some(vcn) = queue.pop() {
+                if !visited.insert(vcn) {
+                    continue;
+                }
+                let Ok((view, disk_off)) =
+                    crate::index::read_index_block(vol, &alloc, vcn, block_size)
+                else {
+                    continue;
+                };
+                let mut view = view;
+                if crate::mst::apply_usa_fixups(&mut view, vol.boot.bytes_per_sector, "quota-leaf")
+                    .is_err()
+                {
+                    continue;
+                }
+                let mut changed = false;
+                for (pos, len, _, _) in view_region_positions(&view, true) {
+                    let entry = &view[pos..pos + len];
+                    let Some(owner) = crate::sds::quota_owner_id(&entry[16..]) else {
+                        continue;
+                    };
+                    q_ids.insert(owner);
+                    let actual = usage.get(&owner).copied().unwrap_or(0);
+                    if let Some(patched) = crate::sds::patch_quota_entry(entry, actual) {
+                        if patched != entry {
+                            view[pos..pos + len].copy_from_slice(&patched);
+                            changed = true;
+                            changed_count += 1;
+                        }
+                    }
+                }
+                if changed {
+                    let Some(disk) =
+                        usa_block_for_write(view, block_size, vol.boot.bytes_per_sector)
+                    else {
+                        continue;
+                    };
+                    let mut old = vec![0u8; block_size];
+                    let _ = vol.disk.read_exact_at(&mut old, disk_off);
+                    q_writes.push(PlannedWrite {
+                        offset: disk_off,
+                        old,
+                        new: disk,
+                        live_source: None,
+                    });
+                }
+            }
+        }
+
+        // Commit $Q record patches.
+        for (rec_num, mut raw) in rec_patches {
+            if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
+                println!("note: quota reaccount declined (record {rec_num} USA)");
+                return Ok(());
+            }
+            let off = vol.record_offset(rec_num)?;
+            let mut old = vec![0u8; raw.len()];
+            if vol.disk.read_exact_at(&mut old, off).is_err() {
+                return Ok(());
+            }
+            q_writes.push(PlannedWrite {
+                offset: off,
+                old,
+                new: raw,
+                live_source: None,
+            });
+        }
+        if changed_count > 0 || !q_writes.is_empty() {
+            plan.actions.push(FixAction {
+                code: "quota-reaccount".into(),
+                description: format!(
+                    "recompute $Quota $Q (record {quota_num}): {changed_count} bytes_used field(s) rewritten from actual per-owner usage",
+                ),
+                writes: q_writes,
+            });
+        }
+    }
+
+    // --- $O prune: drop entries whose owner_id resolves to no $Q entry.
+    prune_quota_o(vol, &records, &q_ids, plan)?;
+    Ok(())
+}
+
+/// Prune dangling `$Quota $O` SID ↔ owner-id entries (resident root or LARGE
+/// leaves), v0.6 view-index-prune style: an entry is dangling when its
+/// owner_id has no `$Q` entry.
+fn prune_quota_o(
+    vol: &NtfsVolume,
+    records: &[crate::mft::MftRecord],
+    q_ids: &std::collections::HashSet<u32>,
+    plan: &mut FixPlan,
+) -> Result<()> {
+    let root_attr = match records.iter().find_map(|r| {
+        r.find_attrs(types::INDEX_ROOT)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name == "$O"))
+    }) {
+        Some(a) => a,
+        None => return Ok(()),
+    };
+    let root_data = match root_attr.record.resident_data(&root_attr) {
+        Ok(d) => d,
+        Err(_) => return Ok(()),
+    };
+    if root_data.len() < 32 {
+        return Ok(());
+    }
+    let large = u16::from_le_bytes(root_data[28..30].try_into().unwrap())
+        & crate::index::IH_LARGE as u16
+        != 0;
+    let block_size = u32::from_le_bytes(root_data[8..12].try_into().unwrap()) as usize;
+    let dangling = |entry: &[u8]| -> bool {
+        let key_len = u16::from_le_bytes(entry.get(10..12).unwrap_or(&[0; 2]).try_into().unwrap()) as usize;
+        let Some(key) = entry.get(16..16 + key_len) else { return false };
+        let data_len = u16::from_le_bytes(entry.get(2..4).unwrap_or(&[0; 2]).try_into().unwrap()) as usize;
+        let Some(data) = entry.get(16 + key_len..16 + key_len + data_len) else {
+            return false;
+        };
+        match crate::sds::quota_o_owner(key, data) {
+            Some(owner) => owner != 0 && !q_ids.contains(&owner),
+            None => false,
+        }
+    };
+
+    if !large {
+        // Rebuild the resident root content from the kept entries.
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        let mut dropped = 0usize;
+        for (pos, len, _, flags) in view_region_positions(root_data, false) {
+            if flags & crate::index::IE_END != 0 {
+                break;
+            }
+            let entry = &root_data[pos..pos + len];
+            if dangling(entry) {
+                dropped += 1;
+            } else {
+                kept.push(entry.to_vec());
+            }
+        }
+        if dropped == 0 {
+            return Ok(());
+        }
+        let entries_offset = u32::from_le_bytes(root_data[16..20].try_into().unwrap());
+        let allocated = u32::from_le_bytes(root_data[24..28].try_into().unwrap());
+        let new_root =
+            crate::sds::build_view_root_content(&root_data[..16], entries_offset, allocated, &kept, None);
+        let rec_num = root_attr.record.number;
+        let mut raw = match vol.read_record(rec_num) {
+            Ok(r) => r.raw,
+            Err(_) => return Ok(()),
+        };
+        if crate::attrlist::grow_resident_attr_content(&mut raw, root_attr.offset, &new_root)
+            .is_err()
+        {
+            println!("note: $Quota $O prune declined (root does not fit)");
+            return Ok(());
+        }
+        if crate::index::apply_usa_transform(&mut raw, vol.boot.bytes_per_sector).is_err() {
+            return Ok(());
+        }
+        let off = vol.record_offset(rec_num)?;
+        let mut old = vec![0u8; raw.len()];
+        if vol.disk.read_exact_at(&mut old, off).is_err() {
+            return Ok(());
+        }
+        plan.actions.push(FixAction {
+            code: "quota-o-prune".into(),
+            description: format!("prune {dropped} dangling $Quota $O owner-id map entries"),
+            writes: vec![PlannedWrite {
+                offset: off,
+                old,
+                new: raw,
+                live_source: None,
+            }],
+        });
+        return Ok(());
+    }
+
+    // LARGE $O: remove dangling entries from the leaves.
+    let Some(alloc) = records.iter().find_map(|r| {
+        r.find_attrs(types::INDEX_ALLOCATION)
+            .ok()
+            .and_then(|v| v.into_iter().find(|a| a.name == "$O"))
+    }) else {
+        return Ok(());
+    };
+    let mut queue: Vec<u64> = Vec::new();
+    for (pos, len, _, flags) in view_region_positions(root_data, false) {
+        if flags & crate::index::IE_NODE != 0 {
+            if let Some(v) = root_data.get(pos + len - 8..pos + len) {
+                queue.push(u64::from_le_bytes(v.try_into().unwrap()));
+            }
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut pruned = 0usize;
+    while let Some(vcn) = queue.pop() {
+        if !visited.insert(vcn) {
+            continue;
+        }
+        let Ok((mut view, disk_off)) =
+            crate::index::read_index_block(vol, &alloc, vcn, block_size)
+        else {
+            continue;
+        };
+        if crate::mst::apply_usa_fixups(&mut view, vol.boot.bytes_per_sector, "quota-o")
+            .is_err()
+        {
+            continue;
+        }
+        let mut changed = false;
+        loop {
+            let positions = view_region_positions(&view, true);
+            let mut acted = false;
+            for (pos, len, _, flags) in positions {
+                if flags & crate::index::IE_END != 0 {
+                    continue;
+                }
+                let entry = &view[pos..pos + len];
+                if flags & crate::index::IE_NODE != 0 {
+                    if let Some(v) = view.get(pos + len - 8..pos + len) {
+                        queue.push(u64::from_le_bytes(v.try_into().unwrap()));
+                    }
+                }
+                if dangling(entry)
+                    && crate::index::remove_entry_in_block_view(&mut view, pos, len).is_ok()
+                {
+                    changed = true;
+                    pruned += 1;
+                    acted = true;
+                    break;
+                }
+            }
+            if !acted {
+                break;
+            }
+        }
+        if changed {
+            let Some(disk) = usa_block_for_write(view, block_size, vol.boot.bytes_per_sector)
+            else {
+                continue;
+            };
+            let mut old = vec![0u8; block_size];
+            let _ = vol.disk.read_exact_at(&mut old, disk_off);
+            plan.actions.push(FixAction {
+                code: "quota-o-prune".into(),
+                description: format!(
+                    "prune dangling $Quota $O entries in INDX VCN {vcn} ({pruned} so far)"
+                ),
+                writes: vec![PlannedWrite {
+                    offset: disk_off,
+                    old,
+                    new: disk,
+                    live_source: None,
+                }],
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Truncate/reset `$UsnJrnl:$J` when the journal header is unparseable.
@@ -3536,4 +4650,103 @@ pub fn verify(vol: &NtfsVolume) -> Result<CheckReport> {
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+    use crate::check::{CheckReport, Finding, Severity};
+
+    fn report_with(pairs: &[(Severity, &str)]) -> CheckReport {
+        let mut rep = CheckReport::default();
+        for (sev, code) in pairs {
+            rep.findings.push(Finding {
+                severity: *sev,
+                code: code.to_string(),
+                message: "fixture".into(),
+            });
+            if *sev == Severity::Error {
+                rep.has_errors = true;
+            }
+        }
+        rep
+    }
+
+    /// Hard MFT-walk errors (index damage, crosslinked clusters, missing
+    /// $STANDARD_INFORMATION) must block the $SDS/quota rebuild.
+    #[test]
+    fn gate_blocks_mft_walk_errors() {
+        let rep = report_with(&[
+            (Severity::Error, "index.structure"),
+            (Severity::Warn, "cluster.leaked"),
+        ]);
+        let blockers = rebuild_gate_blockers(&rep);
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].code, "index.structure");
+        let rep = report_with(&[
+            (Severity::Error, "cluster.crosslinked"),
+            (Severity::Error, "stdinfo.missing"),
+        ]);
+        assert_eq!(rebuild_gate_blockers(&rep).len(), 2);
+    }
+
+    /// Everything this feature repairs or tolerates (secure.*/quota.*
+    /// findings, dirty flag, journal, boot, view-index ordering the rebuild
+    /// replaces wholesale) must NOT block the rebuild.
+    #[test]
+    fn gate_tolerates_secure_and_quota_errors() {
+        let rep = report_with(&[
+            (Severity::Error, "volume.dirty"),
+            (Severity::Error, "secure.sds-hash"),
+            (Severity::Error, "secure.missing-id"),
+            (Severity::Error, "secure.sii-mismatch"),
+            (Severity::Error, "quota.usage-mismatch"),
+            (Severity::Error, "viewindex.structure"),
+            (Severity::Error, "logfile.pending"),
+            (Severity::Error, "boot.backup-missing"),
+            (Severity::Error, "compress.bad-unit"),
+        ]);
+        assert!(rebuild_gate_blockers(&rep).is_empty());
+    }
+
+    /// Non-error findings never block, and unknown error codes block by
+    /// default (conservative).
+    #[test]
+    fn gate_ignores_non_errors_and_blocks_unknowns() {
+        let rep = report_with(&[
+            (Severity::Warn, "secure.sds-orphan"),
+            (Severity::Warn, "mftmirr.out-of-sync"),
+        ]);
+        assert!(rebuild_gate_blockers(&rep).is_empty());
+        let rep = report_with(&[(Severity::Error, "mft.fixup-mismatch")]);
+        assert_eq!(rebuild_gate_blockers(&rep).len(), 1);
+    }
+}
+
+/// Regression test (pre-existing bug fixed with v0.9.0): the rebuilt
+/// INDEX_HEADER's entries_offset was extended from a usize, emitting 8 LE
+/// bytes instead of 4 and corrupting every resident view-index root that
+/// deep_view_indexes rewrote. An empty root must filter to itself.
+#[cfg(test)]
+mod filter_root_regression {
+    use super::*;
+    #[test]
+    fn empty_root_filters_to_itself() {
+        let root: Vec<u8> = vec![
+            0x00,0x00,0x00,0x00, 0x13,0x00,0x00,0x00, 0x00,0x10,0x00,0x00, 0x01,0x00,0x00,0x00,
+            0x10,0x00,0x00,0x00, 0x20,0x00,0x00,0x00, 0x20,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x10,0x00, 0x00,0x00, 0x02,0x00, 0x00,0x00,
+        ];
+        let scan = VolumeScan {
+            children: std::collections::HashMap::new(),
+            records: std::collections::HashMap::new(),
+            base_of: std::collections::HashMap::new(),
+        };
+        let out = filter_view_root_entries(&root, "$ObjId", "$O",
+            &std::collections::HashMap::new(), &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(), &scan, 1000);
+        println!("in len {} out len {:?}", root.len(), out.as_ref().map(|v| v.len()));
+        if let Some(o) = &out { println!("out hex {:02x?}", o); }
+        assert_eq!(out.unwrap(), root);
+    }
 }

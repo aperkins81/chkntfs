@@ -450,6 +450,51 @@ else
   pass "usn-corrupt skipped (no \$UsnJrnl on fixture)"
 fi
 
+echo "== scenario E4a: \$SDS hash-mangle -> deep sds-rebuild"
+cp "$FIX/base.img" "$FIX/sdsimg.img"
+if python3 tests/corrupt.py "$FIX/sdsimg.img" sds-hash 2>/dev/null; then
+  out=$($BIN check "$FIX/sdsimg.img" --quiet || true)
+  if echo "$out" | grep -q 'secure.sds-hash'; then pass "SDS hash-mangle detected"; else fail "SDS hash-mangle not detected"; fi
+  fixlog=$($BIN fix "$FIX/sdsimg.img" --deep --yes </dev/null 2>&1 || true)
+  if echo "$fixlog" | grep -q 'sds-rebuild'; then pass "sds-rebuild planned and applied"; else fail "sds-rebuild not exercised"; fi
+  out=$($BIN check "$FIX/sdsimg.img" --quiet || true)
+  if echo "$out" | grep -q 'secure\.'; then fail "SDS damage not repaired"; else pass "SDS rebuilt cleanly"; fi
+  ntfs-3g.probe --readwrite "$FIX/sdsimg.img" >/dev/null 2>&1 || fail "rebuilt volume not mountable"
+  pass "sds-rebuild volume mountable"
+else
+  pass "sds-hash skipped (no $SDS on fixture)"
+fi
+
+echo "== scenario E4b: lost security_id -> inherited re-point"
+cp "$FIX/base.img" "$FIX/sdslost.img"
+if python3 tests/corrupt.py "$FIX/sdslost.img" sds-lost 2>/dev/null; then
+  out=$($BIN check "$FIX/sdslost.img" --quiet || true)
+  if echo "$out" | grep -q 'secure.missing-id'; then pass "lost security_id detected"; else fail "lost security_id not detected"; fi
+  fixlog=$($BIN fix "$FIX/sdslost.img" --deep --yes </dev/null 2>&1 || true)
+  if echo "$fixlog" | grep -q 'sds-repoint'; then pass "sds-repoint exercised"; else fail "sds-repoint not exercised"; fi
+  out=$($BIN check "$FIX/sdslost.img" --quiet || true)
+  if echo "$out" | grep -q 'secure.missing-id'; then fail "lost security_id not repaired"; else pass "file re-pointed to inherited descriptor"; fi
+  ntfs-3g.probe --readwrite "$FIX/sdslost.img" >/dev/null 2>&1 || fail "re-pointed volume not mountable"
+  pass "sds-repoint volume mountable"
+else
+  pass "sds-lost skipped (no security_id on fixture)"
+fi
+
+echo "== scenario E4c: bogus quota usage -> quota-reaccount"
+cp "$FIX/base.img" "$FIX/quota.img"
+if python3 tests/corrupt.py "$FIX/quota.img" quota-usage 2>/dev/null; then
+  out=$($BIN check "$FIX/quota.img" --quiet || true)
+  if echo "$out" | grep -q 'quota.usage-mismatch'; then pass "quota usage mismatch detected"; else fail "quota usage mismatch not detected"; fi
+  fixlog=$($BIN fix "$FIX/quota.img" --deep --yes </dev/null 2>&1 || true)
+  if echo "$fixlog" | grep -q 'quota-reaccount'; then pass "quota-reaccount exercised"; else fail "quota-reaccount not exercised"; fi
+  out=$($BIN check "$FIX/quota.img" --quiet || true)
+  if echo "$out" | grep -q 'quota\.'; then fail "quota usage not repaired"; else pass "quota bytes_used reaccounted"; fi
+  ntfs-3g.probe --readwrite "$FIX/quota.img" >/dev/null 2>&1 || fail "quota volume not mountable"
+  pass "quota-reaccount volume mountable"
+else
+  pass "quota-usage skipped (no $Quota on fixture)"
+fi
+
 echo "== scenario R4: signature carve free-cluster JPEG"
 cp "$FIX/pop.img" "$FIX/carve.img" 2>/dev/null || {
   truncate -s 16M "$FIX/carve.img"
@@ -505,6 +550,6 @@ else
   pass "plant-jpeg-frag skipped (bitmap unreadable)"
 fi
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img" "$FIX/carve.img" "$FIX/carvefrag.img" "$FIX/usn.img"
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img" "$FIX/carve.img" "$FIX/carvefrag.img" "$FIX/usn.img" "$FIX/sdsimg.img" "$FIX/sdslost.img" "$FIX/quota.img"
 rm -rf "$FIX/recover_ads" "$FIX/recover_deleted" "$FIX/recover_reuse_skip" "$FIX/recover_reuse_partial" "$FIX/deleted_expect" "$FIX/recover_carve" "$FIX/recover_carvefrag" "$FIX/recover_carvefrag_budget"
 echo "== all scenarios passed"

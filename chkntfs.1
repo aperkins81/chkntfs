@@ -35,7 +35,12 @@ nothing is written.
 enables recursive index splits, resident INDEX_ROOT to allocation
 conversion (including $ATTRIBUTE_LIST spill into extension MFT records),
 found.000 adoption, view-index prune ($Reparse/$ObjId/$Secure),
-$UsnJrnl reset when corrupt, and related structural repairs.
+$UsnJrnl reset when corrupt, $SDS rebuild (rewrite the
+$Secure:$SDS descriptor stream with valid offsets, resync
+$SII/$SDH, drop orphan descriptors, re-point files whose descriptor
+was lost to equivalent/inherited descriptors), quota reaccount
+(recompute $Quota $Q bytes_used, prune dangling $O map entries),
+and related structural repairs.
 .TP
 .B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-dry\-run]
 Extract files from a damaged volume. Never writes to
