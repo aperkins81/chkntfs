@@ -131,7 +131,7 @@ fn recover_opts(output: PathBuf, rescue: bool, adaptive: AdaptiveOptions) -> Rec
         fragmented_budget: None,
         deleted_hints: true,
         mft_carve: false,
-        auto_fallback: false,
+        auto_fallback: true,
         dry_run: false,
         adaptive,
         resume: true,

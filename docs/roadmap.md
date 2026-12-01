@@ -12,10 +12,11 @@
 | v0.11.0 | hardening: CI workflow, mutational parser smoke-fuzz, docs audit, E2e spill fixture fix | DONE |
 | v0.12.0 | dying-drive rescue: `chkntfs image` + mapfile, adaptive I/O, resumable recover sessions, TUI image/ETA/tree | DONE |
 | v0.12.1 | patch: image-resume map/dest size validation, adaptive I/O wired into `image` (timeout/skip CLI flags), recover/mft-carve stop + TUI session resume; non-tui zero-warning fix; man page image synopsis | DONE |
+| v0.13.0 | one-command auto rescue: `chkntfs rescue` (probe → image → recover) + `recover --auto-fallback` | DONE |
 
 ---
 
-## v0.13.0 — one-command auto rescue (in progress)
+## v0.13.0 — one-command auto rescue (shipped)
 
 `chkntfs rescue [DEVICE] --output DIR` — zero-decision recovery for old
 drives: auto device pick, probe-driven image-or-not, auto mft-carve /
