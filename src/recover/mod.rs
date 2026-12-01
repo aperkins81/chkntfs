@@ -4,11 +4,13 @@ pub mod carve;
 pub mod discovery;
 pub mod extract;
 pub mod hints;
+pub mod image;
 pub mod manifest;
 pub mod mftcarve;
 pub mod reader;
 pub mod usn;
 
 pub use extract::{run_recover_disk, RecoverOptions};
+pub use image::{run_image, ImageOptions};
 #[cfg(feature = "tui")]
 pub use extract::run_recover_disk_with;

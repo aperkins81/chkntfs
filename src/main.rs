@@ -116,6 +116,19 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// ddrescue-style multi-pass imaging with a resumable mapfile (read-only on source)
+    Image {
+        source: PathBuf,
+        dest: PathBuf,
+        /// Mapfile tracking finished/nontried/bad ranges (reused to resume)
+        #[arg(long)]
+        map: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        sector_size: u64,
+        /// First-pass read block size in bytes
+        #[arg(long, default_value_t = 65536)]
+        block_size: u64,
+    },
     /// Win98-style Disk Doctor TUI (cluster map + keyboard-first recovery)
     #[cfg(feature = "tui")]
     Tui {
@@ -167,6 +180,13 @@ fn main() -> Result<()> {
             mft_carve,
             dry_run,
         ),
+        Cmd::Image {
+            source,
+            dest,
+            map,
+            sector_size,
+            block_size,
+        } => cmd_image(source, dest, map, sector_size, block_size),
         #[cfg(feature = "tui")]
         Cmd::Tui { devices } => tui::run(devices),
     }
@@ -239,6 +259,39 @@ fn cmd_recover(
         suffix
     );
     recover::run_recover_disk(path, &opts)?;
+    Ok(())
+}
+
+fn cmd_image(
+    source: PathBuf,
+    dest: PathBuf,
+    map: PathBuf,
+    sector_size: u64,
+    block_size: u64,
+) -> Result<()> {
+    let opts = recover::ImageOptions {
+        source,
+        dest,
+        map,
+        sector_size,
+        block_size,
+    };
+    println!("imaging {} → {}", opts.source.display(), opts.dest.display());
+    let st = recover::run_image(&opts)?;
+    println!(
+        "copied {} of {} bytes | bad {} | nontried {} | map {}",
+        st.finished,
+        st.size,
+        st.bad,
+        st.nontried,
+        opts.map.display()
+    );
+    if st.bad > 0 {
+        println!("re-run the same command to retry bad ranges");
+    }
+    if st.stopped {
+        println!("stopped early; re-run to resume");
+    }
     Ok(())
 }
 
