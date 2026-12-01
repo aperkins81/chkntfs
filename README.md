@@ -191,6 +191,7 @@ cargo build --no-default-features   # build without the optional tui feature
 | `C` | check (paints the cluster map live) |
 | `I` | fix dry-run plan; `I` / `Y` again applies (`--yes`) |
 | `G` | image drive → `output/disk.img` + `disk.map` (prefer for dying HDDs) |
+| `A` | auto-rescue: probe → optional image → recover (prefers completed image) |
 | `D` / `R` / `M` | recover deleted / carve(+frag) / mft-carve (uses image when complete) |
 | `1`–`8` | toggles: rescue, deep, frag, hints, partial, budget, hash, dry |
 | `O` | cycle output directory |

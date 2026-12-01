@@ -123,7 +123,7 @@ impl AppState {
             grid,
             toggles: Toggles::default(),
             output: PathBuf::from("./recover-out"),
-            ticker: "ready — C check, I fix, D/R/M recover, G image".into(),
+            ticker: "ready — C check, I fix, D/R/M recover, G image, A auto-rescue".into(),
             busy: false,
             dirty,
             log: Vec::new(),
@@ -529,6 +529,7 @@ fn event_loop(
                 }
             }
             KeyAction::Image => run_image_ui(terminal, app)?,
+            KeyAction::AutoRescue => run_auto_rescue_ui(terminal, app)?,
             KeyAction::Check => run_check_ui(terminal, app)?,
             KeyAction::Fix => {
                 if app.fix_pending_confirm {
@@ -828,6 +829,71 @@ fn run_recover_ui(
         }
         Err(e) => {
             app.ticker = format!("{label} failed: {e}");
+            app.log.push(app.ticker.clone());
+            trim_log(&mut app.log);
+        }
+    }
+    app.busy = false;
+    Ok(())
+}
+
+/// `A`: one-shot auto-rescue (`probe → optional image → recover`) via
+/// [`crate::rescue::run_rescue_on`]. Prefers a completed `disk.img` the same
+/// way the CLI rescue path / D/R/M do. The rescue pipeline does not yet honor
+/// cooperative stop — `S` sets the flag but A is non-interruptible in v0.15.
+fn run_auto_rescue_ui(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut AppState,
+) -> Result<()> {
+    if app.drives.is_empty() {
+        app.ticker = "auto-rescue: no drive selected".into();
+        return Ok(());
+    }
+    detect_image(app);
+    let device = app.drives[app.drive_idx].clone();
+    let output = app.output.clone();
+
+    app.busy = true;
+    app.tree_view = false;
+    app.stop.store(false, Ordering::Relaxed);
+    app.eta_secs = None;
+    app.rate_bps = None;
+    app.ticker = format!(
+        "auto-rescue: probe|image|recover on {} → {} …",
+        device.display(),
+        output.display()
+    );
+    terminal.draw(|f| views::draw(f, app))?;
+
+    let live = Live::new(app, None);
+    live.note("auto-rescue: starting probe …");
+    let result = run_live(terminal, app, &live, || {
+        crate::rescue::run_rescue_on(&device, output)
+    })?;
+    live.sync(app);
+    app.eta_secs = None;
+    app.rate_bps = None;
+
+    match result {
+        Ok(summary) => {
+            detect_image(app);
+            reload_overlay(app);
+            app.last_manifest = Some(app.output.join(MANIFEST_FILE));
+            let imaged = if summary.imaged { ", imaged" } else { "" };
+            let msg = format!(
+                "auto-rescue done — {:?}{imaged}; probe {} ms | image {} ms | recover {} ms → {}",
+                summary.class,
+                summary.probe_ms,
+                summary.image_ms,
+                summary.recover_ms,
+                summary.recover_source.display()
+            );
+            app.ticker = msg.clone();
+            app.log.push(msg);
+            trim_log(&mut app.log);
+        }
+        Err(e) => {
+            app.ticker = format!("auto-rescue failed: {e}");
             app.log.push(app.ticker.clone());
             trim_log(&mut app.log);
         }
@@ -1333,6 +1399,16 @@ mod tests {
         let snap = views::snapshot_80x24(&app);
         assert!(snap.lines().count() >= 8);
         assert!(snap.contains("[C]heck"));
+        assert!(snap.contains("[A]uto-rescue"));
+    }
+
+    #[test]
+    fn auto_rescue_key_dispatches() {
+        // Pressing A maps to AutoRescue; the event loop schedules run_auto_rescue_ui.
+        assert_eq!(
+            map_key(crossterm::event::KeyCode::Char('a')),
+            KeyAction::AutoRescue
+        );
     }
 
     #[test]

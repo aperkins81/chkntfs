@@ -59,6 +59,7 @@ investigating). No nested dialogs, no hidden `?` help, no mouse required.
 | `I` | run `fix` — dry-run plan shown in ticker; `I` again confirms `--yes` |
 | `D` / `R` / `M` | launch recover with deleted / carve(+frag) / mft-carve |
 | `G` | image current drive → `output/disk.img` + `disk.map` (v0.12) |
+| `A` | auto-rescue: probe → optional image → recover (v0.15; prefers completed image; S non-interruptible) |
 | `1`..`8` | flip toggles (rescue, deep, frag, hints, partial, budget, hash, dry) |
 | `O` | set output directory (one-line inline prompt, no dialog) |
 | `P` | pause/resume between phases (never mid-write — see abort rules) |
