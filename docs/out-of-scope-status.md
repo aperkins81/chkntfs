@@ -46,14 +46,16 @@ repair **medium–high**. Reset≠replay; do not conflate.
 **(d) Deps**: Replay independent of index splits; EFS independent.
 Replay conflicts philosophically with reset-empty strategy.
 
-## 3. Signature carving (PhotoRec-style) — possible R4
+## 3. Signature carving (PhotoRec-style) — R4
 
 **(a) Status / touchpoints**
-- Recover R1–R3 COVERED; **R4 out of scope**.
-- No carve signatures / freelist scanners found.
+- **DONE in v0.5.0**: `recover --carve` scans free clusters (`$Bitmap` when
+  available) for JPEG/PNG/GIF/PDF/ZIP/ELF/PE; emits under `carved/` with
+  status `carved`. Contiguous runs only (no block-scoring reassembly).
+- `recover/carve.rs`; wired at end of `extract_all`.
 
 **(b) Done means**: cluster/signature scan without usable MFT; emit carved
-files + manifest; coexist with R1–R3.
+files + manifest; coexist with R1–R3 (covered for contiguous carve).
 
 **(c) Difficulty/risk**: **Medium–high** (false positives, fragmentation);
 lower FS-corruption risk (read-only).
@@ -67,17 +69,18 @@ lower FS-corruption risk (read-only).
   records; extracts under `deleted/` when clusters are still free in
   `$Bitmap` (resident `$DATA` always eligible). `--deleted-partial`
   extracts reused clusters as `partial`. Manifest status `deleted`.
-- `$LogFile` / `$UsnJrnl` hint-based undeletion still OUT OF SCOPE.
-- `$LogFile` remains inspect/reset only.
+- **DONE in v0.5.0**: `--deleted-hints` parses `$UsnJrnl:$J` (shared
+  `recover/usn.rs`) and soft-scans `$LogFile` for name/parent hints;
+  fills gaps in path reconstruction only (never overrides reused-cluster skip).
+- `$LogFile` remains inspect/reset only for *fix*; recover stays RO.
 
 **(b) Done means**: MFT-based free-record recover with meticulous bitmap
-gate (covered); optional journal/USN hints (still future).
+gate (covered); journal/USN hints for names/parents (covered).
 
 **(c) Difficulty/risk**: **Medium** for MFT path (bitmap reuse checks);
-journal hints remain **High**.
+journal hints **Medium–high** (heuristic logfile scan).
 
-**(d) Deps**: Soft know-how from #2 USN/LogFile for future hints; must
-stay RO (#5).
+**(d) Deps**: Soft know-how from #2 USN/LogFile; must stay RO (#5).
 
 ## 5. Writing to source volume during recovery
 
@@ -99,8 +102,8 @@ safety rails — currently a **hard non-goal**, not a missing feature.
 #1 ATTRIBUTE_LIST spill ──DONE──► extension records (v0.4.0)
 #2 LogFile replay ──≠── reset (plan_reset_logfile)
 #2 EFS ──touches──► recover encrypted skip path
-#3 R4 carve ──uses──► recover reader; ──||── #1/#2
+#3 R4 carve ──DONE──► recover --carve (v0.5.0)
 #4 MFT undelete ──DONE──► recover --deleted / --deleted-partial (v0.3.0)
-#4 journal hints ──RO──► #5; soft know-how from #2 USN/LogFile
+#4 journal hints ──DONE──► --deleted-hints (v0.5.0); RO ──► #5
 #5 source writes in recover ──forbidden──► keeps #3/#4 safe
 ```

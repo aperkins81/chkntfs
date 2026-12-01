@@ -1333,35 +1333,30 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
             rep.push(Severity::Ok, "usn.empty", "change journal exists but is empty");
             continue;
         }
-        let head = match vol.read_attr_data(&j, 16) {
+        let head = match vol.read_attr_data(&j, 64) {
             Ok(h) => h,
             Err(_) => continue,
         };
-        // Skip the 8 zero bytes some journals start with, then parse.
-        let start = if head[..8].iter().all(|&b| b == 0) && head.len() >= 16 {
-            8
-        } else {
-            0
-        };
-        if head.len() >= start + 8 {
-            let len = u32::from_le_bytes(head[start..start + 4].try_into().unwrap());
+        if crate::recover::usn::first_record_looks_valid(&head) {
+            let start = if head.len() >= 16 && head[..8].iter().all(|&b| b == 0) {
+                8
+            } else {
+                0
+            };
             let major = u16::from_le_bytes(head[start + 4..start + 6].try_into().unwrap());
             let minor = u16::from_le_bytes(head[start + 6..start + 8].try_into().unwrap());
-            if (2..=4).contains(&major) && len >= 0x38 && (len as usize) <= 1 << 20 {
-                rep.push(
-                    Severity::Ok,
-                    "usn.valid",
-                    format!("change journal: {size} bytes, first record v{major}.{minor} (length {len})"),
-                );
-            } else {
-                rep.push(
-                    Severity::Warn,
-                    "usn.unrecognized",
-                    format!(
-                        "change journal {size} bytes, first record looks odd (version {major}.{minor}, length {len})"
-                    ),
-                );
-            }
+            let len = u32::from_le_bytes(head[start..start + 4].try_into().unwrap());
+            rep.push(
+                Severity::Ok,
+                "usn.valid",
+                format!("change journal: {size} bytes, first record v{major}.{minor} (length {len})"),
+            );
+        } else {
+            rep.push(
+                Severity::Warn,
+                "usn.unrecognized",
+                format!("change journal {size} bytes, first record looks odd"),
+            );
         }
     }
 

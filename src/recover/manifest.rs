@@ -18,6 +18,8 @@ pub enum RecoverStatus {
     Encrypted,
     /// Successfully extracted from a free (deleted) MFT record.
     Deleted,
+    /// File reconstructed by signature carving (no usable MFT).
+    Carved,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +62,7 @@ pub struct RecoverStats {
     pub skipped: u64,
     pub encrypted: u64,
     pub deleted: u64,
+    pub carved: u64,
     pub bytes_written: u64,
     pub unreadable_sectors: u64,
 }
@@ -80,6 +83,10 @@ impl RecoverStats {
             RecoverStatus::Encrypted => self.encrypted += 1,
             RecoverStatus::Deleted => {
                 self.deleted += 1;
+                self.bytes_written += entry.size;
+            }
+            RecoverStatus::Carved => {
+                self.carved += 1;
                 self.bytes_written += entry.size;
             }
         }
@@ -125,9 +132,10 @@ impl ManifestWriter {
 pub fn print_summary(stats: &RecoverStats, manifest_path: &Path) {
     println!("---");
     println!(
-        "recovered: {} ok, {} deleted, {} partial, {} failed, {} skipped, {} encrypted",
+        "recovered: {} ok, {} deleted, {} carved, {} partial, {} failed, {} skipped, {} encrypted",
         stats.extracted,
         stats.deleted,
+        stats.carved,
         stats.partial,
         stats.failed,
         stats.skipped,

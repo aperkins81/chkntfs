@@ -17,6 +17,7 @@ Modes:
   missing-resident - drop a child's entry from a resident-only subdirectory
   pack-dir-mft - pad a resident-only directory MFT record so INDEX_ALLOCATION
                  + $I30 cannot fit (forces $ATTRIBUTE_LIST spill on convert)
+  plant-jpeg   - write a tiny JPEG into a free cluster (for recover --carve)
   reuse-clusters - mark free-record non-resident data LCNs allocated in $Bitmap
 """
 import random
@@ -950,6 +951,63 @@ def main():
             f.write(img)
             n, off, alen, left = target
             print(f"packed dir record {n} (off {off}): pad attr {alen} bytes, ~{left} free")
+            return
+
+        elif mode == "plant-jpeg":
+            # Write a minimal JPEG (SOI..EOI) into the first free data cluster.
+            def apply_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, usa_ofs + 2 * (i + 1))
+                    struct.pack_into("<H", rec, tail, saved)
+                return rec
+
+            f.seek(0)
+            img = bytearray(f.read())
+            # $Bitmap is MFT record 6.
+            off6 = rec0_off + 6 * rec_size
+            rec = apply_usa(bytearray(img[off6:off6 + rec_size]))
+            aoff = u16(rec, 20)
+            p = aoff
+            bits = None
+            data_runs_lcn0 = None
+            while p + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec, p)[0]
+                ln = struct.unpack_from("<I", rec, p + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                if t == 0x80 and rec[p + 9] == 0:
+                    if rec[p + 8] == 0:
+                        coff = u16(rec, p + 20)
+                        clen = struct.unpack_from("<I", rec, p + 16)[0]
+                        bits = bytes(rec[p + coff:p + coff + clen])
+                    else:
+                        rofs = u16(rec, p + 32)
+                        runs = decode_runlist(rec[p + rofs:p + ln])
+                        if runs and runs[0][0] is not None:
+                            data_runs_lcn0 = runs[0][0]
+                p += max(ln, 1)
+            if bits is None and data_runs_lcn0 is not None:
+                boff = data_runs_lcn0 * cluster
+                bits = bytes(img[boff:boff + cluster])
+            if not bits:
+                raise SystemExit("could not read $Bitmap for plant-jpeg")
+            free_lcn = None
+            for lcn in range(1, min(len(bits) * 8, 100000)):
+                if bits[lcn // 8] & (1 << (lcn % 8)) == 0:
+                    free_lcn = lcn
+                    break
+            if free_lcn is None:
+                raise SystemExit("no free cluster for plant-jpeg")
+            jpeg = bytes([0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00]) + bytes([0] * 64) + bytes([0xFF, 0xD9])
+            payload = jpeg + b"\x00" * 16
+            off = free_lcn * cluster
+            img[off:off + len(payload)] = payload
+            f.seek(0)
+            f.write(img)
+            print(f"planted JPEG at LCN {free_lcn} (byte {off}, {len(payload)} bytes)")
             return
 
         raise SystemExit(f"unknown mode {mode}")

@@ -92,6 +92,12 @@ enum Cmd {
         /// With --deleted: extract even when clusters were reused (status partial)
         #[arg(long)]
         deleted_partial: bool,
+        /// Signature-carve free clusters into carved/ (JPEG/PNG/GIF/PDF/ZIP/ELF/PE)
+        #[arg(long)]
+        carve: bool,
+        /// With --deleted: use $UsnJrnl/$LogFile name/parent hints for paths
+        #[arg(long)]
+        deleted_hints: bool,
         /// Build the file list and write the manifest without extracting contents
         #[arg(long)]
         dry_run: bool,
@@ -119,6 +125,8 @@ fn main() -> Result<()> {
             max_size,
             deleted,
             deleted_partial,
+            carve,
+            deleted_hints,
             dry_run,
         } => cmd_recover(
             &device,
@@ -129,6 +137,8 @@ fn main() -> Result<()> {
             max_size,
             deleted,
             deleted_partial,
+            carve,
+            deleted_hints,
             dry_run,
         ),
     }
@@ -143,9 +153,11 @@ fn cmd_recover(
     max_size: Option<u64>,
     deleted: bool,
     deleted_partial: bool,
+    carve: bool,
+    deleted_hints: bool,
     dry_run: bool,
 ) -> Result<()> {
-    let deleted = deleted || deleted_partial;
+    let deleted = deleted || deleted_partial || deleted_hints;
     let opts = recover::RecoverOptions {
         output,
         rescue,
@@ -154,6 +166,8 @@ fn cmd_recover(
         max_size,
         deleted,
         deleted_partial,
+        carve,
+        deleted_hints,
         dry_run,
     };
     let mut extras = Vec::new();
@@ -163,9 +177,14 @@ fn cmd_recover(
     if deleted {
         extras.push(if deleted_partial {
             "deleted+partial"
+        } else if deleted_hints {
+            "deleted+hints"
         } else {
             "deleted"
         });
+    }
+    if carve {
+        extras.push("carve");
     }
     let suffix = if extras.is_empty() {
         String::new()

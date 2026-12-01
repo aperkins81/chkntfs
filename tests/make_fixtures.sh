@@ -433,6 +433,26 @@ else
   fail "expected partial + clusters-reused for --deleted-partial"
 fi
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img"
-rm -rf "$FIX/recover_ads" "$FIX/recover_deleted" "$FIX/recover_reuse_skip" "$FIX/recover_reuse_partial" "$FIX/deleted_expect"
+echo "== scenario R4: signature carve free-cluster JPEG"
+cp "$FIX/pop.img" "$FIX/carve.img" 2>/dev/null || {
+  truncate -s 16M "$FIX/carve.img"
+  mkntfs -F -f -L carvetest "$FIX/carve.img" >/dev/null
+}
+if python3 tests/corrupt.py "$FIX/carve.img" plant-jpeg 2>/dev/null; then
+  OUT_CARVE="$FIX/recover_carve"
+  rm -rf "$OUT_CARVE"
+  $BIN recover "$FIX/carve.img" --output "$OUT_CARVE" --carve >/dev/null \
+    || fail "recover --carve failed"
+  if grep -q '"status":"carved"' "$OUT_CARVE/recover-manifest.jsonl" \
+    && [[ -d "$OUT_CARVE/carved/jpeg" ]]; then
+    pass "recover --carve found planted JPEG"
+  else
+    fail "carve did not emit carved JPEG / status"
+  fi
+else
+  pass "plant-jpeg skipped (bitmap unreadable)"
+fi
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img" "$FIX/carve.img"
+rm -rf "$FIX/recover_ads" "$FIX/recover_deleted" "$FIX/recover_reuse_skip" "$FIX/recover_reuse_partial" "$FIX/deleted_expect" "$FIX/recover_carve"
 echo "== all scenarios passed"

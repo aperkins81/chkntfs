@@ -306,9 +306,9 @@ fn clusters_to_bytes<R: SectorReader>(vol: &RecoverVolume<R>) -> u64 {
 }
 
 #[derive(Debug, Clone)]
-struct NameInfo {
-    parent: u64,
-    name: String,
+pub(crate) struct NameInfo {
+    pub parent: u64,
+    pub name: String,
 }
 
 /// Options for a recovery run.
@@ -323,6 +323,10 @@ pub struct RecoverOptions {
     pub deleted: bool,
     /// With `deleted`: extract even when `$Bitmap` shows reused clusters.
     pub deleted_partial: bool,
+    /// Signature-carve free clusters into `carved/` after the MFT pass.
+    pub carve: bool,
+    /// Merge `$UsnJrnl` / `$LogFile` name/parent hints into `--deleted` recovery.
+    pub deleted_hints: bool,
     pub dry_run: bool,
 }
 
@@ -462,6 +466,9 @@ fn extract_all<R: SectorReader>(
             fs::create_dir_all(opts.output.join("deleted"))?;
             fs::create_dir_all(opts.output.join("deleted/lost+found"))?;
         }
+        if opts.carve {
+            fs::create_dir_all(opts.output.join("carved"))?;
+        }
     } else {
         fs::create_dir_all(&opts.output)?;
     }
@@ -509,6 +516,14 @@ fn extract_all<R: SectorReader>(
             names.insert(n, info);
         }
     }
+
+    let hints = if opts.deleted && opts.deleted_hints {
+        let h = super::hints::collect_deleted_hints(vol, count);
+        super::hints::apply_hints_to_names(&mut names, &h);
+        h
+    } else {
+        std::collections::HashMap::new()
+    };
 
     // Pass 2: extract live files (and deleted when requested).
     for n in 0..count {
@@ -613,7 +628,13 @@ fn extract_all<R: SectorReader>(
                 }
                 vol.reader.clear_unreadable();
                 let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts)?;
-                let entry = finalize_deleted_entry(entry, reused);
+                let mut entry = finalize_deleted_entry(entry, reused);
+                if let Some(hr) = super::hints::hint_reason_for(n, &hints) {
+                    entry.reason = Some(match entry.reason {
+                        Some(r) => format!("{r}; {hr}"),
+                        None => hr,
+                    });
+                }
                 manifest.write_entry(&entry)?;
             } else {
                 vol.reader.clear_unreadable();
@@ -621,6 +642,10 @@ fn extract_all<R: SectorReader>(
                 manifest.write_entry(&entry)?;
             }
         }
+    }
+
+    if opts.carve {
+        let _ = super::carve::carve_free_clusters(vol, opts, &mut manifest)?;
     }
 
     let (path, stats) = manifest.finish()?;
@@ -778,7 +803,7 @@ impl OwnedAttr {
     }
 }
 
-fn read_attr_bytes<R: SectorReader>(
+pub(crate) fn read_attr_bytes<R: SectorReader>(
     vol: &RecoverVolume<R>,
     attr: &Attribute<'_>,
 ) -> Result<(Vec<u8>, Vec<UnreadableRange>)> {
@@ -1276,6 +1301,8 @@ mod tests {
             max_size: None,
             deleted: false,
             deleted_partial: false,
+            carve: false,
+            deleted_hints: false,
             dry_run: false,
         };
         let stats = extract_all(&rvol, &opts).unwrap();

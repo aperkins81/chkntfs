@@ -99,6 +99,8 @@ chkntfs recover /dev/sdX --output /tmp/recovered
 chkntfs recover broken.img --output /tmp/out --rescue --hash
 chkntfs recover broken.img --output /tmp/out --dry-run   # list only
 chkntfs recover broken.img --output /tmp/out --deleted   # also undelete free MFT records
+chkntfs recover broken.img --output /tmp/out --carve     # signature-carve free clusters
+chkntfs recover broken.img --output /tmp/out --deleted-hints
 ```
 
 | capability | notes |
@@ -113,9 +115,11 @@ chkntfs recover broken.img --output /tmp/out --deleted   # also undelete free MF
 | encrypted streams | skipped with an `encrypted` manifest note (out of scope) |
 | `--deleted` | free MFT records under `deleted/`; only when all data clusters are still free in `$Bitmap` (resident `$DATA` always eligible); status `deleted` |
 | `--deleted-partial` | implies `--deleted`; extract even if clusters were reused (status `partial`, reason `clusters reused`) |
+| `--deleted-hints` | implies `--deleted`; merge `$UsnJrnl` / `$LogFile` name/parent hints into path reconstruction |
+| `--carve` | free-cluster signature scan (JPEG/PNG/GIF/PDF/ZIP/ELF/PE) into `carved/`; status `carved` |
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
-status (`ok` / `deleted` / `partial` / `failed` / `skipped` / `encrypted`), optional
+status (`ok` / `deleted` / `carved` / `partial` / `failed` / `skipped` / `encrypted`), optional
 stream name, SHA-256, and unreadable byte ranges.
 
 ## Why the fix semantics are trustworthy
@@ -151,10 +155,9 @@ cargo test
 
 ## Out of scope (for now)
 
-- Windows-only semantics: USN journal repair, quota repair, full `$LogFile`
-  transaction replay, EFS decryption.
-- Signature carving (PhotoRec-style) for MFT-less volumes — possible R4.
-- `$LogFile` / `$UsnJrnl` hint-based undeletion (MFT-based `--deleted` is supported).
+- Windows-only semantics: full `$LogFile` transaction replay, EFS decryption,
+  inventing `$SDS` descriptors / quota usage accounting / USN content replay
+  (structural view-index / USN-reset repairs land in v0.6).
 - Writing anything to the source volume during recovery.
 
 ## Packaging (AUR)

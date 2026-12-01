@@ -1,8 +1,11 @@
 //! Read-only data recovery from unmountable NTFS volumes.
 
+pub mod carve;
 pub mod discovery;
 pub mod extract;
+pub mod hints;
 pub mod manifest;
 pub mod reader;
+pub mod usn;
 
 pub use extract::{run_recover_disk, RecoverOptions};

@@ -2,8 +2,9 @@
 
 Updated after M4 phases A–C, recover R1–R3, enhancements E1–E3,
 v0.2.0 recursive index parent splits / INDEX_ROOT conversion / $I30 grow,
-v0.3.0 MFT-based deleted-file recovery (`recover --deleted`), and
-v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion.
+v0.3.0 MFT-based deleted-file recovery (`recover --deleted`),
+v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion, and
+v0.5.0 recover `--carve` + `--deleted-hints`.
 
 ## Spec sources used
 
@@ -53,12 +54,14 @@ v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion.
 | E3 | Named `$DATA` (`path:stream`) + reparse manifest | COVERED |
 | U1 | MFT-based deleted-file recover (`--deleted`) | COVERED (v0.3.0) |
 | U2 | Reused-cluster skip / `--deleted-partial` | COVERED (v0.3.0) |
-| R4 | Signature carving without MFT | out of scope |
+| U3 | `$UsnJrnl`/`$LogFile` hint undeletion (`--deleted-hints`) | COVERED (v0.5.0) |
+| R4 | Signature carving without MFT (`--carve`) | COVERED (v0.5.0 contiguous) |
 
 ## Remaining gaps (intentional)
 
-- Full `$LogFile` transaction replay, USN/quota/`$SDS` repair, EFS
-- PhotoRec-style carving; `$LogFile`/`$UsnJrnl` hint-based undeletion
+- Full `$LogFile` transaction replay, EFS decrypt
+- Deep `$SDS` rebuild / quota usage accounting / USN content replay
+  (structural view-index repairs targeted for v0.6)
 
 ## Validation
 
