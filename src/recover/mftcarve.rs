@@ -1787,6 +1787,7 @@ mod tests {
             fragmented_budget: None,
             mft_carve: true,
             dry_run: false,
+            adaptive: Default::default(),
             resume: true,
             force_restart: false,
         };

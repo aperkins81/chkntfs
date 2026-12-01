@@ -257,6 +257,7 @@ mod tests {
             deleted_hints: false,
             mft_carve: false,
             dry_run: false,
+            adaptive: Default::default(),
             resume: true,
             force_restart: false,
         }
