@@ -59,7 +59,7 @@ with a valid map keeps bad marks and re-copies finished ranges. Prefer this befo
 .B recover
 on dying drives.
 .TP
-.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-dry\-run] [\-\-force\-restart]
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-auto\-fallback] [\-\-dry\-run] [\-\-force\-restart]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
 .B \-\-deleted
@@ -133,6 +133,19 @@ large volumes); the source is never written. Manifest status
 .B mft\-carved
 (reduced confidence: records may be stale copies); the summary prints
 reference-match statistics (real vs. synthetic record numbers).
+.TP
+.B \-\-auto\-fallback
+zero-decision recovery for volumes with unknown damage: when MFT discovery
+fails, automatically falls back to MFT carving (as
+.BR \-\-mft\-carve ;
+logs \(dqMFT unusable \(em falling back to MFT carving\(dq), and after the
+tree pass (normal or carved) also runs the contiguous signature carve of
+free clusters (as
+.BR \-\-carve ,
+never
+.BR \-\-fragmented ).
+Resume-stable: the session fingerprint treats an auto-fallback run as the
+union of the modes it may expand to. The source is never written.
 .TP
 .B tui [\fIDEVICE\fR...]
 Win98-style Disk Doctor console (optional

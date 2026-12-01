@@ -130,6 +130,7 @@ chkntfs recover broken.img --output /tmp/out --mft-carve  # $MFT runlist itself 
 | `--deleted-hints` | implies `--deleted`; merge `$UsnJrnl` / `$LogFile` name/parent hints into path reconstruction |
 | `--carve` | free-cluster signature scan (JPEG/PNG/GIF/PDF/ZIP/ELF/PE) into `carved/`; status `carved` |
 | `--carve --fragmented` | PhotoRec-style block-scoring reassembly of files split across discontiguous free clusters (needs `$Bitmap`; falls back to contiguous carve when absent); statuses `carved-frag` (reassembled) and `carved-partial` (best-effort when no chain fully validates); `--fragmented-budget N` caps clusters per file (default 256) |
+| `--auto-fallback` | zero-decision mode: on MFT discovery failure automatically fall back to `--mft-carve`, then signature-carve free clusters (contiguous only) after the tree pass; resume-stable (session fingerprint = mode union) |
 
 For a dying drive, **image first** and recover from the copy. `image` is
 ddrescue-style: skim → forward/reverse → sector retry, tracked in a resumable

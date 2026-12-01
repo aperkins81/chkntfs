@@ -672,6 +672,7 @@ fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOpt
         fragmented_budget: None,
         deleted_hints: false,
         mft_carve: false,
+        auto_fallback: false, // v0.13 headless rescue only; TUI keeps explicit modes
         dry_run: t.dry_run,
         adaptive: Default::default(),
         // Resume same-mode runs; force-restart when the mode/toggles change

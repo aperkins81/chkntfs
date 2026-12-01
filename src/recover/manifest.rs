@@ -489,6 +489,7 @@ mod tests {
             fragmented_budget: None,
             deleted_hints: false,
             mft_carve: false,
+            auto_fallback: false,
             dry_run: false,
             adaptive: Default::default(),
             resume: true,

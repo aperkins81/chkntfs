@@ -121,6 +121,9 @@ enum Cmd {
         /// (for volumes whose $MFT runlist itself is destroyed); status mft-carved
         #[arg(long)]
         mft_carve: bool,
+        /// On MFT discovery failure, automatically fall back to MFT carving, then signature-carve free clusters
+        #[arg(long)]
+        auto_fallback: bool,
         /// Build the file list and write the manifest without extracting contents
         #[arg(long)]
         dry_run: bool,
@@ -189,6 +192,7 @@ fn main() -> Result<()> {
             fragmented_budget,
             deleted_hints,
             mft_carve,
+            auto_fallback,
             dry_run,
             force_restart,
         } => cmd_recover(
@@ -206,6 +210,7 @@ fn main() -> Result<()> {
             fragmented_budget,
             deleted_hints,
             mft_carve,
+            auto_fallback,
             dry_run,
             force_restart,
         ),
@@ -246,6 +251,7 @@ fn cmd_recover(
     fragmented_budget: Option<u64>,
     deleted_hints: bool,
     mft_carve: bool,
+    auto_fallback: bool,
     dry_run: bool,
     force_restart: bool,
 ) -> Result<()> {
@@ -263,6 +269,7 @@ fn cmd_recover(
         fragmented_budget,
         deleted_hints,
         mft_carve,
+        auto_fallback,
         dry_run,
         adaptive,
         resume: true,

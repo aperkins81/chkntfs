@@ -356,6 +356,9 @@ pub struct RecoverOptions {
     /// Rebuild the file tree by carving raw FILE records from the device
     /// (R5): no usable `$MFT` needed; manifest status `mft-carved`.
     pub mft_carve: bool,
+    /// On MFT discovery failure, automatically fall back to MFT carving,
+    /// then signature-carve free clusters after the tree pass (v0.13).
+    pub auto_fallback: bool,
     pub dry_run: bool,
     /// Adaptive rescue tunables; used only when `rescue` is true.
     pub adaptive: AdaptiveOptions,
@@ -452,6 +455,21 @@ pub fn run_recover_disk_with(
     run_recover_disk_stopped(path, opts, sink, None)
 }
 
+/// Expand `--auto-fallback` into the effective options for a run: the
+/// contiguous signature carve always runs after the tree pass (normal or
+/// mft-carved), even without an explicit `--carve`. The auto-added carve
+/// is contiguous-only — a stray `fragmented` without `carve` never
+/// upgrades it (pass `--carve --fragmented` for reassembly). When
+/// `--carve` already ran, nothing is added.
+fn with_auto_carve(opts: &RecoverOptions) -> RecoverOptions {
+    let mut eff = opts.clone();
+    if eff.auto_fallback && !eff.carve {
+        eff.carve = true;
+        eff.fragmented = false;
+    }
+    eff
+}
+
 /// As [`run_recover_disk_with`], checking `stop` between MFT records / carve
 /// windows so the TUI `S` key can interrupt without discarding the manifest.
 pub fn run_recover_disk_stopped(
@@ -469,6 +487,10 @@ pub fn run_recover_disk_stopped(
             opts.output.display()
         );
     }
+    // auto_fallback expands to the effective carve mode up front so every
+    // tree pass below (standalone mft-carve included) gets the trailing
+    // signature carve without duplicating the call sites.
+    let opts = &with_auto_carve(opts);
     // R5: MFT carving is a standalone mode — the whole-device FILE-record
     // scan replaces every MFT-based path below.
     if opts.mft_carve {
@@ -518,6 +540,22 @@ pub fn run_recover_disk_stopped(
             let layout = match super::discovery::discover_mft(&disk) {
                 Ok(l) => l,
                 Err(e) => {
+                    // v0.13 auto rescue: the MFT-walk cannot even discover a
+                    // usable $MFT — instead of stopping at the hint, re-run
+                    // as mft-carve (the same code path as `--mft-carve`,
+                    // which then performs the effective carve pass above).
+                    if opts.auto_fallback {
+                        eprintln!("MFT unusable — falling back to MFT carving");
+                        if opts.rescue {
+                            // Sector size is unknown until records validate;
+                            // rescue at the universal 512-byte granularity.
+                            let rescue = AdaptiveReader::new(disk, 512, opts.adaptive.clone());
+                            return super::mftcarve::carve_mft_with_stop(
+                                rescue, opts, sink, stop,
+                            );
+                        }
+                        return super::mftcarve::carve_mft_with_stop(disk, opts, sink, stop);
+                    }
                     return Err(anyhow::anyhow!(
                         "{e}\nhint: no usable $MFT was found. Try `chkntfs recover \
                          <dev> --mft-carve` to rebuild the file tree from raw FILE \
@@ -1476,6 +1514,7 @@ mod tests {
             fragmented_budget: None,
             deleted_hints: false,
             mft_carve: false,
+            auto_fallback: false,
             dry_run: false,
             adaptive: Default::default(),
             resume: false,
@@ -1492,5 +1531,164 @@ mod tests {
         let man = fs::read_to_string(out.join("recover-manifest.jsonl")).unwrap();
         assert!(man.contains("unreadable") || man.contains("partial"));
         let _ = fs::remove_dir_all(&out);
+    }
+
+    // ---- --auto-fallback (v0.13 auto rescue) ----
+
+    fn disk_opts(out: &Path, mft_carve: bool, auto_fallback: bool) -> RecoverOptions {
+        RecoverOptions {
+            output: out.to_path_buf(),
+            rescue: false,
+            hash: false,
+            include: None,
+            max_size: None,
+            deleted: false,
+            deleted_partial: false,
+            carve: false,
+            fragmented: false,
+            fragmented_budget: None,
+            deleted_hints: false,
+            mft_carve,
+            auto_fallback,
+            dry_run: false,
+            adaptive: Default::default(),
+            resume: true,
+            force_restart: false,
+        }
+    }
+
+    /// R3a/R5-style damaged copy of pop.img built in memory: the `$MFT` head
+    /// (record 0 with its `$DATA` runlist plus the other system records) and
+    /// a mid-range window of user records are zeroed, so both the boot-based
+    /// open and bootless discovery fail — the exact condition
+    /// `--auto-fallback` exists for. The source fixture itself is only read.
+    fn mft_shredded_image(src: &Path) -> Vec<u8> {
+        let mut img = fs::read(src).unwrap();
+        let bps = u64::from(u16::from_le_bytes(img[0x0B..0x0D].try_into().unwrap()));
+        let spc = img[0x0D] as u64;
+        let mft_lcn = u64::from_le_bytes(img[0x30..0x38].try_into().unwrap());
+        let mft_off = (mft_lcn * bps * spc) as usize;
+        let shred = |img: &mut [u8], from: usize, len: usize| {
+            let end = (from + len).min(img.len());
+            if from < end {
+                img[from..end].fill(0);
+            }
+        };
+        // Head shred: records 0..~15 — kills the $MFT runlist itself (R5).
+        shred(&mut img, mft_off, 16 * 1024);
+        // Mid-range shred (R3a-style): a handful of user records.
+        shred(&mut img, mft_off + 64 * 1024, 4 * 1024);
+        img
+    }
+
+    /// Sorted `(path, status)` pairs for manifest entries outside `carved/`
+    /// (the auto-fallback run adds signature-carve entries on top of the
+    /// tree, which have no equivalent in an explicit `--mft-carve` run).
+    fn manifest_tree_entries(out: &Path) -> Vec<(String, String)> {
+        let text = fs::read_to_string(out.join("recover-manifest.jsonl")).unwrap();
+        let mut v: Vec<(String, String)> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|e| {
+                let path = e["path"].as_str()?;
+                if path.starts_with("carved/") {
+                    return None;
+                }
+                Some((path.to_string(), e["status"].as_str()?.to_string()))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn auto_fallback_matches_explicit_mft_carve_on_shredded_fixture() {
+        let src = Path::new("tests/fixtures/pop.img");
+        if !src.exists() {
+            eprintln!("skip: pop.img not built");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("chkntfs_auto_fb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let damaged = dir.join("mftshred.img");
+        fs::write(&damaged, mft_shredded_image(src)).unwrap();
+
+        // Reference run: explicit --mft-carve.
+        let out_a = dir.join("explicit");
+        let stats_a = run_recover_disk(&damaged, &disk_opts(&out_a, true, false)).unwrap();
+        // Auto run: --auto-fallback only (discovery fails → mft-carve, then
+        // the contiguous signature carve runs as the expanded mode).
+        let out_b = dir.join("auto");
+        let stats_b = run_recover_disk(&damaged, &disk_opts(&out_b, false, true)).unwrap();
+
+        assert!(stats_a.mft_carved > 0, "fixture must yield carved tree entries");
+        assert_eq!(stats_a.mft_carved, stats_b.mft_carved);
+        assert_eq!(stats_a.mft_ref_matched, stats_b.mft_ref_matched);
+        assert_eq!(stats_a.mft_synthetic, stats_b.mft_synthetic);
+        // Identical tree (paths + statuses); carved/ entries from the auto
+        // run's post-tree carve pass are excluded by the helper above.
+        assert_eq!(
+            manifest_tree_entries(&out_a),
+            manifest_tree_entries(&out_b),
+            "auto-fallback must reproduce the explicit --mft-carve tree"
+        );
+
+        // Resume stability: re-running the same --auto-fallback command is
+        // accepted against its own session (fingerprint = mode union) and
+        // skips the files the first run already recovered.
+        let stats_b2 = run_recover_disk(&damaged, &disk_opts(&out_b, false, true)).unwrap();
+        assert!(stats_b2.resumed_skipped >= stats_b.mft_carved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_fallback_off_keeps_recovery_hint() {
+        let src = Path::new("tests/fixtures/pop.img");
+        if !src.exists() {
+            eprintln!("skip: pop.img not built");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("chkntfs_auto_hint_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let damaged = dir.join("mftshred.img");
+        fs::write(&damaged, mft_shredded_image(src)).unwrap();
+
+        let out = dir.join("out");
+        let err = run_recover_disk(&damaged, &disk_opts(&out, false, false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hint: no usable $MFT was found"), "{err}");
+        assert!(err.contains("--mft-carve"), "{err}");
+        assert!(!out.join("recover-manifest.jsonl").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_fallback_runs_carve_after_normal_tree_pass() {
+        let src = Path::new("tests/fixtures/pop.img");
+        if !src.exists() {
+            eprintln!("skip: pop.img not built");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("chkntfs_auto_carve_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+
+        let stats = run_recover_disk(src, &disk_opts(&out, false, true)).unwrap();
+        assert!(
+            stats.extracted > 0,
+            "tree pass must recover the healthy fixture"
+        );
+        assert!(
+            out.join("carved").is_dir(),
+            "auto-fallback must run the carve pass after the tree pass"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
