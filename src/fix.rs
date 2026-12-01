@@ -20,7 +20,9 @@ use crate::check::{run_check, CheckReport, Severity};
 use crate::disk::Disk;
 use crate::error::Result;
 use crate::events::{NullSink, ProgressEvent, ProgressSink};
-use crate::volume::{volume_metadata, NtfsVolume, VolumeInfo, MFT_MFTMIRR, MFT_VOLUME};
+use crate::volume::{
+    volume_metadata, NtfsVolume, VolumeInfo, MFT_BADCLUS, MFT_MFTMIRR, MFT_VOLUME,
+};
 
 /// One byte-precise write, with before/after for display and verification.
 #[derive(Debug, Clone)]
@@ -2579,7 +2581,7 @@ fn find_bracket_leaf(
     }
     Some(chosen)
 }
-pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
+pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan, rescan_bad: bool) -> Result<()> {
     let upcase = crate::upcase::UpCase::load(vol)?;
     let scan = scan_children(vol)?;
     deep_lost_index_blocks(vol, plan, &scan, &upcase)?;
@@ -2592,6 +2594,9 @@ pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
     deep_boot_checksum(vol, plan)?;
     deep_view_indexes(vol, plan, &scan)?;
     plan_usn_reset(vol, plan)?;
+    if rescan_bad {
+        deep_badclus_rescan(vol, plan)?;
+    }
     // v0.9.0: $SDS rebuild + $SII/$SDH resync and quota reaccount. Both
     // re-derive their world view from a full MFT walk, so they refuse to run
     // while the walk reports hard errors a rebuild cannot trust — the same
@@ -4278,6 +4283,91 @@ fn deep_boot_checksum(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
 /// marked allocated. Never frees anything (reservations we cannot see, like
 /// the MFT zone, may legitimately be set). Refuses on any double-referenced
 /// or out-of-volume reference.
+/// Re-read clusters listed in `$BadClus:$Bad` and drop those that now read
+/// clean (chkdsk `/b` after cloning onto healthy media). No-op when `$Bad`
+/// is absent or lists nothing.
+fn deep_badclus_rescan(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
+    let rec = match vol.read_record(MFT_BADCLUS) {
+        Ok(r) => r,
+        Err(_) => {
+            println!("note: $BadClus rescan skipped (MFT record 8 unreadable)");
+            return Ok(());
+        }
+    };
+    let Ok(attrs) = rec.find_attrs(types::DATA) else {
+        return Ok(());
+    };
+    let Some(bad_attr) = attrs.into_iter().find(|a| a.name == "$Bad") else {
+        // Absent named $Bad stream — nothing to rescan.
+        return Ok(());
+    };
+    let crate::attr::AttrData::NonResident { runlist, size, .. } = &bad_attr.data else {
+        println!("note: $BadClus rescan skipped ($Bad is resident)");
+        return Ok(());
+    };
+    let listed = crate::badclus::bad_lcns_from_runs(runlist);
+    if listed.is_empty() {
+        return Ok(());
+    }
+
+    let cluster_size = vol.bytes_per_cluster();
+    let sector = vol.boot.bytes_per_sector as usize;
+    let probe_len = (sector as u64).min(cluster_size).max(1) as usize;
+    let still_bad = crate::badclus::prune_readable_bad(&listed, |lcn| {
+        let mut buf = vec![0u8; probe_len];
+        let offset = lcn.saturating_mul(cluster_size);
+        vol.disk.read_exact_at(&mut buf, offset).is_err()
+    });
+    if still_bad.len() == listed.len() {
+        return Ok(()); // nothing pruned
+    }
+
+    let total_clusters = vol.boot.total_clusters();
+    let new_runs = match crate::badclus::runs_covering_bad(&still_bad, total_clusters) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("note: $BadClus rescan declined ({e})");
+            return Ok(());
+        }
+    };
+    let data_size = if *size > 0 {
+        *size
+    } else {
+        total_clusters.saturating_mul(cluster_size)
+    };
+
+    let attr_offset = bad_attr.offset;
+    let mut new_rec = rec.raw.clone();
+    if let Err(e) =
+        crate::badclus::patch_bad_runlist(&mut new_rec, attr_offset, &new_runs, cluster_size, data_size)
+    {
+        println!("note: $BadClus rescan declined ({e})");
+        return Ok(());
+    }
+    if crate::index::apply_usa_transform(&mut new_rec, vol.boot.bytes_per_sector).is_err() {
+        println!("note: $BadClus rescan declined (USA transform failed)");
+        return Ok(());
+    }
+
+    let off = vol.record_offset(MFT_BADCLUS)?;
+    let old = vol.read_record_raw(MFT_BADCLUS)?;
+    let dropped = listed.len() - still_bad.len();
+    plan.actions.push(FixAction {
+        code: "badclus-rescan".into(),
+        description: format!(
+            "rescan $BadClus:$Bad: drop {dropped} readable cluster(s), keep {} still-bad",
+            still_bad.len()
+        ),
+        writes: vec![PlannedWrite {
+            offset: off,
+            old,
+            new: new_rec,
+            live_source: None,
+        }],
+    });
+    Ok(())
+}
+
 fn deep_bitmap_repair(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
     // Counting reference set (double references -> refuse).
     let mut counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();

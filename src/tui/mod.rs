@@ -924,7 +924,7 @@ fn run_plan_fix_ui(
     let vol = NtfsVolume::open(&path).with_context(|| format!("open {}", path.display()))?;
     let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
     if app.toggles.deep {
-        fix::plan_deep_fixes(&vol, &mut plan)?;
+        fix::plan_deep_fixes(&vol, &mut plan, /* rescan_bad: */ false)?;
     }
 
     app.log.clear();

@@ -9,6 +9,7 @@ pub mod alloc;
 pub mod attr;
 pub mod attrdef;
 pub mod attrlist;
+pub mod badclus;
 pub mod boot;
 pub mod check;
 pub mod compress;
