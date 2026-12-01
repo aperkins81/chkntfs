@@ -17,6 +17,7 @@ pub mod error;
 pub mod events;
 pub mod filename;
 pub mod fix;
+pub mod hiber;
 pub mod index;
 pub mod logfile;
 pub mod mft;

@@ -256,6 +256,28 @@ fn check_volume_flags(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
     } else {
         rep.push(Severity::Ok, "volume.dirty", "volume dirty flag is clean");
     }
+    // Hibernation / Fast Startup: warn before anyone clears dirty from Linux.
+    match crate::hiber::detect_hibernation(vol) {
+        Ok(st) if st.is_hibernated() => {
+            rep.push(
+                Severity::Warn,
+                "volume.hibernated",
+                format!(
+                    "Windows hibernation/Fast Startup detected (hiberfil.sys, {st:?}): \
+                     fully shut down Windows (`powercfg /h off`) before clearing the dirty \
+                     flag from Linux — `chkntfs fix` refuses dirty-clear here unless --force"
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            rep.push(
+                Severity::Info,
+                "volume.hibernated",
+                format!("hibernation probe skipped: {e}"),
+            );
+        }
+    }
     if info.chkdsk_mount_pending() {
         rep.push(
             Severity::Warn,
