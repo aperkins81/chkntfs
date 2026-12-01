@@ -95,6 +95,12 @@ enum Cmd {
         /// Signature-carve free clusters into carved/ (JPEG/PNG/GIF/PDF/ZIP/ELF/PE)
         #[arg(long)]
         carve: bool,
+        /// With --carve: reassemble fragmented files via block-scoring (needs $Bitmap; falls back to contiguous without it)
+        #[arg(long, requires = "carve")]
+        fragmented: bool,
+        /// With --fragmented: per-file cluster budget for reassembly (default 256)
+        #[arg(long, requires = "fragmented")]
+        fragmented_budget: Option<u64>,
         /// With --deleted: use $UsnJrnl/$LogFile name/parent hints for paths
         #[arg(long)]
         deleted_hints: bool,
@@ -130,6 +136,8 @@ fn main() -> Result<()> {
             deleted,
             deleted_partial,
             carve,
+            fragmented,
+            fragmented_budget,
             deleted_hints,
             mft_carve,
             dry_run,
@@ -143,6 +151,8 @@ fn main() -> Result<()> {
             deleted,
             deleted_partial,
             carve,
+            fragmented,
+            fragmented_budget,
             deleted_hints,
             mft_carve,
             dry_run,
@@ -160,6 +170,8 @@ fn cmd_recover(
     deleted: bool,
     deleted_partial: bool,
     carve: bool,
+    fragmented: bool,
+    fragmented_budget: Option<u64>,
     deleted_hints: bool,
     mft_carve: bool,
     dry_run: bool,
@@ -174,6 +186,8 @@ fn cmd_recover(
         deleted,
         deleted_partial,
         carve,
+        fragmented,
+        fragmented_budget,
         deleted_hints,
         mft_carve,
         dry_run,
@@ -195,7 +209,11 @@ fn cmd_recover(
         });
     }
     if carve {
-        extras.push("carve");
+        extras.push(if fragmented {
+            "carve+fragmented"
+        } else {
+            "carve"
+        });
     }
     let suffix = if extras.is_empty() {
         String::new()

@@ -1692,6 +1692,8 @@ mod tests {
             deleted_partial: false,
             carve: false,
             deleted_hints: false,
+            fragmented: false,
+            fragmented_budget: None,
             mft_carve: true,
             dry_run: false,
         };

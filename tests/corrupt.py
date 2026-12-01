@@ -20,9 +20,12 @@ Modes:
   pack-dir-mft - pad a resident-only directory MFT record so INDEX_ALLOCATION
                  + $I30 cannot fit (forces $ATTRIBUTE_LIST spill on convert)
   plant-jpeg   - write a tiny JPEG into a free cluster (for recover --carve)
+  plant-jpeg-frag - write a JPEG split across three discontiguous free
+                 clusters (for recover --carve --fragmented)
   usn-corrupt  - smash $UsnJrnl:$J header so fix --deep plans usn-reset
   reuse-clusters - mark free-record non-resident data LCNs allocated in $Bitmap
 """
+import hashlib
 import random
 import struct
 import sys
@@ -1040,6 +1043,71 @@ def main():
             f.seek(0)
             f.write(img)
             print(f"planted JPEG at LCN {free_lcn} (byte {off}, {len(payload)} bytes)")
+            return
+
+        elif mode == "plant-jpeg-frag":
+            # Write a JPEG split across three pairwise-discontiguous free
+            # clusters (header | entropy | entropy+EOI) so recover
+            # --carve --fragmented must reassemble it by block scoring.
+            def apply_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, usa_ofs + 2 * (i + 1))
+                    struct.pack_into("<H", rec, tail, saved)
+                return rec
+
+            f.seek(0)
+            img = bytearray(f.read())
+            off6 = rec0_off + 6 * rec_size
+            rec = apply_usa(bytearray(img[off6:off6 + rec_size]))
+            aoff = u16(rec, 20)
+            p = aoff
+            bits = None
+            data_runs_lcn0 = None
+            while p + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec, p)[0]
+                ln = struct.unpack_from("<I", rec, p + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                if t == 0x80 and rec[p + 9] == 0:
+                    if rec[p + 8] == 0:
+                        coff = u16(rec, p + 20)
+                        clen = struct.unpack_from("<I", rec, p + 16)[0]
+                        bits = bytes(rec[p + coff:p + coff + clen])
+                    else:
+                        rofs = u16(rec, p + 32)
+                        runs = decode_runlist(rec[p + rofs:p + ln])
+                        if runs and runs[0][0] is not None:
+                            data_runs_lcn0 = runs[0][0]
+                p += max(ln, 1)
+            if bits is None and data_runs_lcn0 is not None:
+                boff = data_runs_lcn0 * cluster
+                bits = bytes(img[boff:boff + cluster])
+            if not bits:
+                raise SystemExit("could not read $Bitmap for plant-jpeg-frag")
+            free = [lcn for lcn in range(1, min(len(bits) * 8, 100000))
+                    if bits[lcn // 8] & (1 << (lcn % 8)) == 0]
+            a = free[0]
+            b = next((l for l in free if l >= a + 2), None)
+            c = next((l for l in free if l >= b + 2), None) if b else None
+            if c is None:
+                raise SystemExit("not enough discontiguous free clusters")
+            rng = random.Random(1234)
+            hdr = bytes([0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00]) + bytes([0] * 64)
+            # Entropy filler avoids 0xFF so no false JPEG EOI markers appear.
+            mid = bytes((rng.getrandbits(8) % 255)
+                        for _ in range(2 * cluster + 96 - len(hdr) - 2))
+            jpeg = hdr + mid + bytes([0xFF, 0xD9])
+            parts = [jpeg[:cluster], jpeg[cluster:2 * cluster], jpeg[2 * cluster:]]
+            for lcn, part in zip((a, b, c), parts):
+                off = lcn * cluster
+                img[off:off + len(part)] = part
+            f.seek(0)
+            f.write(img)
+            print(f"planted fragmented JPEG at LCNs {a},{b},{c} (cluster size {cluster})")
+            print("sha256 " + hashlib.sha256(jpeg).hexdigest())
             return
 
         elif mode == "usn-corrupt":

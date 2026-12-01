@@ -1,7 +1,16 @@
-//! R4 signature carving over free clusters (PhotoRec-style, contiguous only).
+//! R4 signature carving over free clusters (PhotoRec-style).
+//!
+//! v0.5.0: contiguous-only carve. v0.8.0 (R6): opt-in fragmented carving via
+//! `--carve --fragmented` — greedy best-first chaining with a small beam over
+//! ordered bitmap-free cluster candidates, using per-signature `block_score`
+//! hooks and a whole-file `validate_final` acceptance gate. When `$Bitmap` is
+//! unavailable, `--fragmented` falls back to the contiguous carve (all-cluster
+//! beam search is too slow / false-positive prone).
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
+use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
 use crate::attr::types;
@@ -10,6 +19,33 @@ use crate::volume::MFT_BITMAP;
 use super::extract::{RecoverOptions, RecoverVolume};
 use super::manifest::{ManifestEntry, ManifestWriter, RecoverStatus};
 use super::reader::SectorReader;
+
+// ---------------------------------------------------------------------------
+// Signatures
+// ---------------------------------------------------------------------------
+
+/// Per-cluster plausibility scorer for fragmented reassembly.
+#[derive(Clone, Copy)]
+enum Scorer {
+    /// JPEG: entropy + marker walk.
+    Jpeg,
+    /// PNG: chunk-CRC continuation across the chain/buffer boundary.
+    Png,
+    /// ZIP: local-header continuation + entropy.
+    Zip,
+    /// Generic: byte entropy only.
+    Entropy,
+}
+
+/// Whole-file acceptance gate for fragmented reassembly.
+#[derive(Clone, Copy)]
+enum Validator {
+    Jpeg,
+    Png,
+    Zip,
+    /// Footer presence (always true for footer-less signatures).
+    Footer,
+}
 
 /// One built-in file signature.
 struct Sig {
@@ -20,6 +56,10 @@ struct Sig {
     footer: Option<&'static [u8]>,
     /// Max bytes to emit when no footer is found.
     max_len: u64,
+    /// v0.8.0 hook: per-cluster plausibility for fragmented reassembly.
+    scorer: Scorer,
+    /// v0.8.0 hook: whole-file acceptance gate for fragmented reassembly.
+    validator: Validator,
 }
 
 const SIGS: &[Sig] = &[
@@ -29,6 +69,8 @@ const SIGS: &[Sig] = &[
         header: &[0xFF, 0xD8, 0xFF],
         footer: Some(&[0xFF, 0xD9]),
         max_len: 32 * 1024 * 1024,
+        scorer: Scorer::Jpeg,
+        validator: Validator::Jpeg,
     },
     Sig {
         name: "png",
@@ -36,6 +78,8 @@ const SIGS: &[Sig] = &[
         header: &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
         footer: Some(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]),
         max_len: 64 * 1024 * 1024,
+        scorer: Scorer::Png,
+        validator: Validator::Png,
     },
     Sig {
         name: "gif",
@@ -43,6 +87,8 @@ const SIGS: &[Sig] = &[
         header: b"GIF8",
         footer: Some(&[0x00, 0x3B]),
         max_len: 16 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Footer,
     },
     Sig {
         name: "pdf",
@@ -50,6 +96,8 @@ const SIGS: &[Sig] = &[
         header: b"%PDF-",
         footer: Some(b"%%EOF"),
         max_len: 64 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Footer,
     },
     Sig {
         name: "zip",
@@ -57,6 +105,8 @@ const SIGS: &[Sig] = &[
         header: &[0x50, 0x4B, 0x03, 0x04],
         footer: Some(&[0x50, 0x4B, 0x05, 0x06]),
         max_len: 64 * 1024 * 1024,
+        scorer: Scorer::Zip,
+        validator: Validator::Zip,
     },
     Sig {
         name: "elf",
@@ -64,6 +114,8 @@ const SIGS: &[Sig] = &[
         header: &[0x7F, 0x45, 0x4C, 0x46],
         footer: None,
         max_len: 16 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Footer,
     },
     Sig {
         name: "pe",
@@ -71,12 +123,443 @@ const SIGS: &[Sig] = &[
         header: &[0x4D, 0x5A],
         footer: None,
         max_len: 16 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Footer,
     },
 ];
 
 fn match_sig(buf: &[u8]) -> Option<&'static Sig> {
     SIGS.iter().find(|s| buf.starts_with(s.header))
 }
+
+impl Sig {
+    /// v0.8.0 hook: score how plausible `buf` is as the next cluster of the
+    /// candidate chain in `ctx` (0.0 = implausible, 1.0 = verified).
+    fn block_score(&self, buf: &[u8], ctx: &ScoreCtx<'_>) -> f32 {
+        match self.scorer {
+            Scorer::Jpeg => jpeg_block_score(buf),
+            Scorer::Png => png_block_score(buf, ctx),
+            Scorer::Zip => zip_block_score(buf),
+            Scorer::Entropy => generic_block_score(buf),
+        }
+    }
+
+    /// v0.8.0 hook: whole-file acceptance gate for an assembled chain.
+    fn validate_final(&self, data: &[u8]) -> bool {
+        match self.validator {
+            Validator::Jpeg => jpeg_validate_final(data),
+            Validator::Png => png_validate_final(data),
+            Validator::Zip => zip_validate_final(data),
+            Validator::Footer => match self.footer {
+                Some(f) => find_in(data, f).is_some(),
+                None => true,
+            },
+        }
+    }
+
+    /// True when `block_score` depends on the chain contents (no per-cluster
+    /// score caching possible).
+    fn chain_dependent(&self) -> bool {
+        matches!(self.scorer, Scorer::Png)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scoring helpers
+// ---------------------------------------------------------------------------
+
+/// Context passed to `Sig::block_score` during fragmented reassembly.
+struct ScoreCtx<'a> {
+    /// The chain assembled so far (header cluster first).
+    chain: &'a [u8],
+}
+
+/// Scores below this are treated as "not a plausible continuation".
+const COLLAPSE_THRESHOLD: f32 = 0.2;
+/// Scores within this epsilon count as ties (contiguity then decides).
+const SCORE_TIE_EPS: f32 = 1e-4;
+/// Chunks larger than this are CRC-verified only in `validate_final`.
+const PNG_MAX_CRC_CHUNK: u64 = 256 * 1024;
+
+fn crc32_table() -> &'static [u32; 256] {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, e) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            *e = c;
+        }
+        t
+    })
+}
+
+/// Feed `data` into a running CRC-32 (IEEE) state (no start/final inversion).
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    let t = crc32_table();
+    for &b in data {
+        crc = (crc >> 8) ^ t[((crc ^ u32::from(b)) & 0xFF) as usize];
+    }
+    crc
+}
+
+#[cfg(test)]
+fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, data)
+}
+
+/// Shannon entropy of `buf` in bits per byte (0.0..=8.0).
+fn shannon_entropy(buf: &[u8]) -> f32 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for &b in buf {
+        counts[b as usize] += 1;
+    }
+    let n = buf.len() as f32;
+    let mut h = 0.0f32;
+    for &c in &counts {
+        if c == 0 {
+            continue;
+        }
+        let p = c as f32 / n;
+        h -= p * p.log2();
+    }
+    h
+}
+
+/// Free-space clusters are usually zero-padded past the file tail; scoring the
+/// zero prefix only would reward junk, so drop trailing zeros before entropy.
+fn trim_trailing_zeros(buf: &[u8]) -> &[u8] {
+    let mut end = buf.len();
+    while end > 0 && buf[end - 1] == 0 {
+        end -= 1;
+    }
+    &buf[..end]
+}
+
+// --- JPEG ------------------------------------------------------------------
+
+fn jpeg_block_score(buf: &[u8]) -> f32 {
+    let eff = trim_trailing_zeros(buf);
+    let h = shannon_entropy(eff) / 8.0;
+    0.75 * h + 0.25 * jpeg_marker_score(eff)
+}
+
+/// Fraction of plausible JPEG marker structures in `buf` (0.0..=1.0).
+fn jpeg_marker_score(buf: &[u8]) -> f32 {
+    // Marker bytes that carry a 2-byte length (SOFn, DHT, DAC, DQT, DNL, DRI,
+    // SOS, APPn, COM); everything else valid is standalone (RSTn, SOI, EOI, TEM).
+    const LENGTH_BEARING: std::ops::RangeInclusive<u8> = 0xC0..=0xFE;
+    let mut good = 0u32;
+    let mut judged = 0u32;
+    let mut i = 0usize;
+    while i + 2 <= buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = buf[i + 1];
+        if m == 0x00 || m == 0xFF {
+            i += 2; // entropy byte stuffing / fill
+            continue;
+        }
+        if m == 0x01 || m == 0xD8 || m == 0xD9 || (0xD0..=0xD7).contains(&m) {
+            good += 1;
+            judged += 1;
+            i += 2;
+            continue;
+        }
+        if LENGTH_BEARING.contains(&m) && i + 4 <= buf.len() {
+            let len = u16::from_be_bytes([buf[i + 2], buf[i + 3]]);
+            judged += 1;
+            if len >= 2 {
+                good += 1;
+                i = (i + 2 + len as usize).min(buf.len());
+            } else {
+                i += 2;
+            }
+        } else {
+            judged += 1; // invalid marker code
+            i += 2;
+        }
+    }
+    if judged == 0 {
+        0.0
+    } else {
+        good as f32 / judged as f32
+    }
+}
+
+fn jpeg_validate_final(data: &[u8]) -> bool {
+    // Whole-file gate: EOI reached.
+    find_in(data, &[0xFF, 0xD9]).is_some()
+}
+
+// --- PNG -------------------------------------------------------------------
+
+/// Structural state of a PNG byte stream at the end of the assembled chain.
+enum PngState {
+    /// Chain ends exactly at a chunk boundary.
+    Boundary,
+    /// Chain ends inside an 8-byte chunk header.
+    PartialHeader,
+    /// Chain ends inside chunk data or CRC.
+    MidChunk {
+        data_start: u64,
+        data_len: u64,
+        crc_pos: u64,
+    },
+    /// Chain is structurally implausible (bad chunk type / length).
+    Broken,
+}
+
+fn png_type_plausible(t: &[u8]) -> bool {
+    t.len() == 4 && t.iter().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Walk the chunk headers of `chain` (without re-verifying earlier chunk CRCs —
+/// every appended cluster was boundary-checked when it was appended, and
+/// `validate_final` re-verifies the whole stream).
+fn png_walk(chain: &[u8]) -> PngState {
+    if chain.len() < 8 {
+        return PngState::PartialHeader;
+    }
+    let n = chain.len() as u64;
+    let mut pos: u64 = 8;
+    loop {
+        if pos == n {
+            return PngState::Boundary;
+        }
+        if n - pos < 8 {
+            return PngState::PartialHeader;
+        }
+        let p = pos as usize;
+        let len = u32::from_be_bytes([chain[p], chain[p + 1], chain[p + 2], chain[p + 3]]) as u64;
+        if !png_type_plausible(&chain[p + 4..p + 8]) || len > 0x7FFF_FFFF {
+            return PngState::Broken;
+        }
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return PngState::Broken;
+        };
+        let crc_pos = data_end;
+        if n < crc_pos || n < crc_pos + 4 {
+            return PngState::MidChunk {
+                data_start,
+                data_len: len,
+                crc_pos,
+            };
+        }
+        pos = crc_pos + 4;
+    }
+}
+
+/// Read a big-endian u32 at stream offset `pos`, where the stream is the
+/// concatenation of `chain` then `buf`.
+fn stream_read_u32(chain: &[u8], buf: &[u8], pos: u64) -> Option<u32> {
+    let alen = chain.len() as u64;
+    let mut bytes = [0u8; 4];
+    for (k, slot) in bytes.iter_mut().enumerate() {
+        let p = pos + k as u64;
+        *slot = if p < alen {
+            *chain.get(p as usize)?
+        } else {
+            *buf.get((p - alen) as usize)?
+        };
+    }
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn png_block_score(buf: &[u8], ctx: &ScoreCtx<'_>) -> f32 {
+    let chain = ctx.chain;
+    match png_walk(chain) {
+        PngState::Broken => 0.0,
+        PngState::PartialHeader => 0.5 * shannon_entropy(trim_trailing_zeros(buf)) / 8.0,
+        PngState::Boundary => {
+            // `buf` must begin a fresh chunk header.
+            if buf.len() >= 8 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                if len <= 0x7FFF_FFFF && png_type_plausible(&buf[4..8]) {
+                    0.9
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        }
+        PngState::MidChunk {
+            data_start,
+            data_len,
+            crc_pos,
+        } => {
+            let chain_len = chain.len() as u64;
+            let stream_end = chain_len + buf.len() as u64;
+            let data_end = data_start + data_len;
+            if data_len <= PNG_MAX_CRC_CHUNK && crc_pos + 4 <= stream_end {
+                // CRC is reachable: verify the chunk that straddles the
+                // chain/buffer boundary — the strongest possible signal.
+                // PNG CRCs cover chunk type + data; the type is in the chain.
+                let mut crc = crc32_update(
+                    0xFFFF_FFFF,
+                    &chain[(data_start - 4) as usize..data_start as usize],
+                );
+                let in_chain_end = data_end.min(chain_len);
+                if data_start < in_chain_end {
+                    crc = crc32_update(crc, &chain[data_start as usize..in_chain_end as usize]);
+                }
+                if data_end > chain_len {
+                    crc = crc32_update(crc, &buf[..(data_end - chain_len) as usize]);
+                }
+                let computed = !crc;
+                match stream_read_u32(chain, buf, crc_pos) {
+                    Some(stored) if computed == stored => 1.0, // verified continuation
+                    Some(_) => 0.0, // CRC mismatch: wrong cluster
+                    None => 0.0,
+                }
+            } else {
+                // Chunk data extends beyond this cluster; CRC not decidable.
+                0.5 * shannon_entropy(trim_trailing_zeros(buf)) / 8.0
+            }
+        }
+    }
+}
+
+fn png_validate_final(data: &[u8]) -> bool {
+    // Whole-file gate: complete chunk CRC walk ending in IEND.
+    if data.len() < 8 {
+        return false;
+    }
+    let n = data.len();
+    let mut pos = 8usize;
+    let mut saw_iend = false;
+    loop {
+        if pos + 8 > n {
+            return false;
+        }
+        let len = u32::from_be_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ]) as usize;
+        let ctype = &data[pos + 4..pos + 8];
+        if !png_type_plausible(ctype) {
+            return false;
+        }
+        let Some(data_start) = pos.checked_add(8) else {
+            return false;
+        };
+        let Some(data_end) = data_start.checked_add(len) else {
+            return false;
+        };
+        if data_end + 4 > n {
+            return false; // truncated chunk
+        }
+        let stored = u32::from_be_bytes([
+            data[data_end],
+            data[data_end + 1],
+            data[data_end + 2],
+            data[data_end + 3],
+        ]);
+        // PNG chunk CRCs cover type + data.
+        let mut crc = crc32_update(0xFFFF_FFFF, ctype);
+        crc = crc32_update(crc, &data[data_start..data_end]);
+        if !crc != stored {
+            return false;
+        }
+        if ctype == b"IEND" {
+            saw_iend = true;
+        }
+        pos = data_end + 4;
+        if saw_iend {
+            return true;
+        }
+    }
+}
+
+// --- ZIP --------------------------------------------------------------------
+
+fn zip_local_header_plausible(buf: &[u8]) -> bool {
+    if buf.len() < 30 || !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return false;
+    }
+    let method = u16::from_le_bytes([buf[8], buf[9]]);
+    let fnlen = u16::from_le_bytes([buf[26], buf[27]]);
+    let eflen = u16::from_le_bytes([buf[28], buf[29]]);
+    method <= 99 && (1..1024).contains(&fnlen) && eflen < 1024
+}
+
+fn zip_block_score(buf: &[u8]) -> f32 {
+    let h = shannon_entropy(trim_trailing_zeros(buf)) / 8.0;
+    let mut s = 0.6 * h;
+    if zip_local_header_plausible(buf) {
+        s = s.max(0.9);
+    } else if buf.starts_with(&[0x50, 0x4B, 0x01, 0x02])
+        || buf.starts_with(&[0x50, 0x4B, 0x05, 0x06])
+        || buf.starts_with(&[0x50, 0x4B, 0x07, 0x08])
+    {
+        s = s.max(0.8);
+    } else if let Some(p) = find_in(buf, &[0x50, 0x4B, 0x03, 0x04]) {
+        if zip_local_header_plausible(&buf[p..]) {
+            s = s.max(0.7);
+        }
+    }
+    s
+}
+
+fn zip_validate_final(data: &[u8]) -> bool {
+    // Whole-file gate: EOCD present and the central directory it points at
+    // matches entry-by-entry.
+    let Some(eocd) = find_in(data, &[0x50, 0x4B, 0x05, 0x06]) else {
+        return false;
+    };
+    if eocd + 22 > data.len() {
+        return false; // EOCD record itself truncated
+    }
+    let total_entries = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        data[eocd + 12],
+        data[eocd + 13],
+        data[eocd + 14],
+        data[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        data[eocd + 16],
+        data[eocd + 17],
+        data[eocd + 18],
+        data[eocd + 19],
+    ]) as usize;
+    if cd_offset + 4 > eocd {
+        return false; // central directory outside the carved stream
+    }
+    if !data[cd_offset..].starts_with(&[0x50, 0x4B, 0x01, 0x02]) {
+        return false;
+    }
+    let mut pos = cd_offset;
+    for _ in 0..total_entries {
+        if pos + 46 > eocd || !data[pos..].starts_with(&[0x50, 0x4B, 0x01, 0x02]) {
+            return false;
+        }
+        let fnlen = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+        let eflen = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
+        let clen = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
+        pos += 46 + fnlen + eflen + clen;
+    }
+    pos == cd_offset + cd_size && pos <= eocd
+}
+
+fn generic_block_score(buf: &[u8]) -> f32 {
+    shannon_entropy(trim_trailing_zeros(buf)) / 8.0
+}
+
+// ---------------------------------------------------------------------------
+// Bitmap access
+// ---------------------------------------------------------------------------
 
 /// Load volume `$Bitmap` bits; `None` if unavailable.
 fn load_bitmap_bits<R: SectorReader>(vol: &RecoverVolume<R>) -> Option<Vec<u8>> {
@@ -94,6 +577,274 @@ fn bit_allocated(bits: &[u8], lcn: u64) -> bool {
 
 fn find_in(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+// ---------------------------------------------------------------------------
+// Fragmented reassembly (v0.8.0 / R6)
+// ---------------------------------------------------------------------------
+
+/// Beam width for the greedy best-first chain search.
+const BEAM_WIDTH: usize = 4;
+/// Default per-file cluster budget (`--fragmented-budget` overrides).
+const DEFAULT_FRAGMENT_BUDGET: u64 = 256;
+/// Upper bound on candidate clusters evaluated per beam step.
+const MAX_STEP_CANDIDATES: usize = 8192;
+/// How many footer-complete chains we run through `validate_final` at most.
+const MAX_VALIDATION_ATTEMPTS: usize = 16;
+
+/// One candidate reassembly chain in the beam.
+#[derive(Clone)]
+struct BeamChain {
+    lcns: Vec<u64>,
+    data: Vec<u8>,
+    /// Sum of per-cluster block scores of the appended clusters.
+    score: f32,
+    /// Footer found; `data` truncated at the footer.
+    complete: bool,
+}
+
+/// Result of a fragmented beam search.
+struct FragOutcome {
+    chain: BeamChain,
+    /// `chain.complete` and `Sig::validate_final` accepted it.
+    validated: bool,
+}
+
+fn contiguity(chain: &BeamChain) -> usize {
+    chain
+        .lcns
+        .windows(2)
+        .filter(|w| w[1] == w[0] + 1)
+        .count()
+}
+
+/// Truncate `data` at a footer located at `pos`. ZIP's EOCD footer carries an
+/// 18-byte body after its 4-byte signature; keep it so the record stays
+/// parseable (fragmented path only — contiguous output is unchanged).
+fn truncate_at_footer(sig: &Sig, data: &mut Vec<u8>, pos: usize) {
+    let tail = if sig.name == "zip" { 18 } else { 0 };
+    let footer_len = sig.footer.map(|f| f.len()).unwrap_or(0);
+    data.truncate((pos + footer_len + tail).min(data.len()));
+}
+
+/// Greedy best-first chaining with a small beam: from the header cluster,
+/// extend over `candidates` (ordered free LCNs, bitmap free runs first), keep
+/// the highest-scoring chains, stop at footer hit or score collapse. Ties
+/// break toward physically contiguous clusters (PhotoRec heuristic).
+fn beam_search(
+    sig: &Sig,
+    header_lcn: u64,
+    header_buf: &[u8],
+    candidates: &[u64],
+    width: usize,
+    budget: usize,
+    fetch: &dyn Fn(u64) -> Option<Vec<u8>>,
+) -> FragOutcome {
+    let budget = budget.max(1);
+    let width = width.max(1);
+    let pool = &candidates[..candidates.len().min(MAX_STEP_CANDIDATES)];
+    let chain_dependent = sig.chain_dependent();
+    let mut score_cache: HashMap<u64, f32> = HashMap::new();
+
+    // Footer already inside the header cluster: done immediately.
+    let mut data = header_buf.to_vec();
+    if let Some(footer) = sig.footer
+        && let Some(pos) = find_in(&data, footer)
+    {
+        truncate_at_footer(sig, &mut data, pos);
+        let validated = sig.validate_final(&data);
+        return FragOutcome {
+            chain: BeamChain {
+                lcns: vec![header_lcn],
+                data,
+                score: 0.0,
+                complete: true,
+            },
+            validated,
+        };
+    }
+
+    let mut beam = vec![BeamChain {
+        lcns: vec![header_lcn],
+        data,
+        score: 0.0,
+        complete: false,
+    }];
+    let mut finals: Vec<BeamChain> = Vec::new();
+
+    while !beam.is_empty() {
+        let mut next: Vec<BeamChain> = Vec::new();
+        for chain in std::mem::take(&mut beam) {
+            if chain.lcns.len() >= budget {
+                finals.push(chain);
+                continue;
+            }
+            let used: HashSet<u64> = chain.lcns.iter().copied().collect();
+            let last = *chain.lcns.last().unwrap_or(&header_lcn);
+
+            // Score every candidate cluster for this chain.
+            let mut scored: Vec<(f32, u64)> = Vec::new();
+            for &cand in pool {
+                if used.contains(&cand) {
+                    continue;
+                }
+                let cached = if chain_dependent {
+                    None
+                } else {
+                    score_cache.get(&cand).copied()
+                };
+                let s = match cached {
+                    Some(s) => s,
+                    None => {
+                        let Some(buf) = fetch(cand) else {
+                            continue;
+                        };
+                        let ctx = ScoreCtx {
+                            chain: &chain.data,
+                        };
+                        let s = sig.block_score(&buf, &ctx);
+                        if !chain_dependent {
+                            score_cache.insert(cand, s);
+                        }
+                        s
+                    }
+                };
+                if s >= COLLAPSE_THRESHOLD {
+                    scored.push((s, cand));
+                }
+            }
+
+            if scored.is_empty() {
+                // Score collapse: no plausible continuation for this chain.
+                finals.push(chain);
+                continue;
+            }
+
+            // Highest score first; near-ties break toward physical contiguity,
+            // then lower LCN.
+            scored.sort_by(|a, b| {
+                let (sa, la) = *a;
+                let (sb, lb) = *b;
+                if (sa - sb).abs() > SCORE_TIE_EPS {
+                    sb.total_cmp(&sa)
+                } else {
+                    let ca = la == last + 1;
+                    let cb = lb == last + 1;
+                    cb.cmp(&ca).then(la.cmp(&lb))
+                }
+            });
+            scored.truncate(width);
+
+            for (s, cand) in scored {
+                let Some(buf) = fetch(cand) else {
+                    continue;
+                };
+                let mut child = BeamChain {
+                    data: chain.data.clone(),
+                    lcns: chain.lcns.clone(),
+                    score: chain.score + s,
+                    complete: false,
+                };
+                child.data.extend_from_slice(&buf);
+                child.lcns.push(cand);
+                if let Some(footer) = sig.footer
+                    && let Some(pos) = find_in(&child.data, footer)
+                {
+                    truncate_at_footer(sig, &mut child.data, pos);
+                    child.complete = true;
+                    finals.push(child);
+                } else {
+                    next.push(child);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        next.sort_by(|a, b| b.score.total_cmp(&a.score));
+        next.truncate(width);
+        beam = next;
+    }
+
+    // Selection: a footer-complete chain that passes the whole-file gate wins;
+    // otherwise the highest-scoring final (ties toward contiguity).
+    finals.sort_by(|a, b| {
+        b.complete
+            .cmp(&a.complete)
+            .then(b.score.total_cmp(&a.score))
+            .then(contiguity(b).cmp(&contiguity(a)))
+    });
+    let mut validated = false;
+    let mut best: Option<&BeamChain> = None;
+    let mut attempts = 0;
+    for f in &finals {
+        if !f.complete {
+            break; // completes are sorted first
+        }
+        attempts += 1;
+        if sig.validate_final(&f.data) {
+            best = Some(f);
+            validated = true;
+            break;
+        }
+        if attempts >= MAX_VALIDATION_ATTEMPTS {
+            break;
+        }
+    }
+    let chain = best
+        .or_else(|| finals.first())
+        .expect("beam always yields at least the header chain")
+        .clone();
+    FragOutcome { chain, validated }
+}
+
+// ---------------------------------------------------------------------------
+// Carve driver
+// ---------------------------------------------------------------------------
+
+/// Emit one carved file (shared by the contiguous and fragmented paths).
+fn emit_carved(
+    opts: &RecoverOptions,
+    manifest: &mut ManifestWriter,
+    counters: &mut [u64],
+    sig: &Sig,
+    sig_idx: usize,
+    data: &[u8],
+    status: RecoverStatus,
+    reason: String,
+) -> anyhow::Result<()> {
+    counters[sig_idx] += 1;
+    let n = counters[sig_idx];
+    let rel = format!("carved/{}/{:05}.{}", sig.name, n, sig.ext);
+    let size = data.len() as u64;
+    let sha = if opts.hash {
+        let mut h = Sha256::new();
+        h.update(data);
+        Some(format!("{:x}", h.finalize()))
+    } else {
+        None
+    };
+
+    if !opts.dry_run {
+        let abs = opts.output.join(&rel);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut f = File::create(&abs)?;
+        f.write_all(data)?;
+    }
+
+    manifest.write_entry(&ManifestEntry {
+        path: rel,
+        mft_record: 0,
+        size,
+        status,
+        stream: None,
+        sha256: sha,
+        unreadable: vec![],
+        reason: Some(reason),
+    })?;
+    Ok(())
 }
 
 /// Carve free (or all, when bitmap missing) clusters for known signatures.
@@ -118,6 +869,31 @@ pub fn carve_clusters<R: SectorReader>(
     let cluster = vol.bytes_per_cluster.max(512);
     let disk_size = vol.reader.size();
     let total_clusters = disk_size / cluster;
+    // Prefer the caller-supplied $Bitmap (mft-carve mode loads it from the
+    // carved record 6); otherwise fall back to reading it via the MFT.
+    let bitmap = bitmap.or_else(|| load_bitmap_bits(vol));
+    // Fragmented reassembly needs an ordered candidate pool from $Bitmap;
+    // without it, fall back to the contiguous carve (documented limitation).
+    let frag_active = opts.fragmented && bitmap.is_some();
+    if opts.fragmented && bitmap.is_none() {
+        eprintln!(
+            "note: $Bitmap unavailable; --fragmented falls back to contiguous carve"
+        );
+    }
+    let free_list: Vec<u64> = if frag_active {
+        let bits = bitmap.as_ref().expect("checked above");
+        (1..total_clusters)
+            .filter(|&lcn| !bit_allocated(bits, lcn))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let budget = opts
+        .fragmented_budget
+        .unwrap_or(DEFAULT_FRAGMENT_BUDGET)
+        .clamp(1, 65536) as usize;
+    let cache: std::cell::RefCell<HashMap<u64, Option<Vec<u8>>>> =
+        std::cell::RefCell::new(HashMap::new());
     let carve_root = opts.output.join("carved");
     if !opts.dry_run {
         fs::create_dir_all(&carve_root)?;
@@ -155,7 +931,76 @@ pub fn carve_clusters<R: SectorReader>(
         };
         let sig_idx = SIGS.iter().position(|s| s.name == sig.name).unwrap_or(0);
 
-        // Grow contiguous free run until footer or max_len.
+        // --- Fragmented path (v0.8.0): beam-search reassembly. ---
+        if frag_active {
+            let fetch = |cand: u64| -> Option<Vec<u8>> {
+                let mut cache = cache.borrow_mut();
+                if let Some(hit) = cache.get(&cand) {
+                    return hit.clone();
+                }
+                let coff = cand * cluster;
+                let v = if coff + cluster > disk_size {
+                    None
+                } else {
+                    let mut b = vec![0u8; cluster as usize];
+                    vol.reader.clear_unreadable();
+                    vol.reader
+                        .read_exact_at(&mut b, coff)
+                        .ok()
+                        .map(|()| b)
+                };
+                cache.insert(cand, v.clone());
+                v
+            };
+            let out = beam_search(
+                sig,
+                lcn,
+                &cluster_buf,
+                &free_list,
+                BEAM_WIDTH,
+                budget,
+                &fetch,
+            );
+            let status = if out.validated {
+                RecoverStatus::CarvedFrag
+            } else {
+                RecoverStatus::CarvedPartial
+            };
+            let mut lcn_list = out
+                .chain
+                .lcns
+                .iter()
+                .take(12)
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if out.chain.lcns.len() > 12 {
+                lcn_list.push_str(",…");
+            }
+            let reason = format!(
+                "fragmented signature {} across {} cluster(s) [{}] (score {:.2}, {})",
+                sig.name,
+                out.chain.lcns.len(),
+                lcn_list,
+                out.chain.score,
+                if out.validated { "reassembled" } else { "partial" }
+            );
+            emit_carved(
+                opts,
+                manifest,
+                &mut counters,
+                sig,
+                sig_idx,
+                &out.chain.data,
+                status,
+                reason,
+            )?;
+            carved += 1;
+            lcn += 1;
+            continue;
+        }
+
+        // --- Contiguous path (unchanged default). ---
         let mut data = cluster_buf.clone();
         let mut end_lcn = lcn;
         let mut done = false;
@@ -202,45 +1047,25 @@ pub fn carve_clusters<R: SectorReader>(
             data.truncate(sig.max_len as usize);
         }
 
-        counters[sig_idx] += 1;
-        let n = counters[sig_idx];
-        let rel = format!("carved/{}/{:05}.{}", sig.name, n, sig.ext);
-        let abs = opts.output.join(&rel);
         let size = data.len() as u64;
-        let sha = if opts.hash {
-            let mut h = Sha256::new();
-            h.update(&data);
-            Some(format!("{:x}", h.finalize()))
-        } else {
-            None
-        };
-
-        if !opts.dry_run {
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut f = File::create(&abs)?;
-            f.write_all(&data)?;
-        }
-
-        let entry = ManifestEntry {
-            path: rel,
-            mft_record: 0,
-            size,
-            status: RecoverStatus::Carved,
-            stream: None,
-            sha256: sha,
-            unreadable: vec![],
-            reason: Some(format!(
-                "signature {} at LCN {}..{} (byte {}..{})",
-                sig.name,
-                lcn,
-                end_lcn,
-                lcn * cluster,
-                lcn * cluster + size
-            )),
-        };
-        manifest.write_entry(&entry)?;
+        let reason = format!(
+            "signature {} at LCN {}..{} (byte {}..{})",
+            sig.name,
+            lcn,
+            end_lcn,
+            lcn * cluster,
+            lcn * cluster + size
+        );
+        emit_carved(
+            opts,
+            manifest,
+            &mut counters,
+            sig,
+            sig_idx,
+            &data,
+            RecoverStatus::Carved,
+            reason,
+        )?;
         carved += 1;
         lcn = end_lcn + 1;
     }
@@ -249,7 +1074,43 @@ pub fn carve_clusters<R: SectorReader>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::discovery::DiscoveredLayout;
+    use super::super::reader::MemImage;
     use super::*;
+
+    // ---- deterministic pseudo-random bytes (xorshift64*); avoids 0xFF so
+    // synthetic entropy data never forms false JPEG markers ----
+    fn rand_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(0x2545_F491_4F6C_DD1D).max(1);
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            out.push((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8 % 255);
+        }
+        out
+    }
+
+    fn png_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut c = Vec::with_capacity(12 + data.len());
+        c.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        c.extend_from_slice(ctype);
+        c.extend_from_slice(data);
+        // PNG chunk CRC covers type + data.
+        let mut crc = crc32_update(0xFFFF_FFFF, ctype);
+        crc = crc32_update(crc, data);
+        c.extend_from_slice(&(!crc).to_be_bytes());
+        c
+    }
+
+    fn png_sig() -> Vec<u8> {
+        vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    }
+
+    fn sig_by_name(name: &str) -> &'static Sig {
+        SIGS.iter().find(|s| s.name == name).expect("sig")
+    }
 
     #[test]
     fn matches_jpeg_png_pdf() {
@@ -266,5 +1127,487 @@ mod tests {
     fn find_footer() {
         let data = b"xxxx\xFF\xD9yyyy";
         assert_eq!(find_in(data, &[0xFF, 0xD9]), Some(4));
+    }
+
+    #[test]
+    fn crc32_known_vectors() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        // update() composes like a one-shot pass
+        let a = crc32_ieee(b"hello world");
+        let b = !crc32_update(crc32_update(0xFFFF_FFFF, b"hello "), b"world");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn entropy_bounds() {
+        assert_eq!(shannon_entropy(&[0u8; 4096]), 0.0);
+        assert!(shannon_entropy(&rand_bytes(4096, 7)) > 7.5);
+        // trailing zero trim keeps tail clusters scoreable: the diluted
+        // full-cluster entropy is far below the trimmed prefix entropy.
+        let mut tail = rand_bytes(76, 9);
+        tail.extend_from_slice(&[0u8; 4020]);
+        let trimmed = shannon_entropy(trim_trailing_zeros(&tail));
+        assert!(trimmed > 5.0, "trimmed entropy {trimmed}");
+        assert!(shannon_entropy(&tail) < trimmed);
+        assert!(trim_trailing_zeros(&[0u8; 4096]).is_empty());
+    }
+
+    // ---- PNG scorer / validator ----
+
+    #[test]
+    fn png_block_score_crc_continuation() {
+        let sig = png_sig();
+        let idat = rand_bytes(48, 3);
+        let mut png = sig.clone();
+        png.extend_from_slice(&png_chunk(b"IHDR", &[1, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0, 1]));
+        png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        png.extend_from_slice(&png_chunk(b"IEND", b""));
+
+        // Chain cut mid-IDAT; correct continuation → CRC verifies.
+        let cut = 8 + 25 + 20; // sig + IHDR + 20 bytes of IDAT header+data
+        let chain = png[..cut].to_vec();
+        let right = png[cut..].to_vec();
+        let ctx = ScoreCtx { chain: &chain };
+        assert!(png_block_score(&right, &ctx) == 1.0);
+
+        // Wrong cluster → CRC mismatch → 0.
+        let wrong = rand_bytes(right.len(), 99);
+        assert!(png_block_score(&wrong, &ctx) == 0.0);
+
+        // Continuation too short to reach the CRC → neutral entropy blend.
+        let ctx_short = ScoreCtx {
+            chain: &png[..cut + 28],
+        };
+        let two = png[cut + 28..cut + 30].to_vec();
+        let s = png_block_score(&two, &ctx_short);
+        assert!((0.0..0.9).contains(&s), "neutral score was {s}");
+
+        // Chain ends exactly at a chunk boundary: buf must start a valid header.
+        let boundary = png[..8 + 25].to_vec();
+        let ctx_b = ScoreCtx { chain: &boundary };
+        assert!(png_block_score(&png_chunk(b"IDAT", &idat)[..8], &ctx_b) == 0.9);
+        assert!(png_block_score(&[0u8, 0u8, 9u8, 9u8, 0u8, 1u8, 2u8, 3u8], &ctx_b) == 0.0);
+    }
+
+    #[test]
+    fn png_validate_final_walk() {
+        let sig = png_sig();
+        let mut png = sig.clone();
+        png.extend_from_slice(&png_chunk(b"IHDR", &[1, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0, 1]));
+        png.extend_from_slice(&png_chunk(b"IDAT", &rand_bytes(64, 11)));
+        png.extend_from_slice(&png_chunk(b"IEND", b""));
+        assert!(png_validate_final(&png));
+
+        // Corrupt one IDAT data byte → CRC walk fails.
+        let mut bad = png.clone();
+        let p = bad.len() - 32; // inside IDAT data (IEND is the last 12 bytes)
+        bad[p] ^= 0xFF;
+        assert!(!png_validate_final(&bad));
+
+        // Missing IEND → not accepted.
+        let noend: Vec<u8> = png[..png.len() - 12].to_vec();
+        assert!(!png_validate_final(&noend));
+    }
+
+    // ---- JPEG scorer / validator ----
+
+    #[test]
+    fn jpeg_scorer_entropy_and_markers() {
+        // Zero cluster collapses.
+        assert!(jpeg_block_score(&[0u8; 4096]) < COLLAPSE_THRESHOLD);
+        // Pure entropy data scores well below 1.0 (no markers).
+        let s = jpeg_block_score(&rand_bytes(4096, 21));
+        assert!((0.7..0.8).contains(&s), "entropy-only score {s}");
+        // Marker-rich buffer scores higher than entropy alone.
+        let mut markerish = vec![0xFF, 0xD8];
+        for _ in 0..16 {
+            markerish.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x45]);
+            markerish.extend_from_slice(&rand_bytes(0x43, 33));
+        }
+        markerish.extend_from_slice(&rand_bytes(4096 - markerish.len(), 35));
+        let m = jpeg_block_score(&markerish);
+        assert!(m > 0.9, "marker-rich score {m}");
+    }
+
+    #[test]
+    fn jpeg_validate_final_eoi() {
+        let sig = sig_by_name("jpeg");
+        let mut j = vec![0xFF, 0xD8, 0xFF];
+        j.extend_from_slice(&rand_bytes(600, 41));
+        assert!(!sig.validate_final(&j));
+        j.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(sig.validate_final(&j));
+    }
+
+    // ---- ZIP scorer / validator ----
+
+    fn make_zip() -> Vec<u8> {
+        // Minimal store-method archive: local header + central dir + EOCD.
+        let name = b"a.txt";
+        let body = b"hello fragmented world";
+        let mut z = Vec::new();
+        z.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        z.extend_from_slice(&20u16.to_le_bytes()); // version
+        z.extend_from_slice(&0u16.to_le_bytes()); // flags
+        z.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        z.extend_from_slice(&0u16.to_le_bytes()); // time
+        z.extend_from_slice(&0u16.to_le_bytes()); // date
+        z.extend_from_slice(&crc32_ieee(body).to_le_bytes());
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes()); // csize
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes()); // usize
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        z.extend_from_slice(name);
+        z.extend_from_slice(body);
+        let cd_offset = z.len();
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+        cd.extend_from_slice(&0u16.to_le_bytes()); // method
+        cd.extend_from_slice(&0u16.to_le_bytes()); // time
+        cd.extend_from_slice(&0u16.to_le_bytes()); // date
+        cd.extend_from_slice(&crc32_ieee(body).to_le_bytes());
+        cd.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+        cd.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+        cd.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+        cd.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        cd.extend_from_slice(name);
+        z.extend_from_slice(&cd);
+        z.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        z.extend_from_slice(&0u16.to_le_bytes()); // disk
+        z.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        z.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        z.extend_from_slice(&1u16.to_le_bytes()); // total entries
+        z.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        z
+    }
+
+    #[test]
+    fn zip_block_score_continuation() {
+        let zip = make_zip();
+        assert!(zip_block_score(&zip) >= 0.9);
+        assert!(zip_block_score(&[0u8; 4096]) < COLLAPSE_THRESHOLD);
+        // Compressed-looking data without structure scores mid-range.
+        let s = zip_block_score(&rand_bytes(4096, 51));
+        assert!((0.5..0.75).contains(&s), "zip entropy score {s}");
+    }
+
+    #[test]
+    fn zip_validate_final_eocd_and_central_directory() {
+        let zip = make_zip();
+        let sig = sig_by_name("zip");
+        // Truncate at the EOCD signature plus its 18-byte body, as the beam does.
+        let pos = find_in(&zip, &[0x50, 0x4B, 0x05, 0x06]).unwrap();
+        let mut data = zip.clone();
+        truncate_at_footer(sig, &mut data, pos);
+        assert_eq!(data, zip);
+        assert!(sig.validate_final(&data));
+
+        // Wrong central-directory offset → rejected.
+        let mut bad = zip.clone();
+        let e = find_in(&bad, &[0x50, 0x4B, 0x05, 0x06]).unwrap();
+        bad[e + 16] = 0x01; // cd_offset += 1
+        assert!(!zip_validate_final(&bad));
+
+        // Wrong entry count → rejected.
+        let mut bad2 = zip.clone();
+        bad2[e + 10] = 0x02; // total entries = 2
+        assert!(!zip_validate_final(&bad2));
+
+        // No EOCD at all → rejected.
+        assert!(!zip_validate_final(&zip[..e]));
+    }
+
+    // ---- beam behaviour ----
+
+    fn fetch_map(map: &HashMap<u64, Vec<u8>>) -> impl Fn(u64) -> Option<Vec<u8>> + '_ {
+        move |lcn| map.get(&lcn).cloned()
+    }
+
+    #[test]
+    fn beam_survives_adversarial_decoy_scores() {
+        // Adversarial setup with the chain-dependent PNG scorer: the decoy
+        // cluster scores identically (0.9) to the true continuation at step 1
+        // but corrupts the chunk stream, so every later candidate scores 0
+        // (dead end). Greedy width-1 dies on the decoy; the beam keeps the
+        // true path alive and it completes with a verified CRC walk.
+        let sig = sig_by_name("png");
+        let mut hdr = png_sig();
+        hdr.extend_from_slice(&png_chunk(b"IHDR", &[1, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0, 1]));
+        // True continuation: IDAT (valid CRC) + IEND in one cluster.
+        let idat = rand_bytes(48, 131);
+        let mut cont = png_chunk(b"IDAT", &idat);
+        cont.extend_from_slice(&png_chunk(b"IEND", b""));
+        // Decoy: plausible chunk header, bogus body, then a chunk length with
+        // the high bit set so any walk past it is structurally Broken.
+        let mut decoy = Vec::new();
+        decoy.extend_from_slice(&48u32.to_be_bytes());
+        decoy.extend_from_slice(b"IDAT");
+        decoy.extend_from_slice(&rand_bytes(48, 133)); // data with a bogus CRC
+        decoy.extend_from_slice(&rand_bytes(4, 135)); // bogus CRC
+        decoy.extend_from_slice(&[0x80, 0x00, 0x00, 0x00]); // impossible length
+        decoy.extend_from_slice(&rand_bytes(100, 137));
+        assert!(png_block_score(&decoy, &ScoreCtx { chain: &hdr }) == 0.9);
+        assert!(png_block_score(&cont, &ScoreCtx { chain: &hdr }) == 0.9);
+
+        let map: HashMap<u64, Vec<u8>> = HashMap::from([
+            (10u64, hdr.clone()),
+            (20u64, decoy),
+            (30u64, cont.clone()),
+        ]);
+        let fetch = fetch_map(&map);
+        let candidates = [20u64, 30u64];
+
+        // Greedy (width 1): the tie at 0.9 falls to the lower LCN — the decoy —
+        // and the chain dead-ends without a footer.
+        let greedy = beam_search(sig, 10, &map[&10], &candidates, 1, 8, &fetch);
+        assert!(!greedy.validated);
+        assert_eq!(greedy.chain.lcns, vec![10, 20]);
+
+        // Beam (width 4): both candidates extend; only the true chain
+        // completes and validates.
+        let out = beam_search(sig, 10, &map[&10], &candidates, BEAM_WIDTH, 8, &fetch);
+        assert!(out.validated);
+        assert_eq!(out.chain.lcns, vec![10, 30]);
+        assert!(out.chain.data.starts_with(&hdr));
+        assert!(out.chain.data.ends_with(&cont));
+        assert_eq!(out.chain.data.len(), hdr.len() + cont.len());
+    }
+
+    #[test]
+    fn beam_tie_break_prefers_contiguous_cluster() {
+        let sig = sig_by_name("jpeg");
+        let mut hdr = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        hdr.extend_from_slice(&rand_bytes(4089, 81));
+        let same = rand_bytes(4096, 83); // identical content → identical scores
+        let map: HashMap<u64, Vec<u8>> =
+            HashMap::from([(50u64, hdr), (51u64, same.clone()), (70u64, same)]);
+        let fetch = fetch_map(&map);
+        // width 1 + budget 2: only the single best candidate is appended, so
+        // the tie-break alone decides between LCN 70 and contiguous LCN 51.
+        let out = beam_search(sig, 50, &map[&50], &[70, 51], 1, 2, &fetch);
+        assert_eq!(out.chain.lcns, vec![50, 51]);
+    }
+
+    #[test]
+    fn beam_enforces_cluster_budget() {
+        let sig = sig_by_name("jpeg");
+        let mut hdr = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        hdr.extend_from_slice(&rand_bytes(4089, 91));
+        let same = rand_bytes(4096, 93); // identical scores → deterministic ties
+        let map: HashMap<u64, Vec<u8>> = HashMap::from([
+            (10u64, hdr),
+            (11u64, same.clone()),
+            (21u64, same.clone()),
+            (22u64, same),
+        ]);
+        let fetch = fetch_map(&map);
+        // Budget 2 = header + one cluster; the endless high-entropy pool must
+        // not extend the chain past it.
+        let out = beam_search(sig, 10, &map[&10], &[11, 21, 22], BEAM_WIDTH, 2, &fetch);
+        assert!(!out.chain.complete);
+        assert!(!out.validated);
+        assert_eq!(out.chain.lcns.len(), 2);
+        // Final tie-break among equal incomplete chains favors contiguity.
+        assert_eq!(out.chain.lcns, vec![10, 11]);
+    }
+
+    #[test]
+    fn beam_stops_on_score_collapse() {
+        let sig = sig_by_name("jpeg");
+        let mut hdr = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        hdr.extend_from_slice(&rand_bytes(4089, 101));
+        let map: HashMap<u64, Vec<u8>> = HashMap::from([
+            (10u64, hdr),
+            (11u64, rand_bytes(4096, 103)), // plausible continuation
+            (12u64, vec![0u8; 4096]),       // zero cluster → collapse
+            (13u64, vec![0u8; 4096]),       // zero cluster → collapse
+        ]);
+        let fetch = fetch_map(&map);
+        let out = beam_search(sig, 10, &map[&10], &[11, 12, 13], BEAM_WIDTH, 16, &fetch);
+        assert_eq!(out.chain.lcns, vec![10, 11]);
+        assert!(!out.validated);
+    }
+
+    #[test]
+    fn beam_completes_footer_within_header_cluster() {
+        let sig = sig_by_name("jpeg");
+        let mut hdr = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        hdr.extend_from_slice(&[0u8; 64]);
+        hdr.extend_from_slice(&[0xFF, 0xD9]);
+        let map: HashMap<u64, Vec<u8>> = HashMap::from([(10u64, hdr.clone())]);
+        let fetch = fetch_map(&map);
+        let out = beam_search(sig, 10, &hdr, &[], BEAM_WIDTH, 4, &fetch);
+        assert!(out.chain.complete);
+        assert!(out.validated);
+        assert_eq!(out.chain.lcns, vec![10]);
+        assert_eq!(out.chain.data, hdr);
+    }
+
+    // ---- end-to-end over synthetic volumes ----
+
+    fn test_opts(out: &std::path::Path, fragmented: bool, budget: Option<u64>) -> RecoverOptions {
+        RecoverOptions {
+            output: out.to_path_buf(),
+            rescue: false,
+            hash: true,
+            include: None,
+            max_size: None,
+            deleted: false,
+            deleted_partial: false,
+            carve: true,
+            deleted_hints: false,
+            mft_carve: false,
+            fragmented,
+            fragmented_budget: budget,
+            dry_run: false,
+        }
+    }
+
+    fn empty_layout(bpc: u64) -> DiscoveredLayout {
+        DiscoveredLayout {
+            bytes_per_sector: 512,
+            bytes_per_cluster: bpc,
+            mft_record_size: 1024,
+            mft_byte_offset: 0,
+            mft_runs: vec![],
+            total_sectors: 0,
+        }
+    }
+
+    #[test]
+    fn fragmented_without_bitmap_falls_back_to_contiguous() {
+        // No usable MFT → no $Bitmap → --fragmented must use the contiguous
+        // path (documented limitation) and stay byte-identical to the default.
+        let cluster = 4096usize;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        jpeg.extend_from_slice(&rand_bytes(64, 111));
+        jpeg.extend_from_slice(&rand_bytes(cluster + 512 - jpeg.len() - 2, 113));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let mut img = vec![0u8; cluster * 8];
+        img[cluster..cluster + jpeg.len()].copy_from_slice(&jpeg); // LCN 1..2+
+
+        let out1 = std::env::temp_dir().join("chkntfs_frag_fallback1");
+        let out2 = std::env::temp_dir().join("chkntfs_frag_fallback2");
+        let _ = fs::remove_dir_all(&out1);
+        let _ = fs::remove_dir_all(&out2);
+
+        let run = |out: &std::path::Path, fragmented: bool| {
+            let vol = RecoverVolume::from_discovered(
+                MemImage::new(img.clone()),
+                empty_layout(cluster as u64),
+            );
+            let opts = test_opts(out, fragmented, None);
+            let mut manifest = ManifestWriter::create(out, 512).unwrap();
+            let n = carve_free_clusters(&vol, &opts, &mut manifest).unwrap();
+            let (mpath, stats) = manifest.finish().unwrap();
+            (n, mpath, stats)
+        };
+
+        let (n1, m1, stats1) = run(&out1, true);
+        let (n2, m2, _stats2) = run(&out2, false);
+        assert_eq!(n1, n2);
+        assert_eq!(n1, 1);
+        assert_eq!(stats1.carved, 1);
+        assert_eq!(stats1.carved_frag, 0); // fell back, no reassembly attempt
+        // Identical output bytes and manifest for both modes.
+        assert_eq!(fs::read(m1).unwrap(), fs::read(m2).unwrap());
+        let carved = out1.join("carved/jpeg/00001.jpg");
+        assert_eq!(fs::read(&carved).unwrap(), jpeg);
+        let man = fs::read_to_string(out1.join("recover-manifest.jsonl")).unwrap();
+        assert!(man.contains("\"carved\""));
+        let _ = fs::remove_dir_all(&out1);
+        let _ = fs::remove_dir_all(&out2);
+    }
+
+    #[test]
+    fn fragmented_end_to_end_reassembles_split_jpeg() {
+        let src = std::path::Path::new("tests/fixtures/pop.img");
+        if !src.exists() {
+            eprintln!("skip: pop.img not built");
+            return;
+        }
+        // Real volume structure (so $Bitmap loads), but everything happens in
+        // memory — the source image is never written (read-only guarantee).
+        let boot_vol =
+            RecoverVolume::from_disk_boot(crate::disk::Disk::open_ro(src).unwrap()).unwrap();
+        let layout = DiscoveredLayout {
+            bytes_per_sector: boot_vol.bytes_per_sector,
+            bytes_per_cluster: boot_vol.bytes_per_cluster,
+            mft_record_size: boot_vol.mft_record_size,
+            mft_byte_offset: 0,
+            mft_runs: boot_vol.mft_runs.clone(),
+            total_sectors: 0,
+        };
+        let img_bytes = fs::read(src).unwrap();
+        let vol =
+            RecoverVolume::from_discovered(MemImage::new(img_bytes), layout);
+        let bits = load_bitmap_bits(&vol).expect("pop.img must have a $Bitmap");
+        let cluster = vol.bytes_per_cluster as usize;
+
+        // Three pairwise discontiguous free clusters near the start of the
+        // first free run (inside the beam candidate pool).
+        let free: Vec<u64> = (1..(vol.reader.size() / cluster as u64))
+            .filter(|&lcn| !bit_allocated(&bits, lcn))
+            .take(64)
+            .collect();
+        let a = free[0];
+        let b = *free.iter().find(|&&l| l >= a + 2).expect("second free run");
+        let c = *free.iter().find(|&&l| l >= b + 2).expect("third free run");
+
+        // JPEG split across the three clusters: header | entropy | entropy+EOI.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        jpeg.extend_from_slice(&rand_bytes(64, 121));
+        let tail_len = 2 * cluster + 96 - jpeg.len() - 2;
+        let mut mid = rand_bytes(tail_len, 123);
+        mid[0] = 0x42; // continuation clusters must not look like new headers
+        jpeg.extend_from_slice(&mid);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(jpeg.len(), 2 * cluster + 96);
+        let (p0, rest) = jpeg.split_at(cluster);
+        let (p1, p2) = rest.split_at(cluster);
+        {
+            let mut data = vol.reader.data.borrow_mut();
+            for (lcn, part) in [(a, p0), (b, p1), (c, p2)] {
+                let off = lcn as usize * cluster;
+                data[off..off + part.len()].copy_from_slice(part);
+            }
+        }
+
+        let out = std::env::temp_dir().join("chkntfs_frag_e2e");
+        let _ = fs::remove_dir_all(&out);
+        let opts = test_opts(&out, true, None);
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        let n = carve_free_clusters(&vol, &opts, &mut manifest).unwrap();
+        let (mpath, stats) = manifest.finish().unwrap();
+        assert!(n >= 1, "expected at least the planted JPEG, carved {n}");
+        assert!(
+            stats.carved_frag >= 1,
+            "expected a carved-frag reassembly, got {stats:?}"
+        );
+
+        // The planted bytes must have been reassembled verbatim.
+        let files = fs::read_dir(out.join("carved/jpeg")).unwrap();
+        let mut found = false;
+        for f in files.flatten() {
+            if fs::read(f.path()).unwrap() == jpeg {
+                found = true;
+            }
+        }
+        assert!(found, "reassembled JPEG not found under carved/jpeg");
+        let man = fs::read_to_string(&mpath).unwrap();
+        assert!(man.contains("\"carved-frag\""));
+        assert!(!man.contains("\"carved-partial\""));
+        let _ = fs::remove_dir_all(&out);
     }
 }

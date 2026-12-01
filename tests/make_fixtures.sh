@@ -470,6 +470,41 @@ else
   pass "plant-jpeg skipped (bitmap unreadable)"
 fi
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img" "$FIX/carve.img" "$FIX/usn.img"
-rm -rf "$FIX/recover_ads" "$FIX/recover_deleted" "$FIX/recover_reuse_skip" "$FIX/recover_reuse_partial" "$FIX/deleted_expect" "$FIX/recover_carve"
+echo "== scenario R6: fragmented carve reassembly (--carve --fragmented)"
+cp "$FIX/pop.img" "$FIX/carvefrag.img" 2>/dev/null || {
+  truncate -s 16M "$FIX/carvefrag.img"
+  mkntfs -F -f -L carvetest "$FIX/carvefrag.img" >/dev/null
+}
+if FRAGLOG=$(python3 tests/corrupt.py "$FIX/carvefrag.img" plant-jpeg-frag 2>/dev/null); then
+  WANTSHA=$(echo "$FRAGLOG" | grep -oE '[0-9a-f]{64}' | head -1)
+  OUT_FRAG="$FIX/recover_carvefrag"
+  rm -rf "$OUT_FRAG"
+  $BIN recover "$FIX/carvefrag.img" --output "$OUT_FRAG" --carve --fragmented --hash >/dev/null \
+    || fail "fragmented carve failed"
+  if grep -q "$WANTSHA" "$OUT_FRAG/recover-manifest.jsonl"; then
+    pass "fragmented JPEG reassembled byte-identical (carved-frag)"
+  else
+    fail "fragmented carve did not reassemble the planted JPEG"
+  fi
+  if ! grep -q '"status":"carved-frag"' "$OUT_FRAG/recover-manifest.jsonl"; then
+    fail "manifest missing carved-frag status"
+  fi
+  # Budget cap: with one cluster past the header the three-cluster chain is
+  # unreachable, so the reassembly must NOT match the planted bytes.
+  OUT_FRAG2="$FIX/recover_carvefrag_budget"
+  rm -rf "$OUT_FRAG2"
+  $BIN recover "$FIX/carvefrag.img" --output "$OUT_FRAG2" --carve --fragmented \
+    --fragmented-budget 2 --hash >/dev/null \
+    || fail "budgeted fragmented carve failed"
+  if grep -q "$WANTSHA" "$OUT_FRAG2/recover-manifest.jsonl"; then
+    fail "budget cap did not stop the full reassembly"
+  else
+    pass "budget cap enforced (no full reassembly)"
+  fi
+else
+  pass "plant-jpeg-frag skipped (bitmap unreadable)"
+fi
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img" "$FIX/carve.img" "$FIX/carvefrag.img" "$FIX/usn.img"
+rm -rf "$FIX/recover_ads" "$FIX/recover_deleted" "$FIX/recover_reuse_skip" "$FIX/recover_reuse_partial" "$FIX/deleted_expect" "$FIX/recover_carve" "$FIX/recover_carvefrag" "$FIX/recover_carvefrag_budget"
 echo "== all scenarios passed"

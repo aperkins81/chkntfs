@@ -9,7 +9,7 @@ use serde::Serialize;
 use super::reader::UnreadableRange;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum RecoverStatus {
     Ok,
     Partial,
@@ -20,6 +20,10 @@ pub enum RecoverStatus {
     Deleted,
     /// File reconstructed by signature carving (no usable MFT).
     Carved,
+    /// Reassembled from discontiguous clusters via block-scoring (v0.8.0).
+    CarvedFrag,
+    /// Fragmented chain that did not fully validate; emitted best-effort.
+    CarvedPartial,
     /// File extracted via MFT carving (R5): reduced confidence — record
     /// numbering was recovered by reference and records may be stale.
     #[serde(rename = "mft-carved")] // snake_case would give "mft_carved"
@@ -67,6 +71,8 @@ pub struct RecoverStats {
     pub encrypted: u64,
     pub deleted: u64,
     pub carved: u64,
+    pub carved_frag: u64,
+    pub carved_partial: u64,
     pub bytes_written: u64,
     pub unreadable_sectors: u64,
     /// Files extracted with status `mft-carved` (R5 MFT carving).
@@ -97,6 +103,14 @@ impl RecoverStats {
             }
             RecoverStatus::Carved => {
                 self.carved += 1;
+                self.bytes_written += entry.size;
+            }
+            RecoverStatus::CarvedFrag => {
+                self.carved_frag += 1;
+                self.bytes_written += entry.size;
+            }
+            RecoverStatus::CarvedPartial => {
+                self.carved_partial += 1;
                 self.bytes_written += entry.size;
             }
             RecoverStatus::MftCarved => {
@@ -146,10 +160,12 @@ impl ManifestWriter {
 pub fn print_summary(stats: &RecoverStats, manifest_path: &Path) {
     println!("---");
     println!(
-        "recovered: {} ok, {} deleted, {} carved, {} mft-carved, {} partial, {} failed, {} skipped, {} encrypted",
+        "recovered: {} ok, {} deleted, {} carved, {} carved-frag, {} carved-partial, {} mft-carved, {} partial, {} failed, {} skipped, {} encrypted",
         stats.extracted,
         stats.deleted,
         stats.carved,
+        stats.carved_frag,
+        stats.carved_partial,
         stats.mft_carved,
         stats.partial,
         stats.failed,
@@ -231,5 +247,38 @@ mod tests {
         stats.note(&e, 512);
         assert_eq!(stats.mft_carved, 1);
         assert_eq!(stats.bytes_written, 5);
+    }
+
+    #[test]
+    fn carved_frag_statuses_serialize_and_count() {
+        let frag = ManifestEntry {
+            path: "carved/jpeg/00001.jpg".into(),
+            mft_record: 0,
+            size: 100,
+            status: RecoverStatus::CarvedFrag,
+            stream: None,
+            sha256: None,
+            unreadable: vec![],
+            reason: Some("fragmented signature jpeg across 3 cluster(s)".into()),
+        };
+        let part = ManifestEntry {
+            path: "carved/png/00002.png".into(),
+            mft_record: 0,
+            size: 50,
+            status: RecoverStatus::CarvedPartial,
+            stream: None,
+            sha256: None,
+            unreadable: vec![],
+            reason: Some("budget exhausted".into()),
+        };
+        assert!(serde_json::to_string(&frag).unwrap().contains("\"carved-frag\""));
+        assert!(serde_json::to_string(&part).unwrap().contains("\"carved-partial\""));
+        let mut stats = RecoverStats::default();
+        stats.note(&frag, 512);
+        stats.note(&part, 512);
+        assert_eq!(stats.carved_frag, 1);
+        assert_eq!(stats.carved_partial, 1);
+        assert_eq!(stats.carved, 0);
+        assert_eq!(stats.bytes_written, 150);
     }
 }
