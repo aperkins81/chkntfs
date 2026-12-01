@@ -123,6 +123,16 @@ chkntfs recover broken.img --output /tmp/out --mft-carve  # $MFT runlist itself 
 | lost+found | cycles / missing parents land under `lost+found/` with sanitized names |
 | named streams (ADS) | extracted as `path:stream`; `stream` field in the manifest |
 | reparse / junctions | noted in the manifest (tag decoded); targets are not followed |
+
+For a dying drive, image it first and recover from the copy. `image` is
+ddrescue-style: a skim pass, forward/reverse passes, then sector-level retries,
+tracked in a resumable text mapfile (`finished` / `nontried` / `bad`). It only
+reads the source; re-run the same command to resume or retry bad ranges:
+
+```sh
+chkntfs image /dev/sdX rescue.img --map rescue.map
+chkntfs recover rescue.img --output /tmp/recovered
+```
 | encrypted streams | skipped with an `encrypted` manifest note (out of scope) |
 | `--deleted` | free MFT records under `deleted/`; only when all data clusters are still free in `$Bitmap` (resident `$DATA` always eligible); status `deleted` |
 | `--deleted-partial` | implies `--deleted`; extract even if clusters were reused (status `partial`, reason `clusters reused`) |

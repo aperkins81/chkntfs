@@ -1,0 +1,801 @@
+//! ddrescue-style multi-pass imaging with a resumable mapfile.
+//!
+//! The source is only ever read. Destination bytes are written (positioned,
+//! sparse-friendly) only for ranges that were read successfully; ranges that
+//! stay `bad` are left as zeros (the destination is pre-sized, so they are
+//! holes on filesystems that support it) and are retried on later runs.
+//!
+//! Pass schedule:
+//! 1. `image-skim`    — forward, large blocks; after a failure, skip ahead
+//!    (growing) and leave the skipped span `nontried`.
+//! 2. `image-forward` — forward over remaining `nontried`; a failure abandons
+//!    the rest of that span for the reverse pass.
+//! 3. `image-reverse` — backward over what is still `nontried`.
+//! 4. `image-retry`   — sector-by-sector over everything not `finished`.
+
+use std::fs::OpenOptions;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{bail, Context, Result};
+
+use super::reader::SectorReader;
+use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
+
+const MAP_MAGIC: &str = "# chkntfs-map 1";
+/// Persist the mapfile after this many bytes of progress.
+const SAVE_EVERY: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ImageOptions {
+    pub source: PathBuf,
+    pub dest: PathBuf,
+    pub map: PathBuf,
+    pub sector_size: u64,
+    /// Read block size for the first pass.
+    pub block_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageStats {
+    pub size: u64,
+    pub finished: u64,
+    pub bad: u64,
+    pub nontried: u64,
+    /// True when a cooperative stop interrupted the run (map is saved).
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Finished,
+    Nontried,
+    Bad,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Finished => "finished",
+            Status::Nontried => "nontried",
+            Status::Bad => "bad",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "finished" => Some(Status::Finished),
+            "nontried" => Some(Status::Nontried),
+            "bad" => Some(Status::Bad),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapRange {
+    pub offset: u64,
+    pub len: u64,
+    pub status: Status,
+}
+
+impl MapRange {
+    fn end(&self) -> u64 {
+        self.offset + self.len
+    }
+}
+
+/// Status of every byte of the source, as sorted, contiguous, coalesced
+/// ranges covering `[0, size)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapFile {
+    pub size: u64,
+    pub sector: u64,
+    ranges: Vec<MapRange>,
+}
+
+impl MapFile {
+    pub fn new(size: u64, sector: u64) -> Self {
+        let ranges = if size == 0 {
+            Vec::new()
+        } else {
+            vec![MapRange {
+                offset: 0,
+                len: size,
+                status: Status::Nontried,
+            }]
+        };
+        Self {
+            size,
+            sector,
+            ranges,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ranges(&self) -> &[MapRange] {
+        &self.ranges
+    }
+
+    /// Total bytes with the given status.
+    pub fn bytes(&self, status: Status) -> u64 {
+        self.bytes_in(0, self.size, status)
+    }
+
+    /// Bytes with `status` inside `[offset, offset + len)`.
+    fn bytes_in(&self, offset: u64, len: u64, status: Status) -> u64 {
+        let end = offset + len;
+        let first = self.ranges.partition_point(|r| r.end() <= offset);
+        self.ranges[first..]
+            .iter()
+            .take_while(|r| r.offset < end)
+            .filter(|r| r.status == status)
+            .map(|r| r.end().min(end) - r.offset.max(offset))
+            .sum()
+    }
+
+    /// Mark `[offset, offset + len)` with `status`, splitting and coalescing.
+    pub fn set(&mut self, offset: u64, len: u64, status: Status) {
+        let end = (offset + len).min(self.size);
+        if offset >= end {
+            return;
+        }
+        let first = self.ranges.partition_point(|r| r.end() <= offset);
+        let last = self.ranges.partition_point(|r| r.offset < end);
+        let mut repl = Vec::with_capacity(3);
+        let left = &self.ranges[first];
+        if left.offset < offset {
+            repl.push(MapRange {
+                offset: left.offset,
+                len: offset - left.offset,
+                status: left.status,
+            });
+        }
+        repl.push(MapRange {
+            offset,
+            len: end - offset,
+            status,
+        });
+        let right = &self.ranges[last - 1];
+        if right.end() > end {
+            repl.push(MapRange {
+                offset: end,
+                len: right.end() - end,
+                status: right.status,
+            });
+        }
+        let mid = first + usize::from(left.offset < offset);
+        self.ranges.splice(first..last, repl);
+        if mid + 1 < self.ranges.len() && self.ranges[mid + 1].status == self.ranges[mid].status {
+            self.ranges[mid].len += self.ranges[mid + 1].len;
+            self.ranges.remove(mid + 1);
+        }
+        if mid > 0 && self.ranges[mid - 1].status == self.ranges[mid].status {
+            self.ranges[mid - 1].len += self.ranges[mid].len;
+            self.ranges.remove(mid);
+        }
+    }
+
+    /// First range at or after `from` whose status matches, clipped to
+    /// start at `from`. Returns `(start, end)`.
+    fn next_range(&self, from: u64, pred: impl Fn(Status) -> bool) -> Option<(u64, u64)> {
+        let first = self.ranges.partition_point(|r| r.end() <= from);
+        self.ranges[first..]
+            .iter()
+            .find(|r| pred(r.status))
+            .map(|r| (r.offset.max(from), r.end()))
+    }
+
+    /// Last range ending at or before `before` whose status matches, clipped
+    /// to end at `before`. Returns `(start, end)`.
+    fn prev_range(&self, before: u64, pred: impl Fn(Status) -> bool) -> Option<(u64, u64)> {
+        let upto = self.ranges.partition_point(|r| r.offset < before);
+        self.ranges[..upto]
+            .iter()
+            .rev()
+            .find(|r| pred(r.status))
+            .map(|r| (r.offset, r.end().min(before)))
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = format!("{MAP_MAGIC}\n# size={} sector={}\n", self.size, self.sector);
+        for r in &self.ranges {
+            out.push_str(&format!("{} {} {}\n", r.offset, r.len, r.status.as_str()));
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut lines = text.lines();
+        if lines.next().map(str::trim) != Some(MAP_MAGIC) {
+            bail!("not a chkntfs mapfile (missing '{MAP_MAGIC}' header)");
+        }
+        let meta = lines.next().unwrap_or("").trim_start_matches('#').trim();
+        let (mut size, mut sector) = (None, None);
+        for kv in meta.split_whitespace() {
+            match kv.split_once('=') {
+                Some(("size", v)) => size = v.parse::<u64>().ok(),
+                Some(("sector", v)) => sector = v.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        let (Some(size), Some(sector)) = (size, sector) else {
+            bail!("mapfile header is missing size= / sector=");
+        };
+        let mut ranges: Vec<MapRange> = Vec::new();
+        for (n, line) in lines.enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.split_whitespace();
+            let (Some(o), Some(l), Some(s), None) = (it.next(), it.next(), it.next(), it.next())
+            else {
+                bail!("mapfile line {}: expected '<offset> <len> <status>'", n + 3);
+            };
+            let (Ok(offset), Ok(len), Some(status)) =
+                (o.parse::<u64>(), l.parse::<u64>(), Status::parse(s))
+            else {
+                bail!("mapfile line {}: invalid field in '{line}'", n + 3);
+            };
+            if len == 0 {
+                continue;
+            }
+            ranges.push(MapRange {
+                offset,
+                len,
+                status,
+            });
+        }
+        ranges.sort_by_key(|r| r.offset);
+        let mut merged: Vec<MapRange> = Vec::with_capacity(ranges.len());
+        let mut pos = 0u64;
+        for r in ranges {
+            if r.offset != pos {
+                bail!("mapfile ranges are not contiguous at offset {pos}");
+            }
+            pos = r.end();
+            match merged.last_mut() {
+                Some(last) if last.status == r.status => last.len += r.len,
+                _ => merged.push(r),
+            }
+        }
+        if pos != size {
+            bail!("mapfile ranges cover {pos} bytes but header says size={size}");
+        }
+        Ok(Self {
+            size,
+            sector,
+            ranges: merged,
+        })
+    }
+
+    /// Load a mapfile; `Ok(None)` when it does not exist.
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text)
+                .with_context(|| format!("reading mapfile {}", path.display()))
+                .map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading mapfile {}", path.display())),
+        }
+    }
+
+    /// Write via temp file + rename so a crash never leaves a torn map.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)
+                .with_context(|| format!("writing mapfile {}", tmp.display()))?;
+            f.write_all(self.render().as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("replacing mapfile {}", path.display()))
+    }
+}
+
+fn align_down(v: u64, a: u64) -> u64 {
+    v - v % a
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// Image `opts.source` into `opts.dest`, tracking progress in `opts.map`.
+pub fn run_image(opts: &ImageOptions) -> Result<ImageStats> {
+    run_image_with(opts, &NullSink, None)
+}
+
+/// As [`run_image`], emitting progress events. When `stop` loads true
+/// *between* chunks the map is saved and the run returns early.
+pub fn run_image_with(
+    opts: &ImageOptions,
+    sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
+) -> Result<ImageStats> {
+    let disk = crate::disk::Disk::open_ro(&opts.source)
+        .with_context(|| format!("opening source {}", opts.source.display()))?;
+    image_from_reader(&disk, opts, sink, stop)
+}
+
+/// Imaging over any [`SectorReader`]; `opts.source` is only used to refuse
+/// writing the destination or map over the source.
+pub fn image_from_reader<R: SectorReader + ?Sized>(
+    reader: &R,
+    opts: &ImageOptions,
+    sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
+) -> Result<ImageStats> {
+    if opts.sector_size == 0 || opts.block_size == 0 {
+        bail!("sector size and block size must be non-zero");
+    }
+    if same_file(&opts.source, &opts.dest) || same_file(&opts.source, &opts.map) {
+        bail!("refusing to write over the source device");
+    }
+    if opts.map == opts.dest {
+        bail!("mapfile and destination must be different files");
+    }
+
+    let size = reader.size();
+    let sector = opts.sector_size;
+    let block = align_down(opts.block_size, sector).max(sector);
+
+    let dest_ok = std::fs::metadata(&opts.dest)
+        .map(|m| !m.is_file() || m.len() == size)
+        .unwrap_or(false);
+    let (mut map, resumed) = match MapFile::load(&opts.map)? {
+        Some(m) if m.size == size && dest_ok => (m, true),
+        _ => (MapFile::new(size, sector), false),
+    };
+    map.sector = sector;
+
+    let dest = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(!resumed)
+        .open(&opts.dest)
+        .with_context(|| format!("opening destination {}", opts.dest.display()))?;
+    if dest.metadata()?.is_file() && dest.metadata()?.len() != size {
+        dest.set_len(size)?;
+    }
+
+    let mut imager = Imager {
+        reader,
+        dest,
+        finished: map.bytes(Status::Finished),
+        bad: map.bytes(Status::Bad),
+        map,
+        map_path: &opts.map,
+        sector,
+        block,
+        sink,
+        stop,
+        unsaved: 0,
+        buf: vec![0u8; block as usize],
+    };
+    imager.checkpoint()?;
+    let completed = imager.run_passes()?;
+    imager.checkpoint()?;
+    Ok(ImageStats {
+        size,
+        finished: imager.map.bytes(Status::Finished),
+        bad: imager.map.bytes(Status::Bad),
+        nontried: imager.map.bytes(Status::Nontried),
+        stopped: !completed,
+    })
+}
+
+struct Imager<'a, R: SectorReader + ?Sized> {
+    reader: &'a R,
+    dest: std::fs::File,
+    map: MapFile,
+    map_path: &'a Path,
+    sector: u64,
+    block: u64,
+    finished: u64,
+    bad: u64,
+    sink: &'a dyn ProgressSink,
+    stop: Option<&'a AtomicBool>,
+    unsaved: u64,
+    buf: Vec<u8>,
+}
+
+impl<R: SectorReader + ?Sized> Imager<'_, R> {
+    fn stopped(&self) -> bool {
+        self.stop.is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    fn checkpoint(&mut self) -> Result<()> {
+        self.dest.sync_data()?;
+        self.map.save(self.map_path)?;
+        self.unsaved = 0;
+        Ok(())
+    }
+
+    /// Returns `Ok(false)` if a stop was requested before all passes ran.
+    fn run_passes(&mut self) -> Result<bool> {
+        for pass in 0..4 {
+            let name = ["image-skim", "image-forward", "image-reverse", "image-retry"][pass];
+            self.sink.emit(ProgressEvent::PhaseStart { name });
+            let done = match pass {
+                0 => self.pass_skim()?,
+                1 => self.pass_forward()?,
+                2 => self.pass_reverse()?,
+                _ => self.pass_retry()?,
+            };
+            if !done {
+                return Ok(false);
+            }
+            self.checkpoint()?;
+        }
+        Ok(true)
+    }
+
+    /// Read one chunk; on success write it and mark finished, otherwise mark
+    /// bad. Returns whether the read succeeded.
+    fn copy(&mut self, offset: u64, len: u64) -> Result<bool> {
+        let n = len as usize;
+        self.sink.emit(ProgressEvent::ClusterRange {
+            start: offset / self.sector,
+            count: len.div_ceil(self.sector),
+            state: ClusterState::Reading,
+        });
+        let was_bad = self.map.bytes_in(offset, len, Status::Bad);
+        let ok = self.reader.read_exact_at(&mut self.buf[..n], offset).is_ok();
+        if ok {
+            self.dest
+                .write_all_at(&self.buf[..n], offset)
+                .with_context(|| format!("writing destination at offset {offset:#x}"))?;
+            self.map.set(offset, len, Status::Finished);
+            self.finished += len;
+            self.bad -= was_bad;
+        } else {
+            self.map.set(offset, len, Status::Bad);
+            self.bad += len - was_bad;
+            self.sink.emit(ProgressEvent::Bad { offset, len });
+        }
+        self.sink.emit(ProgressEvent::Stats {
+            label: "image_copied",
+            value: self.finished,
+        });
+        self.sink.emit(ProgressEvent::Stats {
+            label: "image_bad",
+            value: self.bad,
+        });
+        self.unsaved += len;
+        if self.unsaved >= SAVE_EVERY {
+            self.checkpoint()?;
+        }
+        Ok(ok)
+    }
+
+    fn pass_skim(&mut self) -> Result<bool> {
+        let max_skip = align_down(self.map.size / 100, self.sector).max(self.block);
+        let (mut pos, mut skip) = (0u64, 0u64);
+        while let Some((start, end)) = self.map.next_range(pos, |s| s == Status::Nontried) {
+            if self.stopped() {
+                return Ok(false);
+            }
+            let len = self.block.min(end - start);
+            if self.copy(start, len)? {
+                skip = 0;
+                pos = start + len;
+            } else {
+                skip = if skip == 0 {
+                    self.block
+                } else {
+                    (skip * 2).min(max_skip)
+                };
+                pos = start + len + skip;
+            }
+        }
+        Ok(true)
+    }
+
+    fn pass_forward(&mut self) -> Result<bool> {
+        let mut pos = 0u64;
+        while let Some((start, end)) = self.map.next_range(pos, |s| s == Status::Nontried) {
+            if self.stopped() {
+                return Ok(false);
+            }
+            let len = self.block.min(end - start);
+            pos = if self.copy(start, len)? { start + len } else { end };
+        }
+        Ok(true)
+    }
+
+    fn pass_reverse(&mut self) -> Result<bool> {
+        let mut before = self.map.size;
+        while let Some((lo, end)) = self.map.prev_range(before, |s| s == Status::Nontried) {
+            if self.stopped() {
+                return Ok(false);
+            }
+            let start = align_down(end.saturating_sub(self.block), self.sector).max(lo);
+            before = if self.copy(start, end - start)? { start } else { lo };
+        }
+        Ok(true)
+    }
+
+    fn pass_retry(&mut self) -> Result<bool> {
+        let mut pos = 0u64;
+        while let Some((start, end)) = self.map.next_range(pos, |s| s != Status::Finished) {
+            if self.stopped() {
+                return Ok(false);
+            }
+            let len = self.sector.min(end - start);
+            self.copy(start, len)?;
+            pos = start + len;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::RecordingSink;
+    use crate::recover::reader::{FaultReader, MemImage};
+    use std::cell::{Cell, RefCell};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "chkntfs-image-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Stops the run after N chunk reads.
+    struct StopAfter<'a> {
+        stop: &'a AtomicBool,
+        left: Cell<u32>,
+    }
+
+    impl ProgressSink for StopAfter<'_> {
+        fn emit(&self, event: ProgressEvent) {
+            if matches!(event, ProgressEvent::ClusterRange { .. }) {
+                let n = self.left.get().saturating_sub(1);
+                self.left.set(n);
+                if n == 0 {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Records every requested read range.
+    struct CountingReader<R: SectorReader> {
+        inner: R,
+        reads: RefCell<Vec<(u64, u64)>>,
+    }
+
+    impl<R: SectorReader> SectorReader for CountingReader<R> {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+            self.reads.borrow_mut().push((offset, buf.len() as u64));
+            self.inner.read_exact_at(buf, offset)
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    const SECTOR: u64 = 512;
+    const BAD: (u64, u64) = (10240, 11264);
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 ^ (i / 512) as u8).collect()
+    }
+
+    fn opts(dir: &TempDir) -> ImageOptions {
+        ImageOptions {
+            source: dir.join("no-such-source"),
+            dest: dir.join("out.img"),
+            map: dir.join("out.map"),
+            sector_size: SECTOR,
+            block_size: 4096,
+        }
+    }
+
+    fn assert_dest_matches(dest: &Path, src: &[u8], bad: &[(u64, u64)]) {
+        let out = std::fs::read(dest).unwrap();
+        assert_eq!(out.len(), src.len());
+        for (i, (a, b)) in out.iter().zip(src).enumerate() {
+            let i = i as u64;
+            if bad.iter().any(|&(s, e)| i >= s && i < e) {
+                assert_eq!(*a, 0, "bad byte {i} should be zero");
+            } else {
+                assert_eq!(a, b, "byte {i} differs");
+            }
+        }
+    }
+
+    #[test]
+    fn map_roundtrip_and_coalesce() {
+        let dir = TempDir::new("map");
+        let mut m = MapFile::new(10_000, 512);
+        m.set(0, 2000, Status::Finished);
+        m.set(2000, 1000, Status::Finished);
+        m.set(5000, 500, Status::Bad);
+        m.set(5500, 500, Status::Bad);
+        m.set(1500, 100, Status::Nontried);
+        m.set(1500, 100, Status::Finished);
+        assert_eq!(
+            m.ranges(),
+            &[
+                MapRange { offset: 0, len: 3000, status: Status::Finished },
+                MapRange { offset: 3000, len: 2000, status: Status::Nontried },
+                MapRange { offset: 5000, len: 1000, status: Status::Bad },
+                MapRange { offset: 6000, len: 4000, status: Status::Nontried },
+            ]
+        );
+        assert_eq!(m.bytes(Status::Finished), 3000);
+        assert_eq!(m.bytes(Status::Bad), 1000);
+        assert_eq!(m.bytes(Status::Nontried), 6000);
+
+        let path = dir.join("m.map");
+        m.save(&path).unwrap();
+        assert!(!dir.join("m.map.tmp").exists());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# chkntfs-map 1\n# size=10000 sector=512\n"));
+        assert!(text.contains("5000 1000 bad\n"));
+        assert_eq!(MapFile::load(&path).unwrap().unwrap(), m);
+        assert!(MapFile::load(&dir.join("absent")).unwrap().is_none());
+    }
+
+    #[test]
+    fn map_parse_coalesces_and_validates() {
+        let text = "# chkntfs-map 1\n# size=300 sector=512\n0 100 finished\n100 100 finished\n200 100 bad\n";
+        let m = MapFile::parse(text).unwrap();
+        assert_eq!(m.ranges().len(), 2);
+        assert_eq!(m.ranges()[0].len, 200);
+        assert!(MapFile::parse("garbage\n").is_err());
+        assert!(MapFile::parse("# chkntfs-map 1\n# size=300 sector=512\n0 100 finished\n").is_err());
+        assert!(
+            MapFile::parse("# chkntfs-map 1\n# size=300 sector=512\n0 100 finished\n200 100 bad\n")
+                .is_err()
+        );
+        assert!(
+            MapFile::parse("# chkntfs-map 1\n# size=100 sector=512\n0 100 weird\n").is_err()
+        );
+    }
+
+    #[test]
+    fn faulted_image_marks_bad_and_copies_good() {
+        let dir = TempDir::new("fault");
+        let src = pattern(64 * 1024);
+        let reader = FaultReader::new(MemImage::new(src.clone()), vec![BAD]);
+        let sink = RecordingSink::new();
+        let st = image_from_reader(&reader, &opts(&dir), &sink, None).unwrap();
+
+        assert!(!st.stopped);
+        assert_eq!(st.bad, BAD.1 - BAD.0);
+        assert_eq!(st.nontried, 0);
+        assert_eq!(st.finished, st.size - st.bad);
+        assert_dest_matches(&dir.join("out.img"), &src, &[BAD]);
+
+        let map = MapFile::load(&dir.join("out.map")).unwrap().unwrap();
+        assert!(map.ranges().contains(&MapRange {
+            offset: BAD.0,
+            len: BAD.1 - BAD.0,
+            status: Status::Bad,
+        }));
+        assert_eq!(
+            sink.phase_names(),
+            vec!["image-skim", "image-forward", "image-reverse", "image-retry"]
+        );
+        assert!(sink.summary().contains("bad:0x2800+"));
+    }
+
+    #[test]
+    fn resume_from_partial_map_completes() {
+        let dir = TempDir::new("resume");
+        let src = pattern(64 * 1024);
+        let o = opts(&dir);
+
+        let stop = AtomicBool::new(false);
+        let sink = StopAfter {
+            stop: &stop,
+            left: Cell::new(5),
+        };
+        let reader = FaultReader::new(MemImage::new(src.clone()), vec![BAD]);
+        let first = image_from_reader(&reader, &o, &sink, Some(&stop)).unwrap();
+        assert!(first.stopped);
+        assert!(first.nontried > 0 && first.finished > 0);
+        let saved = MapFile::load(&o.map).unwrap().unwrap();
+        assert_eq!(saved.bytes(Status::Finished), first.finished);
+
+        let counting = CountingReader {
+            inner: FaultReader::new(MemImage::new(src.clone()), vec![BAD]),
+            reads: RefCell::new(Vec::new()),
+        };
+        let second = image_from_reader(&counting, &o, &NullSink, None).unwrap();
+        assert!(!second.stopped);
+        assert_eq!(second.nontried, 0);
+        assert_eq!(second.bad, BAD.1 - BAD.0);
+        assert_dest_matches(&o.dest, &src, &[BAD]);
+        let reread: u64 = counting
+            .reads
+            .borrow()
+            .iter()
+            .filter(|&&(off, len)| {
+                saved.bytes_in(off, len, Status::Finished) > 0
+            })
+            .count() as u64;
+        assert_eq!(reread, 0, "resume must not re-read finished ranges");
+    }
+
+    #[test]
+    fn retry_heals_bad_ranges_on_later_run() {
+        let dir = TempDir::new("heal");
+        let src = pattern(32 * 1024);
+        let o = opts(&dir);
+        let flaky = FaultReader::new(MemImage::new(src.clone()), vec![(4096, 8192)]);
+        let first = image_from_reader(&flaky, &o, &NullSink, None).unwrap();
+        assert_eq!(first.bad, 4096);
+
+        let healthy = MemImage::new(src.clone());
+        let second = image_from_reader(&healthy, &o, &NullSink, None).unwrap();
+        assert_eq!(second.bad, 0);
+        assert_eq!(second.finished, second.size);
+        assert_dest_matches(&o.dest, &src, &[]);
+    }
+
+    #[test]
+    fn size_mismatch_discards_stale_map() {
+        let dir = TempDir::new("stale");
+        let o = opts(&dir);
+        MapFile::new(999, 512).save(&o.map).unwrap();
+        let src = pattern(8192);
+        let st = image_from_reader(&MemImage::new(src.clone()), &o, &NullSink, None).unwrap();
+        assert_eq!(st.finished, 8192);
+        assert_dest_matches(&o.dest, &src, &[]);
+    }
+
+    #[test]
+    fn run_image_copies_file_and_never_touches_source() {
+        let dir = TempDir::new("disk");
+        let src = pattern(70_000);
+        let src_path = dir.join("src.img");
+        std::fs::write(&src_path, &src).unwrap();
+        let mut o = opts(&dir);
+        o.source = src_path.clone();
+        let st = run_image(&o).unwrap();
+        assert_eq!((st.finished, st.bad, st.nontried), (70_000, 0, 0));
+        assert_dest_matches(&o.dest, &src, &[]);
+        assert_eq!(std::fs::read(&src_path).unwrap(), src);
+
+        let mut same = o.clone();
+        same.dest = src_path.clone();
+        assert!(run_image(&same).is_err());
+        assert_eq!(std::fs::read(&src_path).unwrap(), src);
+    }
+}
