@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
 use crate::attr::types;
+use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
 use crate::volume::MFT_BITMAP;
 
 use super::extract::{RecoverOptions, RecoverVolume};
@@ -812,6 +813,7 @@ fn emit_carved(
     data: &[u8],
     status: RecoverStatus,
     reason: String,
+    sink: &dyn ProgressSink,
 ) -> anyhow::Result<()> {
     counters[sig_idx] += 1;
     let n = counters[sig_idx];
@@ -834,6 +836,10 @@ fn emit_carved(
         f.write_all(data)?;
     }
 
+    sink.emit(ProgressEvent::Carved {
+        path: rel.clone(),
+        bytes: size,
+    });
     manifest.write_entry(&ManifestEntry {
         path: rel,
         mft_record: 0,
@@ -848,24 +854,46 @@ fn emit_carved(
 }
 
 /// Carve free (or all, when bitmap missing) clusters for known signatures.
+#[allow(dead_code)] // public NullSink wrapper; tests + external callers use it
 pub fn carve_free_clusters<R: SectorReader>(
     vol: &RecoverVolume<R>,
     opts: &RecoverOptions,
     manifest: &mut ManifestWriter,
 ) -> anyhow::Result<u64> {
+    carve_free_clusters_with(vol, opts, manifest, &NullSink)
+}
+
+pub fn carve_free_clusters_with<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    opts: &RecoverOptions,
+    manifest: &mut ManifestWriter,
+    sink: &dyn ProgressSink,
+) -> anyhow::Result<u64> {
     let bitmap = load_bitmap_bits(vol);
-    carve_clusters(vol, opts, manifest, bitmap)
+    carve_clusters_with(vol, opts, manifest, bitmap, sink)
 }
 
 /// Like [`carve_free_clusters`], but the caller supplies the `$Bitmap` bits
 /// (mft-carve mode loads them from the carved record 6 instead of walking
 /// the destroyed MFT). `None` carves all clusters.
+#[allow(dead_code)] // public NullSink wrapper; mft-carve / tests use `_with`
 pub fn carve_clusters<R: SectorReader>(
     vol: &RecoverVolume<R>,
     opts: &RecoverOptions,
     manifest: &mut ManifestWriter,
     bitmap: Option<Vec<u8>>,
 ) -> anyhow::Result<u64> {
+    carve_clusters_with(vol, opts, manifest, bitmap, &NullSink)
+}
+
+pub fn carve_clusters_with<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    opts: &RecoverOptions,
+    manifest: &mut ManifestWriter,
+    bitmap: Option<Vec<u8>>,
+    sink: &dyn ProgressSink,
+) -> anyhow::Result<u64> {
+    sink.emit(ProgressEvent::PhaseStart { name: "carve" });
     let cluster = vol.bytes_per_cluster.max(512);
     let disk_size = vol.reader.size();
     let total_clusters = disk_size / cluster;
@@ -908,6 +936,13 @@ pub fn carve_clusters<R: SectorReader>(
     let mut cluster_buf = vec![0u8; cluster as usize];
 
     while lcn < total_clusters {
+        if lcn.is_multiple_of(4096) {
+            sink.emit(ProgressEvent::ClusterRange {
+                start: lcn,
+                count: 4096.min(total_clusters.saturating_sub(lcn)),
+                state: ClusterState::Reading,
+            });
+        }
         let free = match &bitmap {
             Some(bits) => !bit_allocated(bits, lcn),
             None => true,
@@ -994,6 +1029,7 @@ pub fn carve_clusters<R: SectorReader>(
                 &out.chain.data,
                 status,
                 reason,
+                sink,
             )?;
             carved += 1;
             lcn += 1;
@@ -1065,6 +1101,7 @@ pub fn carve_clusters<R: SectorReader>(
             &data,
             RecoverStatus::Carved,
             reason,
+            sink,
         )?;
         carved += 1;
         lcn = end_lcn + 1;

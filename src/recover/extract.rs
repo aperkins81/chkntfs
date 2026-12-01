@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::attr::{types, AttrData, Attribute};
 use crate::compress::{self, decompress_unit};
 use crate::error::{NtfsError, Result};
+use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
 use crate::filename::{FileNameAttr, NAME_DOS};
 use crate::mft::MftRecord;
 use crate::runlist::{self, Run};
@@ -432,6 +433,14 @@ fn finalize_deleted_entry(mut entry: ManifestEntry, reused: bool) -> ManifestEnt
 }
 
 pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<super::manifest::RecoverStats> {
+    run_recover_disk_with(path, opts, &NullSink)
+}
+
+pub fn run_recover_disk_with(
+    path: &Path,
+    opts: &RecoverOptions,
+    sink: &dyn ProgressSink,
+) -> anyhow::Result<super::manifest::RecoverStats> {
     // R5: MFT carving is a standalone mode — the whole-device FILE-record
     // scan replaces every MFT-based path below.
     if opts.mft_carve {
@@ -440,9 +449,9 @@ pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<su
             // Sector size is unknown until records validate; rescue at the
             // universal 512-byte granularity (never larger than the truth).
             let rescue = RescueReader::new(disk, 512);
-            return super::mftcarve::carve_mft(rescue, opts);
+            return super::mftcarve::carve_mft_with(rescue, opts, sink);
         }
-        return super::mftcarve::carve_mft(disk, opts);
+        return super::mftcarve::carve_mft_with(disk, opts, sink);
     }
     let disk = crate::disk::Disk::open_ro(path)?;
     // Try boot-based open first.
@@ -470,9 +479,9 @@ pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<su
                     rescue: true,
                 };
                 let _ = &mut rvol;
-                extract_all(&rvol, opts)
+                extract_all(&rvol, opts, sink)
             } else {
-                extract_all(&vol, opts)
+                extract_all(&vol, opts, sink)
             }
         }
         Err(_) => {
@@ -495,10 +504,10 @@ pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<su
             if opts.rescue {
                 let rescue = RescueReader::new(disk, u64::from(layout.bytes_per_sector));
                 let vol = RecoverVolume::from_discovered(rescue, layout).with_rescue(true);
-                extract_all(&vol, opts)
+                extract_all(&vol, opts, sink)
             } else {
                 let vol = RecoverVolume::from_discovered(disk, layout);
-                extract_all(&vol, opts)
+                extract_all(&vol, opts, sink)
             }
         }
     }
@@ -507,7 +516,9 @@ pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<su
 fn extract_all<R: SectorReader>(
     vol: &RecoverVolume<R>,
     opts: &RecoverOptions,
+    sink: &dyn ProgressSink,
 ) -> anyhow::Result<super::manifest::RecoverStats> {
+    sink.emit(ProgressEvent::PhaseStart { name: "extract" });
     if !opts.dry_run {
         fs::create_dir_all(&opts.output)?;
         fs::create_dir_all(opts.output.join("lost+found"))?;
@@ -576,6 +587,13 @@ fn extract_all<R: SectorReader>(
 
     // Pass 2: extract live files (and deleted when requested).
     for n in 0..count {
+        if n.is_multiple_of(256) {
+            sink.emit(ProgressEvent::ClusterRange {
+                start: n,
+                count: 256.min(count.saturating_sub(n)),
+                state: ClusterState::Reading,
+            });
+        }
         let rec = match vol.read_record(n) {
             Ok(r) => r,
             Err(e) => {
@@ -684,17 +702,37 @@ fn extract_all<R: SectorReader>(
                         None => hr,
                     });
                 }
+                for u in &entry.unreadable {
+                    sink.emit(ProgressEvent::Bad {
+                        offset: u.offset,
+                        len: u.len,
+                    });
+                }
+                sink.emit(ProgressEvent::Recovered {
+                    path: entry.path.clone(),
+                    bytes: entry.size,
+                });
                 manifest.write_entry(&entry)?;
             } else {
                 vol.reader.clear_unreadable();
                 let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts, false)?;
+                for u in &entry.unreadable {
+                    sink.emit(ProgressEvent::Bad {
+                        offset: u.offset,
+                        len: u.len,
+                    });
+                }
+                sink.emit(ProgressEvent::Recovered {
+                    path: entry.path.clone(),
+                    bytes: entry.size,
+                });
                 manifest.write_entry(&entry)?;
             }
         }
     }
 
     if opts.carve {
-        let _ = super::carve::carve_free_clusters(vol, opts, &mut manifest)?;
+        let _ = super::carve::carve_free_clusters_with(vol, opts, &mut manifest, sink)?;
     }
 
     let (path, stats) = manifest.finish()?;
@@ -1371,7 +1409,7 @@ mod tests {
             mft_carve: false,
             dry_run: false,
         };
-        let stats = extract_all(&rvol, &opts).unwrap();
+        let stats = extract_all(&rvol, &opts, &NullSink).unwrap();
         assert!(
             stats.partial > 0,
             "expected at least one partial file, got stats extracted={} partial={}",

@@ -7,6 +7,7 @@ mod check;
 mod compress;
 mod disk;
 mod error;
+mod events;
 mod filename;
 mod fix;
 mod index;

@@ -19,6 +19,7 @@ use crate::attr::types;
 use crate::check::{run_check, CheckReport, Severity};
 use crate::disk::Disk;
 use crate::error::Result;
+use crate::events::{NullSink, ProgressEvent, ProgressSink};
 use crate::volume::{volume_metadata, NtfsVolume, VolumeInfo, MFT_MFTMIRR, MFT_VOLUME};
 
 /// One byte-precise write, with before/after for display and verification.
@@ -4610,8 +4611,27 @@ pub fn print_plan(plan: &FixPlan, clear_dirty: bool) {
 
 /// Apply the plan. Returns number of bytes written.
 pub fn apply_plan(vol_rw: &NtfsVolume, plan: &FixPlan) -> Result<u64> {
+    apply_plan_with(vol_rw, plan, &NullSink, None)
+}
+
+/// Apply the plan, emitting [`ProgressEvent::FixWrite`] per write.
+///
+/// When `stop` is `Some` and loads true *between* actions (never mid-action),
+/// remaining actions are skipped and the bytes written so far are returned.
+/// An in-flight action's writes always complete (safe-abort rule).
+pub fn apply_plan_with(
+    vol_rw: &NtfsVolume,
+    plan: &FixPlan,
+    sink: &dyn ProgressSink,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<u64> {
+    use std::sync::atomic::Ordering;
+    sink.emit(ProgressEvent::PhaseStart { name: "apply" });
     let mut written = 0u64;
     for action in &plan.actions {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            break;
+        }
         for w in &action.writes {
             let bytes: Vec<u8> = match w.live_source {
                 Some(src) => {
@@ -4621,6 +4641,11 @@ pub fn apply_plan(vol_rw: &NtfsVolume, plan: &FixPlan) -> Result<u64> {
                 }
                 None => w.new.clone(),
             };
+            sink.emit(ProgressEvent::FixWrite {
+                desc: action.code.clone(),
+                offset: w.offset,
+                len: w.size(),
+            });
             println!(
                 "  writing {} bytes at offset {:#x} [{}]",
                 w.size(),

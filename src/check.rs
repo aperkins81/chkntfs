@@ -5,6 +5,7 @@
 
 use crate::attr::{types, AttrData};
 use crate::error::Result;
+use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
 use crate::runlist::Run;
 use crate::volume::{volume_metadata, NtfsVolume, MFT_MFT, MFT_MFTMIRR, MFT_VOLUME};
 use serde::Serialize;
@@ -71,14 +72,53 @@ impl CheckReport {
 }
 
 pub fn run_check(vol: &NtfsVolume) -> Result<CheckReport> {
+    run_check_with(vol, &NullSink)
+}
+
+/// Same as [`run_check`], emitting progress through `sink` for TUI / tests.
+pub fn run_check_with(vol: &NtfsVolume, sink: &dyn ProgressSink) -> Result<CheckReport> {
     let mut rep = CheckReport::default();
+    let mut seen = 0usize;
+
+    sink.emit(ProgressEvent::PhaseStart { name: "boot" });
     check_boot(vol, &mut rep)?;
+    emit_new_findings(&rep, &mut seen, sink);
+
+    sink.emit(ProgressEvent::PhaseStart { name: "volume-flags" });
     check_volume_flags(vol, &mut rep)?;
+    emit_new_findings(&rep, &mut seen, sink);
+
+    sink.emit(ProgressEvent::PhaseStart { name: "mft-mirror" });
     check_mft_mirror(vol, &mut rep)?;
+    emit_new_findings(&rep, &mut seen, sink);
+
+    sink.emit(ProgressEvent::PhaseStart { name: "logfile" });
     check_logfile(vol, &mut rep)?;
-    check_mft_scan(vol, &mut rep)?;
-    check_deep(vol, &mut rep)?;
+    emit_new_findings(&rep, &mut seen, sink);
+
+    sink.emit(ProgressEvent::PhaseStart { name: "mft-scan" });
+    check_mft_scan(vol, &mut rep, sink)?;
+    emit_new_findings(&rep, &mut seen, sink);
+
+    sink.emit(ProgressEvent::PhaseStart { name: "deep" });
+    check_deep(vol, &mut rep, sink)?;
+    emit_new_findings(&rep, &mut seen, sink);
+
+    sink.emit(ProgressEvent::Stats {
+        label: "mft_records_total",
+        value: rep.stats.mft_records_total,
+    });
     Ok(rep)
+}
+
+fn emit_new_findings(rep: &CheckReport, seen: &mut usize, sink: &dyn ProgressSink) {
+    for f in rep.findings.iter().skip(*seen) {
+        sink.emit(ProgressEvent::CheckFinding {
+            severity: f.severity,
+            code: f.code.clone(),
+        });
+    }
+    *seen = rep.findings.len();
 }
 
 /// Boot sector sanity + primary/backup comparison + spec hardening
@@ -311,13 +351,24 @@ fn check_logfile(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
 }
 
 /// Full MFT walk: record health, base-record links, cluster usage.
-fn check_mft_scan(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
+fn check_mft_scan(
+    vol: &NtfsVolume,
+    rep: &mut CheckReport,
+    sink: &dyn ProgressSink,
+) -> Result<()> {
     let total = vol.mft_record_count();
     rep.stats.mft_records_total = total;
     let mut used_ranges: Vec<Run> = Vec::new();
     let mut extension_refs: Vec<u64> = Vec::new();
 
     for n in 0..total {
+        if n.is_multiple_of(256) {
+            sink.emit(ProgressEvent::ClusterRange {
+                start: n,
+                count: 256.min(total.saturating_sub(n)),
+                state: ClusterState::Reading,
+            });
+        }
         let rec = match vol.read_record(n) {
             Ok(r) => r,
             Err(crate::error::NtfsError::FixupMismatch { sector, stored, expected, .. }) => {
@@ -419,7 +470,7 @@ fn check_mft_scan(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
         }
     }
 
-    check_cluster_accounting(vol, rep, &used_ranges)?;
+    check_cluster_accounting(vol, rep, &used_ranges, sink)?;
     Ok(())
 }
 
@@ -428,6 +479,7 @@ fn check_cluster_accounting(
     vol: &NtfsVolume,
     rep: &mut CheckReport,
     used_ranges: &[Run],
+    sink: &dyn ProgressSink,
 ) -> Result<()> {
     let total_clusters = vol.boot.total_clusters();
     rep.stats.clusters_total = total_clusters;
@@ -466,6 +518,13 @@ fn check_cluster_accounting(
 
     let mut allocated = 0u64;
     for cluster in 0..total_clusters {
+        if cluster.is_multiple_of(4096) {
+            sink.emit(ProgressEvent::ClusterRange {
+                start: cluster,
+                count: 4096.min(total_clusters.saturating_sub(cluster)),
+                state: ClusterState::Reading,
+            });
+        }
         if get_bit(&bitmap, cluster) {
             allocated += 1;
         }
@@ -583,7 +642,12 @@ fn check_cluster_accounting(
 
 /// Phase A+B deep checks: $UpCase, $AttrDef conformance, parent-reference
 /// validation (orphans), directory index tree walks, and cross-checks.
-fn check_deep(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
+fn check_deep(
+    vol: &NtfsVolume,
+    rep: &mut CheckReport,
+    sink: &dyn ProgressSink,
+) -> Result<()> {
+    sink.emit(ProgressEvent::PhaseStart { name: "deep-upcase" });
     // A1: $UpCase
     let upcase = match crate::upcase::UpCase::load(vol) {
         Ok(u) => u,
