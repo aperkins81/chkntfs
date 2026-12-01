@@ -86,6 +86,23 @@ pub fn run_check_with(vol: &NtfsVolume, sink: &dyn ProgressSink) -> Result<Check
 
     sink.emit(ProgressEvent::PhaseStart { name: "volume-flags" });
     check_volume_flags(vol, &mut rep)?;
+    if let Some(h) = crate::health::probe(std::path::Path::new(&vol.disk.path)) {
+        match h.overall {
+            crate::health::Overall::Caution | crate::health::Overall::Bad => {
+                rep.push(
+                    Severity::Warn,
+                    "device.health",
+                    format!(
+                        "SMART overall {} (reallocated={:?} pending={:?})",
+                        h.overall.as_str(),
+                        h.reallocated,
+                        h.pending
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
     emit_new_findings(&rep, &mut seen, sink);
 
     sink.emit(ProgressEvent::PhaseStart { name: "mft-mirror" });

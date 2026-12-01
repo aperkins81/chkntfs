@@ -19,6 +19,7 @@ pub mod events;
 pub mod filename;
 pub mod fix;
 pub mod hiber;
+mod health;
 pub mod index;
 pub mod logfile;
 pub mod mft;

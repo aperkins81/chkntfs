@@ -12,6 +12,7 @@ mod events;
 mod filename;
 mod fix;
 mod hiber;
+mod health;
 mod index;
 mod logfile;
 mod mft;
@@ -473,6 +474,22 @@ fn cmd_info(path: &std::path::Path) -> Result<()> {
     println!("  volume size     : {} bytes ({} sectors x {} B)",
         b.total_sectors * u64::from(b.bytes_per_sector), b.total_sectors, b.bytes_per_sector);
     println!("  serial number   : {:016X}", b.serial);
+    if let Some(h) = crate::health::probe(path) {
+        println!("SMART");
+        if let Some(m) = &h.model {
+            println!("  model            : {m}");
+        }
+        println!("  overall          : {}", h.overall.as_str());
+        if let Some(r) = h.reallocated {
+            println!("  reallocated      : {r}");
+        }
+        if let Some(pnd) = h.pending {
+            println!("  pending          : {pnd}");
+        }
+        if let Some(temp) = h.temperature_c {
+            println!("  temperature      : {temp} C");
+        }
+    }
     println!("  OEM              : {}", b.oem());
     println!("  label            : {}", label);
     println!("  NTFS version     : {}.{}", info.major, info.minor);
