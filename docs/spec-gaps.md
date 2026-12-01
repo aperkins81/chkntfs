@@ -2,7 +2,8 @@
 
 Updated after M4 phases A–C, recover R1–R3, enhancements E1–E3,
 v0.2.0 recursive index parent splits / INDEX_ROOT conversion / $I30 grow,
-and v0.3.0 MFT-based deleted-file recovery (`recover --deleted`).
+v0.3.0 MFT-based deleted-file recovery (`recover --deleted`), and
+v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion.
 
 ## Spec sources used
 
@@ -22,7 +23,7 @@ and v0.3.0 MFT-based deleted-file recovery (`recover --deleted`).
 | 5 | MFT sequence numbers (index refs) | COVERED in index cross-check |
 | 6 | Runlists incl. sparse + **encode** | COVERED |
 | 7 | Resident/non-resident attributes | COVERED |
-| 8 | `$ATTRIBUTE_LIST` | PARTIAL — used for index/recover; cluster merge still soft; no root spill into extension records |
+| 8 | `$ATTRIBUTE_LIST` | COVERED (v0.4.0) — read path + spill of `$INDEX_ALLOCATION`/`$I30` into extension records on INDEX_ROOT grow / conversion; cluster-merge soft cases remain rare |
 | 9 | `$Volume` dirty / chkdsk flags | COVERED |
 | 10 | `$MFTMirr` sync | COVERED |
 | 11 | `$LogFile` restart pages | COVERED (report); full replay OUT OF SCOPE |
@@ -56,8 +57,6 @@ and v0.3.0 MFT-based deleted-file recovery (`recover --deleted`).
 
 ## Remaining gaps (intentional)
 
-- Spilling a full resident `INDEX_ROOT` into `$ATTRIBUTE_LIST` when the MFT
-  record cannot grow
 - Full `$LogFile` transaction replay, USN/quota/`$SDS` repair, EFS
 - PhotoRec-style carving; `$LogFile`/`$UsnJrnl` hint-based undeletion
 

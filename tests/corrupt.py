@@ -15,6 +15,8 @@ Modes:
   i30-bitmap-full - set every bit in root $I30 bitmap (forces bitmap grow on split)
   orphan-resident - found.000-class orphan against a resident-only INDEX_ROOT
   missing-resident - drop a child's entry from a resident-only subdirectory
+  pack-dir-mft - pad a resident-only directory MFT record so INDEX_ALLOCATION
+                 + $I30 cannot fit (forces $ATTRIBUTE_LIST spill on convert)
   reuse-clusters - mark free-record non-resident data LCNs allocated in $Bitmap
 """
 import random
@@ -844,6 +846,110 @@ def main():
             f.seek(0)
             f.write(img)
             print(f"marked {marked} clusters allocated across {records} free record(s)")
+            return
+
+        elif mode == "pack-dir-mft":
+            # Pack a resident-only directory's MFT record with a large named
+            # resident $DATA so converting to LARGE index must spill via
+            # $ATTRIBUTE_LIST (INDEX_ALLOCATION + $I30 will not fit in-base).
+            def apply_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, usa_ofs + 2 * (i + 1))
+                    struct.pack_into("<H", rec, tail, saved)
+                return rec
+
+            def write_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                usn = u16(rec, usa_ofs)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, tail)
+                    struct.pack_into("<H", rec, usa_ofs + 2 * (i + 1), saved)
+                    struct.pack_into("<H", rec, tail, usn)
+                return rec
+
+            f.seek(0)
+            img = bytearray(f.read())
+            target = None
+            for n in range(16, 512):
+                off = rec0_off + n * rec_size
+                if img[off:off + 4] != b"FILE" or not (img[off + 0x16] & 0x03) == 0x03:
+                    continue
+                rec = apply_usa(bytearray(img[off:off + rec_size]))
+                aoff = struct.unpack_from("<H", rec, 20)[0]
+                p = aoff
+                ir_attr = None
+                attr_end = aoff
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        attr_end = p
+                        break
+                    name_len = rec[p + 9]
+                    name_ofs = u16(rec, p + 10)
+                    name = rec[p + name_ofs:p + name_ofs + name_len * 2]
+                    if t == 0x90 and name == "$I30".encode("utf-16-le") and rec[p + 8] == 0:
+                        coff = u16(rec, p + 20)
+                        ih = p + coff + 16
+                        flags = struct.unpack_from("<H", rec, ih + 12)[0]
+                        if flags & 1:
+                            ir_attr = None
+                            break
+                        ir_attr = True
+                    p += ln
+                    attr_end = p
+                if not ir_attr:
+                    continue
+                # Leave ~32 bytes free — too small for INDEX_ALLOCATION+$I30.
+                free = rec_size - attr_end - 4
+                if free < 96:
+                    continue
+                # Build resident $DATA "pad": keep only 32 bytes free after it.
+                pad_room = free - 32
+                name = "pad"
+                name_units = name.encode("utf-16-le")
+                name_ofs = 24
+                content_ofs = (name_ofs + len(name_units) + 7) & ~7
+                # attr_len = content_ofs + content_len, 8-aligned; fit in pad_room.
+                content_len = pad_room - content_ofs
+                content_len = content_len - (content_len % 8)
+                if content_len < 8:
+                    continue
+                attr_len = (content_ofs + content_len + 7) & ~7
+                if attr_end + attr_len + 4 > rec_size:
+                    continue
+                next_id = u16(rec, 40)
+                attr = bytearray(attr_len)
+                struct.pack_into("<I", attr, 0, 0x80)  # $DATA
+                struct.pack_into("<I", attr, 4, attr_len)
+                attr[8] = 0  # resident
+                attr[9] = len(name_units) // 2
+                struct.pack_into("<H", attr, 10, name_ofs)
+                struct.pack_into("<H", attr, 14, next_id)
+                struct.pack_into("<I", attr, 16, content_len)
+                struct.pack_into("<H", attr, 20, content_ofs)
+                attr[name_ofs:name_ofs + len(name_units)] = name_units
+                # content left zero
+                rec[attr_end:attr_end + attr_len] = attr
+                end = attr_end + attr_len
+                struct.pack_into("<I", rec, end, 0xFFFFFFFF)
+                struct.pack_into("<I", rec, 24, (end + 4 + 7) & ~7)
+                struct.pack_into("<H", rec, 40, next_id + 1)
+                write_usa(rec)
+                img[off:off + rec_size] = rec
+                target = (n, off, attr_len, free - attr_len)
+                break
+            if target is None:
+                raise SystemExit("no packable resident-only directory found")
+            f.seek(0)
+            f.write(img)
+            n, off, alen, left = target
+            print(f"packed dir record {n} (off {off}): pad attr {alen} bytes, ~{left} free")
             return
 
         raise SystemExit(f"unknown mode {mode}")

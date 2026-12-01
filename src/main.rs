@@ -1,6 +1,7 @@
 mod alloc;
 mod attr;
 mod attrdef;
+mod attrlist;
 mod boot;
 mod check;
 mod compress;

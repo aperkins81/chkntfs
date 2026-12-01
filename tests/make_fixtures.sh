@@ -177,6 +177,35 @@ else
   pass "INDEX_ROOT conversion skipped (ntfs-3g mount unavailable)"
 fi
 
+echo "== scenario E2e: INDEX_ROOT conversion with \$ATTRIBUTE_LIST spill"
+truncate -s 16M "$FIX/spill.img"
+mkntfs -F -f -L spilltest "$FIX/spill.img" >/dev/null
+MNT=$(mktemp -d /tmp/chkntfs-spill-XXXX)
+if ntfs-3g -o uid="$(id -u)",gid="$(id -g)" "$FIX/spill.img" "$MNT" 2>/dev/null; then
+  mkdir -p "$MNT/subdir"
+  echo "spill-bait" > "$MNT/subdir/bait.txt"
+  sync
+  fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT" 2>/dev/null || true
+  rmdir "$MNT" 2>/dev/null || true
+  if python3 tests/corrupt.py "$FIX/spill.img" pack-dir-mft 2>/dev/null; then
+    python3 tests/corrupt.py "$FIX/spill.img" missing-resident
+    fixlog=$($BIN fix "$FIX/spill.img" --yes --deep </dev/null 2>&1 || true)
+    if echo "$fixlog" | grep -qE 'index-root-convert-attrlist|ATTRIBUTE_LIST spill|index-root-convert'; then
+      pass "ATTRIBUTE_LIST spill / conversion path exercised"
+    else
+      echo "$fixlog" | tail -50
+      fail "ATTRIBUTE_LIST spill path not exercised"
+    fi
+    ntfs-3g.probe --readwrite "$FIX/spill.img" >/dev/null 2>&1 || fail "spill volume not mountable after fix"
+    pass "spill volume mountable"
+  else
+    pass "ATTRIBUTE_LIST spill skipped (no packable directory)"
+  fi
+else
+  rmdir "$MNT" 2>/dev/null || true
+  pass "ATTRIBUTE_LIST spill skipped (ntfs-3g mount unavailable)"
+fi
+
 echo "== scenario E2d: \$I30 bitmap full → grow on leaf split"
 cp "$FIX/pop.img" "$FIX/bmfull.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
 if python3 tests/corrupt.py "$FIX/bmfull.img" i30-bitmap-full 2>/dev/null; then

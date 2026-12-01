@@ -7,24 +7,24 @@ Generated from codebase + docs/spec-gaps.md + docs/rea-findings.md.
 **(a) Status / touchpoints**
 - **DONE in v0.2.0**: recursive parent splits through internal INDX nodes;
   resident `INDEX_ROOT`→allocation conversion; `$I30` bitmap growth.
-- `fix.rs`: `try_found000_leaf_split_insert` (path descent + bottom-up
-  cascade), `try_convert_resident_root_insert`, `append_alloc_plan_writes`.
-- `index.rs`: `split_index_block`, `build_indx_block` (leaf + NODE).
-- `alloc.rs`: `plan_new_index_block` grows `$I30` when needed;
-  `patch_resident_i30_bitmap`.
-- Remaining soft limit: declines cleanly when a multi-level tree's resident
-  `INDEX_ROOT` cannot grow inside its MFT record (no `$ATTRIBUTE_LIST` spill).
+- **DONE in v0.4.0**: `$ATTRIBUTE_LIST` spill — when the base MFT record
+  cannot grow `INDEX_ROOT` or fit `$INDEX_ALLOCATION`+`$I30`, those attrs
+  move into an extension record with a rebuilt `$ATTRIBUTE_LIST`.
+- `fix.rs`: `try_found000_leaf_split_insert`, `try_convert_resident_root_insert`,
+  `patch_root_record_with_index` (grow + spill).
+- `attrlist.rs`: entry encode/decode, `plan_spill_to_extension`,
+  `grow_resident_attr_content`.
+- `alloc.rs`: `plan_allocate_mft_record`; `plan_new_index_block` / `$I30` grow.
 
 **(b) Done means**: recursive parent splits; promote through internal nodes;
 convert small INDEX_ROOT-only dirs to INDEX_ALLOCATION+$I30; grow $I30
-bitmap when needed; resident-root→large conversion. (ATTRIBUTE_LIST spill
-still future.)
+bitmap when needed; resident-root→large conversion; ATTRIBUTE_LIST spill
+when the base record is full.
 
 **(c) Difficulty/risk**: **High** — B+ tree correctness, MFT record packing,
 bitmap/runlist, mountability; corruption risk if wrong.
 
-**(d) Deps**: Soft dep on ATTRIBUTE_LIST merge (spec-gaps #8 PARTIAL) for
-roots that overflow the base MFT record.
+**(d) Deps**: ATTRIBUTE_LIST spill (spec-gaps #8) covered in v0.4.0.
 
 ## 2. Windows-only: USN repair, quota repair, full $LogFile replay, EFS decrypt
 
@@ -96,7 +96,7 @@ safety rails — currently a **hard non-goal**, not a missing feature.
 
 ```
 #1 index parent splits ──DONE──► $I30 bitmap grow / alloc (v0.2.0)
-#1 remaining ──needs──► $ATTRIBUTE_LIST spill for full INDEX_ROOT
+#1 ATTRIBUTE_LIST spill ──DONE──► extension records (v0.4.0)
 #2 LogFile replay ──≠── reset (plan_reset_logfile)
 #2 EFS ──touches──► recover encrypted skip path
 #3 R4 carve ──uses──► recover reader; ──||── #1/#2

@@ -72,6 +72,7 @@ rather than mounting with `force`.
 | found.000 adoption | genuine orphans (invalid parent, no entry anywhere) get a new `found.000` directory in the root |
 | index leaf / parent split | when a leaf (or internal node) is full, allocate a new index VCN, split, and cascade the median up through parent INDX blocks into `INDEX_ROOT`; grows `$I30` bitmap when needed |
 | `INDEX_ROOT` → allocation | convert a resident-only directory to a LARGE index (`$INDEX_ALLOCATION` + `$I30` bitmap) so inserts fit |
+| `$ATTRIBUTE_LIST` spill | when the base MFT record has no room, move `$INDEX_ALLOCATION` / `$I30` into an extension record and insert `$ATTRIBUTE_LIST` so INDEX_ROOT growth and conversion can proceed |
 | `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
 | link counts | MFT record link count repaired to match `$FILE_NAME` count |
 | `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
@@ -150,9 +151,6 @@ cargo test
 
 ## Out of scope (for now)
 
-- Spilling a full resident `INDEX_ROOT` into `$ATTRIBUTE_LIST` extension
-  records when the MFT record itself has no room (multi-level splits that
-  still fit in the root attribute are supported).
 - Windows-only semantics: USN journal repair, quota repair, full `$LogFile`
   transaction replay, EFS decryption.
 - Signature carving (PhotoRec-style) for MFT-less volumes — possible R4.

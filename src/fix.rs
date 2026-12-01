@@ -1454,11 +1454,16 @@ fn insert_median_into_root(
     Ok(new_root_data)
 }
 
+/// Patch `$INDEX_ROOT/$I30` content. When the attribute / record has no room,
+/// spill `$INDEX_ALLOCATION` + `$I30` `$BITMAP` into an extension record via
+/// `$ATTRIBUTE_LIST`, then grow the root in the freed base space.
+///
+/// Returns one or more planned writes (base ± extension ± `$MFT/$BITMAP`).
 fn patch_root_record_with_index(
     vol: &NtfsVolume,
     root_records: &[crate::mft::MftRecord],
     new_root_data: &[u8],
-) -> Result<Option<PlannedWrite>> {
+) -> Result<Option<Vec<PlannedWrite>>> {
     let root_attr = match crate::index::i30_of(root_records) {
         Ok(Some((r, _))) => r,
         _ => return Ok(None),
@@ -1479,18 +1484,95 @@ fn patch_root_record_with_index(
             .try_into()
             .unwrap(),
     ) as usize;
-    if new_root_data.len() > old_content_len {
-        let attr_len = u32::from_le_bytes(
-            new_rec[root_attr.offset + 4..root_attr.offset + 8]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        if content_ofs + new_root_data.len() > attr_len {
+
+    let needs_grow = new_root_data.len() > old_content_len;
+    if needs_grow {
+        // Prefer in-place growth (expand attribute when it is last).
+        match crate::attrlist::grow_resident_attr_content(
+            &mut new_rec,
+            root_attr.offset,
+            new_root_data,
+        ) {
+            Ok(()) => {
+                if crate::index::apply_usa_transform(&mut new_rec, vol.boot.bytes_per_sector)
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                let off = vol.record_offset(root_rec.number)?;
+                return Ok(Some(vec![PlannedWrite {
+                    offset: off,
+                    old: {
+                        let mut o = vec![0u8; new_rec.len()];
+                        let _ = vol.disk.read_exact_at(&mut o, off);
+                        o
+                    },
+                    new: new_rec,
+                    live_source: None,
+                }]));
+            }
+            Err(_) => {
+                // Fall through to ATTRIBUTE_LIST spill.
+            }
+        }
+
+        // Spill INDEX_ALLOCATION + $I30 bitmap to free room, then grow.
+        let Some(spill) = crate::attrlist::plan_spill_to_extension(
+            vol,
+            root_rec.number,
+            &root_rec.raw,
+            &[
+                (types::INDEX_ALLOCATION, "$I30"),
+                (types::BITMAP, "$I30"),
+            ],
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut base = spill.base_raw;
+        let Some(ir_off) = crate::attrlist::find_i30_index_root_offset(&base) else {
+            return Ok(None);
+        };
+        if crate::attrlist::grow_resident_attr_content(&mut base, ir_off, new_root_data).is_err() {
+            println!("note: leaf split declined (INDEX_ROOT still overflows after spill)");
             return Ok(None);
         }
-        new_rec[root_attr.offset + 16..root_attr.offset + 20]
-            .copy_from_slice(&(new_root_data.len() as u32).to_le_bytes());
+        if crate::index::apply_usa_transform(&mut base, vol.boot.bytes_per_sector).is_err() {
+            return Ok(None);
+        }
+        let mut ext = spill.extension_raw;
+        if crate::index::apply_usa_transform(&mut ext, vol.boot.bytes_per_sector).is_err() {
+            return Ok(None);
+        }
+        let base_off = vol.record_offset(root_rec.number)?;
+        let ext_off = vol.record_offset(spill.extension_number)?;
+        let (bmp_off, bmp_old, bmp_new) = spill.mft_bitmap_write;
+        return Ok(Some(vec![
+            PlannedWrite {
+                offset: base_off,
+                old: {
+                    let mut o = vec![0u8; base.len()];
+                    let _ = vol.disk.read_exact_at(&mut o, base_off);
+                    o
+                },
+                new: base,
+                live_source: None,
+            },
+            PlannedWrite {
+                offset: ext_off,
+                old: vec![0u8; ext.len()],
+                new: ext,
+                live_source: None,
+            },
+            PlannedWrite {
+                offset: bmp_off,
+                old: vec![bmp_old],
+                new: vec![bmp_new],
+                live_source: None,
+            },
+        ]));
     }
+
     if content_abs + new_root_data.len() > new_rec.len() {
         return Ok(None);
     }
@@ -1499,7 +1581,7 @@ fn patch_root_record_with_index(
         return Ok(None);
     }
     let off = vol.record_offset(root_rec.number)?;
-    Ok(Some(PlannedWrite {
+    Ok(Some(vec![PlannedWrite {
         offset: off,
         old: {
             let mut o = vec![0u8; new_rec.len()];
@@ -1508,7 +1590,7 @@ fn patch_root_record_with_index(
         },
         new: new_rec,
         live_source: None,
-    }))
+    }]))
 }
 
 /// Append bitmap / runlist side-effects from one `PlannedIndexBlockAlloc`.
@@ -1841,13 +1923,13 @@ fn try_found000_leaf_split_insert(
                 return Ok(false);
             }
         };
-        let Some(root_write) =
+        let Some(root_writes) =
             patch_root_record_with_index(vol, root_records, &new_root_data)?
         else {
             println!("note: leaf split declined (INDEX_ROOT attribute cannot grow)");
             return Ok(false);
         };
-        writes.push(root_write);
+        writes.extend(root_writes);
     }
 
     plan.actions.push(FixAction {
@@ -2045,45 +2127,230 @@ fn try_convert_resident_root_insert(
     let next_id = u16::from_le_bytes(new_rec[40..42].try_into().unwrap());
     let bitmap_content = [0x01u8]; // VCN 0 allocated
 
-    // Append non-resident $INDEX_ALLOCATION "$I30".
-    let alloc_off = match try_put_nonresident_attr(
-        &mut new_rec,
-        attr_end,
-        types::INDEX_ALLOCATION,
-        "$I30",
-        next_id,
-        &runs,
-        block_size as u64,
-        vol.bytes_per_cluster(),
-    ) {
-        Ok(n) => n,
-        Err(()) => {
-            println!("note: INDEX_ROOT conversion declined (no room for $INDEX_ALLOCATION)");
+    // Append non-resident $INDEX_ALLOCATION "$I30" + resident $BITMAP "$I30".
+    // When they do not fit in the base record, spill them into an extension
+    // via $ATTRIBUTE_LIST instead of declining.
+    let mut spill_writes: Vec<PlannedWrite> = Vec::new();
+    let mut used_spill = false;
+    let inplace = (|| -> std::result::Result<(), ()> {
+        let alloc_off = try_put_nonresident_attr(
+            &mut new_rec,
+            attr_end,
+            types::INDEX_ALLOCATION,
+            "$I30",
+            next_id,
+            &runs,
+            block_size as u64,
+            vol.bytes_per_cluster(),
+        )?;
+        let used = try_put_attr(
+            &mut new_rec,
+            alloc_off,
+            types::BITMAP,
+            "$I30",
+            next_id.wrapping_add(1),
+            &bitmap_content,
+        )?;
+        if used + 4 > new_rec.len() {
+            return Err(());
+        }
+        new_rec[used..used + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        new_rec[24..28].copy_from_slice(&(((used + 4 + 7) & !7) as u32).to_le_bytes());
+        new_rec[40..42].copy_from_slice(&(next_id.wrapping_add(2)).to_le_bytes());
+        Ok(())
+    })();
+
+    if inplace.is_err() {
+        used_spill = true;
+        // Finish the base with end marker after the shrunk INDEX_ROOT, then
+        // build INDEX_ALLOCATION+$I30 in a temp buffer and spill them.
+        if attr_end + 4 > new_rec.len() {
+            println!("note: INDEX_ROOT conversion declined (end marker overflow)");
             return Ok(false);
         }
-    };
-    // Append resident $BITMAP "$I30".
-    let used = match try_put_attr(
-        &mut new_rec,
-        alloc_off,
-        types::BITMAP,
-        "$I30",
-        next_id.wrapping_add(1),
-        &bitmap_content,
-    ) {
-        Ok(n) => n,
-        Err(()) => {
-            println!("note: INDEX_ROOT conversion declined (no room for $I30 bitmap)");
+        new_rec[attr_end..attr_end + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        new_rec[24..28].copy_from_slice(&(((attr_end + 4 + 7) & !7) as u32).to_le_bytes());
+
+        // Materialize the two attributes we need to place in an extension by
+        // building them in a scratch buffer of record size.
+        let mut scratch = vec![0u8; new_rec.len()];
+        let a_end = match try_put_nonresident_attr(
+            &mut scratch,
+            0,
+            types::INDEX_ALLOCATION,
+            "$I30",
+            next_id,
+            &runs,
+            block_size as u64,
+            vol.bytes_per_cluster(),
+        ) {
+            Ok(n) => n,
+            Err(()) => {
+                println!("note: INDEX_ROOT conversion declined (INDEX_ALLOCATION encode)");
+                return Ok(false);
+            }
+        };
+        let b_end = match try_put_attr(
+            &mut scratch,
+            a_end,
+            types::BITMAP,
+            "$I30",
+            next_id.wrapping_add(1),
+            &bitmap_content,
+        ) {
+            Ok(n) => n,
+            Err(()) => {
+                println!("note: INDEX_ROOT conversion declined ($I30 bitmap encode)");
+                return Ok(false);
+            }
+        };
+        // Temporarily append them onto new_rec so plan_spill can move them.
+        // They won't fit — instead, hand-build the spill: allocate extension,
+        // put attrs there, rebuild base with ATTRIBUTE_LIST.
+        let Some((ext_num, bmp_off, bmp_old, bmp_new)) =
+            crate::alloc::plan_allocate_mft_record(vol)?
+        else {
+            println!("note: INDEX_ROOT conversion declined (no free MFT for spill)");
+            return Ok(false);
+        };
+        let record_size = vol.mft_record_size() as usize;
+        let sector_size = vol.boot.bytes_per_sector as usize;
+        let base_seq = u16::from_le_bytes(new_rec[16..18].try_into().unwrap());
+        let base_ref = rec.number | ((base_seq as u64) << 48);
+        let is_dir = true;
+        let mut ext = crate::attrlist::build_extension_header(
+            record_size,
+            sector_size,
+            base_ref,
+            1,
+            is_dir,
+        );
+        let mut eoff = u16::from_le_bytes(ext[20..22].try_into().unwrap()) as usize;
+        if eoff + b_end > ext.len() {
+            println!("note: INDEX_ROOT conversion declined (extension overflow)");
             return Ok(false);
         }
-    };
-    if used + 4 > new_rec.len() {
-        println!("note: INDEX_ROOT conversion declined (end marker overflow)");
-        return Ok(false);
+        ext[eoff..eoff + b_end].copy_from_slice(&scratch[..b_end]);
+        eoff += b_end;
+        if eoff + 4 > ext.len() {
+            println!("note: INDEX_ROOT conversion declined (extension end marker)");
+            return Ok(false);
+        }
+        ext[eoff..eoff + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        ext[24..28].copy_from_slice(&(((eoff + 4 + 7) & !7) as u32).to_le_bytes());
+        ext[40..42].copy_from_slice(&(next_id.wrapping_add(2)).to_le_bytes());
+
+        let ext_ref = ext_num | (1u64 << 48);
+        // Build ATTRIBUTE_LIST from attrs still in base + the two spilled ones.
+        let stay = match crate::attrlist::list_raw_attrs(&new_rec) {
+            Ok(a) => a,
+            Err(_) => {
+                println!("note: INDEX_ROOT conversion declined (base attr walk)");
+                return Ok(false);
+            }
+        };
+        let mut entries = Vec::new();
+        for a in &stay {
+            if a.type_id == types::ATTRIBUTE_LIST {
+                continue;
+            }
+            let lowest = if a.bytes.get(8).copied().unwrap_or(0) != 0 {
+                i64::from_le_bytes(a.bytes[0x10..0x18].try_into().unwrap())
+            } else {
+                0
+            };
+            entries.push(crate::attrlist::AttrListEntry {
+                type_id: a.type_id,
+                name: a.name.clone(),
+                lowest_vcn: lowest,
+                mft_ref: base_ref,
+                instance: a.id,
+            });
+        }
+        entries.push(crate::attrlist::AttrListEntry {
+            type_id: types::INDEX_ALLOCATION,
+            name: "$I30".into(),
+            lowest_vcn: 0,
+            mft_ref: ext_ref,
+            instance: next_id,
+        });
+        entries.push(crate::attrlist::AttrListEntry {
+            type_id: types::BITMAP,
+            name: "$I30".into(),
+            lowest_vcn: 0,
+            mft_ref: ext_ref,
+            instance: next_id.wrapping_add(1),
+        });
+        let list_blob = crate::attrlist::encode_blob(&entries);
+
+        // Rebuild base attribute stream: stay attrs + ATTRIBUTE_LIST, type-sorted.
+        let first = u16::from_le_bytes(new_rec[20..22].try_into().unwrap()) as usize;
+        let stay_bytes: Vec<(u32, Vec<u8>)> = stay
+            .iter()
+            .filter(|a| a.type_id != types::ATTRIBUTE_LIST)
+            .map(|a| (a.type_id, a.bytes.clone()))
+            .collect();
+        let mut max_id = next_id.wrapping_add(1);
+        for a in &stay {
+            max_id = max_id.max(a.id);
+        }
+        let list_id = max_id.wrapping_add(1);
+        let mut list_attr = vec![0u8; record_size];
+        let list_end = match try_put_attr(
+            &mut list_attr,
+            0,
+            types::ATTRIBUTE_LIST,
+            "",
+            list_id,
+            &list_blob,
+        ) {
+            Ok(n) => n,
+            Err(()) => {
+                println!("note: INDEX_ROOT conversion declined (ATTRIBUTE_LIST encode)");
+                return Ok(false);
+            }
+        };
+        let mut placed = stay_bytes;
+        placed.push((types::ATTRIBUTE_LIST, list_attr[..list_end].to_vec()));
+        placed.sort_by_key(|(t, _)| *t);
+        for b in &mut new_rec[first..] {
+            *b = 0;
+        }
+        let mut boff = first;
+        for (_, bytes) in &placed {
+            if boff + bytes.len() > new_rec.len() {
+                println!("note: INDEX_ROOT conversion declined (base rebuild overflow)");
+                return Ok(false);
+            }
+            new_rec[boff..boff + bytes.len()].copy_from_slice(bytes);
+            boff += bytes.len();
+        }
+        if boff + 4 > new_rec.len() {
+            println!("note: INDEX_ROOT conversion declined (base end marker)");
+            return Ok(false);
+        }
+        new_rec[boff..boff + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        new_rec[24..28].copy_from_slice(&(((boff + 4 + 7) & !7) as u32).to_le_bytes());
+        new_rec[40..42].copy_from_slice(&(list_id.wrapping_add(1)).to_le_bytes());
+
+        if crate::index::apply_usa_transform(&mut ext, vol.boot.bytes_per_sector).is_err() {
+            println!("note: INDEX_ROOT conversion declined (extension USA)");
+            return Ok(false);
+        }
+        let ext_off = vol.record_offset(ext_num)?;
+        spill_writes.push(PlannedWrite {
+            offset: ext_off,
+            old: vec![0u8; ext.len()],
+            new: ext,
+            live_source: None,
+        });
+        spill_writes.push(PlannedWrite {
+            offset: bmp_off,
+            old: vec![bmp_old],
+            new: vec![bmp_new],
+            live_source: None,
+        });
     }
-    new_rec[used..used + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    new_rec[24..28].copy_from_slice(&(((used + 4 + 7) & !7) as u32).to_le_bytes());
-    new_rec[40..42].copy_from_slice(&(next_id.wrapping_add(2)).to_le_bytes());
 
     if crate::index::apply_usa_transform(&mut new_rec, vol.boot.bytes_per_sector).is_err() {
         println!("note: INDEX_ROOT conversion declined (record USA)");
@@ -2102,6 +2369,7 @@ fn try_convert_resident_root_insert(
         new: new_rec,
         live_source: None,
     });
+    writes.extend(spill_writes);
     writes.push(PlannedWrite {
         offset: disk_offset,
         old: vec![0u8; block_size],
@@ -2117,10 +2385,19 @@ fn try_convert_resident_root_insert(
         });
     }
     plan.actions.push(FixAction {
-        code: "index-root-convert".into(),
+        code: if used_spill {
+            "index-root-convert-attrlist".into()
+        } else {
+            "index-root-convert".into()
+        },
         description: format!(
-            "convert resident INDEX_ROOT (record {}) to LARGE index + insert entry",
-            rec.number
+            "convert resident INDEX_ROOT (record {}) to LARGE index + insert entry{}",
+            rec.number,
+            if used_spill {
+                " (via $ATTRIBUTE_LIST spill)"
+            } else {
+                ""
+            }
         ),
         writes,
     });

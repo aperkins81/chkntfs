@@ -1,6 +1,6 @@
 [package]
 name = "chkntfs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Linux-native NTFS consistency checker, repair, and read-only recovery tool"
 license = "MIT"

@@ -434,6 +434,58 @@ pub fn plan_new_index_block(
     }))
 }
 
+/// Find a free MFT record (`>= 16`) and plan setting its `$MFT/$BITMAP` bit.
+/// Returns `(record_number, bitmap_disk_offset, old_byte, new_byte)`.
+pub fn plan_allocate_mft_record(vol: &NtfsVolume) -> Result<Option<(u64, u64, u8, u8)>> {
+    let mft_rec = vol.read_record(0)?;
+    let bitmap_attr = match mft_rec
+        .find_attrs(types::BITMAP)?
+        .into_iter()
+        .find(|a| a.name.is_empty())
+    {
+        Some(a) => a,
+        None => return Ok(None),
+    };
+    let bitmap = vol.read_attr_data_all(&bitmap_attr)?;
+    let total = vol.mft_record_count();
+    let mut free_record = None;
+    let mut byte_i = 0usize;
+    let mut bit = 0u8;
+    'search: for bi in 0..bitmap.len() {
+        for b in 0..8u8 {
+            let rec_num = bi as u64 * 8 + b as u64;
+            if rec_num < 16 || rec_num >= total {
+                continue;
+            }
+            if bitmap[bi] & (1 << b) == 0 {
+                free_record = Some(rec_num);
+                byte_i = bi;
+                bit = b;
+                break 'search;
+            }
+        }
+    }
+    let Some(rec_num) = free_record else {
+        return Ok(None);
+    };
+    let old = bitmap[byte_i];
+    let new = old | (1 << bit);
+    let bmp_abs = match &bitmap_attr.data {
+        AttrData::Resident(_) => {
+            let content_ofs = u16::from_le_bytes(
+                mft_rec.raw[bitmap_attr.offset + 20..bitmap_attr.offset + 22]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            vol.record_offset(0)? + (bitmap_attr.offset + content_ofs) as u64 + byte_i as u64
+        }
+        AttrData::NonResident { .. } => {
+            attr_byte_disk_offset(vol, &bitmap_attr, byte_i as u64)?
+        }
+    };
+    Ok(Some((rec_num, bmp_abs, old, new)))
+}
+
 /// Patch a resident `$I30` bitmap attribute in an MFT record buffer to hold
 /// `new_content`, growing the attribute length when it is the last attribute
 /// before the end marker. Also updates the record's used size.
