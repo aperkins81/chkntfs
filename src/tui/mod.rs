@@ -922,7 +922,7 @@ fn run_plan_fix_ui(
     terminal.draw(|f| views::draw(f, app))?;
 
     let vol = NtfsVolume::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
+    let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true, /* force: */ false)?;
     if app.toggles.deep {
         fix::plan_deep_fixes(&vol, &mut plan)?;
     }

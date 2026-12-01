@@ -26,11 +26,21 @@ Show volume geometry and metadata (read-only).
 .TP
 .B check \fIDEVICE\fR [\-\-quiet] [\-\-json]
 Run consistency checks (read-only). Exits non-zero when errors are found.
+Warns with
+.B volume.hibernated
+when root
+.B hiberfil.sys
+indicates Windows hibernation / Fast Startup.
 .TP
 .B fix \fIDEVICE\fR [\-\-yes] [\-\-deep] [\-\-force] [\-\-dry\-run]
 Plan (and optionally apply) repairs. Without
 .B \-\-yes
 nothing is written.
+.B \-\-force
+also overrides the hibernation guard that otherwise skips clear-dirty when
+.B hiberfil.sys
+is present (use only after a full Windows shutdown /
+.BR "powercfg /h off" ).
 .B \-\-deep
 enables recursive index splits, resident INDEX_ROOT to allocation
 conversion (including $ATTRIBUTE_LIST spill into extension MFT records),
@@ -218,6 +228,7 @@ quit. Pass devices explicitly or omit to discover
 /
 .B nvme*
 partitions.
+Hibernation/Fast Startup detection (v0.14): \fBcheck\fR emits \fBvolume.hibernated\fR when \fIhiberfil.sys\fR is present; \fBfix\fR skips clear-dirty on those volumes unless \fB\-\-force\fR.
 .SH SEE ALSO
 .BR ntfs-3g (8),
 .BR ntfsfix (8),

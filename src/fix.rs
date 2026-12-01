@@ -50,6 +50,8 @@ pub struct FixAction {
 #[derive(Debug, Default)]
 pub struct FixPlan {
     pub actions: Vec<FixAction>,
+    /// Non-write advisories (e.g. clear-dirty skipped due to hibernation).
+    pub notes: Vec<String>,
 }
 
 impl FixPlan {
@@ -66,11 +68,13 @@ impl FixPlan {
 }
 
 /// Build the fix plan from a read-only volume scan. Never writes.
-pub fn plan_fixes(vol: &NtfsVolume, clear_dirty: bool) -> Result<FixPlan> {
+///
+/// `force` overrides the hibernation refusal for clear-dirty (v0.14).
+pub fn plan_fixes(vol: &NtfsVolume, clear_dirty: bool, force: bool) -> Result<FixPlan> {
     let mut plan = FixPlan::default();
 
     if clear_dirty {
-        plan_clear_dirty(vol, &mut plan)?;
+        plan_clear_dirty(vol, &mut plan, force)?;
     }
     plan_sync_mftmirr(vol, &mut plan)?;
     plan_reset_logfile(vol, &mut plan)?;
@@ -4431,11 +4435,42 @@ fn deep_si_timestamps(vol: &NtfsVolume, plan: &mut FixPlan, scan: &VolumeScan) -
 /// The flags live at content offset +10 (after 8 reserved bytes + major/minor),
 /// which is sector body (not a fixup tail), so a raw in-place 2-byte write is
 /// safe and does not disturb the update sequence array.
-fn plan_clear_dirty(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
+fn plan_clear_dirty(vol: &NtfsVolume, plan: &mut FixPlan, force: bool) -> Result<()> {
     let (label, info) = volume_metadata(vol)?;
     let _ = label;
     if !info.is_dirty() {
         return Ok(()); // nothing to do
+    }
+    // Refuse to clear dirty on a hibernated volume unless --force.
+    match crate::hiber::detect_hibernation(vol) {
+        Ok(st) if st.is_hibernated() && !force => {
+            let msg = format!(
+                "clear-dirty skipped: volume looks hibernated ({}); \
+                 fully shut down Windows (`powercfg /h off`) first, or pass --force",
+                st.as_str()
+            );
+            eprintln!("{msg}");
+            plan.notes.push(msg);
+            plan.actions.push(FixAction {
+                code: "action-skipped".into(),
+                description: format!(
+                    "clear-dirty blocked by hibernation detection ({})",
+                    st.as_str()
+                ),
+                writes: vec![],
+            });
+            return Ok(());
+        }
+        Ok(st) if st.is_hibernated() && force => {
+            let msg = format!(
+                "WARNING: forcing clear-dirty on a hibernated volume ({}) — \
+                 Windows may lose its hibernated session",
+                st.as_str()
+            );
+            eprintln!("{msg}");
+            plan.notes.push(msg);
+        }
+        _ => {}
     }
     // Locate the flags byte offset inside record 3's raw bytes.
     let rec_raw = vol.read_record_raw(MFT_VOLUME)?;
@@ -4657,12 +4692,21 @@ pub fn repair_boot_from_backup(path: &std::path::Path, dry_run: bool) -> Result<
 
 /// Print the plan, ask for confirmation unless `yes`.
 pub fn print_plan(plan: &FixPlan, clear_dirty: bool) {
+    for note in &plan.notes {
+        println!("note: {note}");
+    }
     if plan.is_empty() {
-        println!("volume needs no repairs");
+        if plan.notes.is_empty() {
+            println!("volume needs no repairs");
+        }
         return;
     }
     println!("planned repairs{}:", if clear_dirty { " (including dirty-flag clear)" } else { "" });
     for action in &plan.actions {
+        if action.writes.is_empty() {
+            println!("  [{}] {}", action.code, action.description);
+            continue;
+        }
         println!(
             "  [{}] {} ({} write(s), {} bytes)",
             action.code,
@@ -4785,6 +4829,7 @@ mod apply_stop_tests {
         let vol = NtfsVolume::from_disk_unchecked(disk);
 
         let plan = FixPlan {
+            notes: vec![],
             actions: vec![
                 FixAction {
                     code: "a".into(),

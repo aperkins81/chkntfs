@@ -60,13 +60,16 @@ JSON (`--json`).
 
 If the kernel `ntfs3` driver refuses a volume with `volume is dirty and
 "force" flag is not set`, run `chkntfs fix <dev> --yes` (after a dry-run)
-rather than mounting with `force`.
+rather than mounting with `force`. When `hiberfil.sys` is present (Windows
+hibernation / Fast Startup), `check` emits `volume.hibernated` and `fix`
+refuses to plan clear-dirty until you fully shut down Windows (`powercfg /h off`);
+`--force` overrides with a loud warning.
 
 ## What it fixes
 
 | repair | notes |
 |---|---|
-| clear dirty flag | the "Windows was hibernated / fast startup" flag that makes the Linux `ntfs3` driver refuse the volume |
+| clear dirty flag | the dirty bit that makes Linux `ntfs3` refuse the volume; blocked when `hiberfil.sys` hibernation markers are detected unless `--force` |
 | sync `$MFTMirr` | copies divergent records from `$MFT`, byte-for-byte, like chkdsk.exe does |
 | reset `$LogFile` | only when the journal is not already empty |
 | restore boot sector | primary destroyed -> recover from backup (and vice versa) |
@@ -95,6 +98,8 @@ Safety properties:
 - every write is planned byte-precisely and displayed before it happens
 - refuses to clear the dirty flag while other structural errors remain
   (unless you insist with `--force`) — those genuinely need Windows chkdsk
+- refuses to clear the dirty flag when hibernation/`hiberfil.sys` is detected
+  (override with `--force` only after a full Windows shutdown)
 - opens the device read-only for everything except `fix --yes`
 
 ## Recovery

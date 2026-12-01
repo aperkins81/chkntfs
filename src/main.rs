@@ -10,6 +10,7 @@ mod error;
 mod events;
 mod filename;
 mod fix;
+mod hiber;
 mod index;
 mod logfile;
 mod mft;
@@ -432,7 +433,7 @@ fn cmd_fix(path: &std::path::Path, yes: bool, deep: bool, force: bool, dry_run: 
         Err(e) => return Err(e.into()),
     };
 
-    let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true)?;
+    let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true, /* force: */ force)?;
     if deep {
         fix::plan_deep_fixes(&vol, &mut plan)?;
     }
