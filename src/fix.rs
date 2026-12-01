@@ -2520,10 +2520,514 @@ pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
     deep_si_timestamps(vol, plan, &scan)?;
     deep_bitmap_repair(vol, plan)?;
     deep_boot_checksum(vol, plan)?;
+    deep_view_indexes(vol, plan, &scan)?;
+    plan_usn_reset(vol, plan)?;
     // found.000 may have modified $MFT's $BITMAP inside record 0, which is
     // mirrored: re-run the mirror planner (it overlays planned writes and
     // stays quiet when already in sync).
     plan_sync_mftmirr(vol, plan)?;
+    Ok(())
+}
+
+/// Remove dangling / mismatched `$Reparse $R` and `$ObjId $O` view-index
+/// leaf entries. Attribute side is authoritative for mismatches; free MFT
+/// targets are dangling.
+fn deep_view_indexes(vol: &NtfsVolume, plan: &mut FixPlan, scan: &VolumeScan) -> Result<()> {
+    let total = vol.mft_record_count();
+    let mut targets: Vec<(u64, &str, &str, u32)> = Vec::new(); // (rec, meta_name, idx, rule)
+    for n in 0..total.min(4096) {
+        let Ok(rec) = vol.read_record(n) else { continue };
+        if !rec.is_in_use() {
+            continue;
+        }
+        let mut meta: Option<String> = None;
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.type_id != types::FILE_NAME || a.non_resident {
+                continue;
+            }
+            let Ok(d) = rec.resident_data(&a) else { continue };
+            let Ok(fname) = crate::filename::FileNameAttr::parse(d) else { continue };
+            meta = Some(fname.name.clone());
+            break;
+        }
+        let Some(name) = meta else { continue };
+        match name.as_str() {
+            "$Reparse" => targets.push((n, "$Reparse", "$R", 19)),
+            "$ObjId" => targets.push((n, "$ObjId", "$O", 19)),
+            "$Secure" => {
+                targets.push((n, "$Secure", "$SII", 16));
+                targets.push((n, "$Secure", "$SDH", 18));
+            }
+            _ => {}
+        }
+    }
+
+    // Live reparse tags + object-id GUIDs for mismatch detection.
+    let mut reparse_tags: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut object_ids: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
+    let mut used_sec_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (num, (seq, _is_dir, in_use)) in &scan.records {
+        if !in_use {
+            continue;
+        }
+        let Ok(rec) = vol.read_record(*num) else { continue };
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.non_resident {
+                continue;
+            }
+            let Ok(d) = rec.resident_data(&a) else { continue };
+            match a.type_id {
+                t if t == types::REPARSE_POINT && d.len() >= 4 => {
+                    let tag = u32::from_le_bytes(d[..4].try_into().unwrap());
+                    reparse_tags.insert(*num, tag);
+                }
+                t if t == types::OBJECT_ID && d.len() >= 16 => {
+                    object_ids.insert(*num, d[..16].to_vec());
+                }
+                t if t == types::STANDARD_INFORMATION && d.len() >= 56 => {
+                    let sid = u32::from_le_bytes(d[52..56].try_into().unwrap());
+                    if sid != 0 {
+                        used_sec_ids.insert(sid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = seq;
+    }
+
+    for (rec_num, meta, idx_name, rule) in targets {
+        let Ok(base) = vol.read_record(rec_num) else { continue };
+        let mut records = vec![base];
+        for num in crate::index::file_record_numbers(vol, &records[0]) {
+            if num != rec_num && num < total {
+                if let Ok(r) = vol.read_record(num) {
+                    records.push(r);
+                }
+            }
+        }
+        let root_attr = match records.iter().find_map(|r| {
+            r.find_attrs(types::INDEX_ROOT)
+                .ok()
+                .and_then(|v| v.into_iter().find(|a| a.name == idx_name))
+        }) {
+            Some(a) => a,
+            None => continue,
+        };
+        let Ok(root_data) = root_attr.record.resident_data(&root_attr) else {
+            continue;
+        };
+        if root_data.len() < 32 {
+            continue;
+        }
+        let block_size = u32::from_le_bytes(root_data[8..12].try_into().unwrap()) as usize;
+        let large = u32::from_le_bytes(root_data[28..32].try_into().unwrap())
+            & crate::index::IH_LARGE
+            != 0;
+        let alloc = records.iter().find_map(|r| {
+            r.find_attrs(types::INDEX_ALLOCATION)
+                .ok()
+                .and_then(|v| v.into_iter().find(|a| a.name == idx_name))
+        });
+
+        if !large {
+            // Resident-only: rebuild INDEX_ROOT content without bad entries.
+            if let Some(new_ir) = filter_view_root_entries(
+                root_data,
+                meta,
+                idx_name,
+                &reparse_tags,
+                &object_ids,
+                &used_sec_ids,
+                scan,
+                total,
+            ) {
+                if new_ir.as_slice() != root_data {
+                    let root_rec = root_attr.record;
+                    let content_ofs = u16::from_le_bytes(
+                        root_rec.raw[root_attr.offset + 20..root_attr.offset + 22]
+                            .try_into()
+                            .unwrap(),
+                    ) as usize;
+                    let mut new_rec = root_rec.raw.clone();
+                    if crate::attrlist::grow_resident_attr_content(
+                        &mut new_rec,
+                        root_attr.offset,
+                        &new_ir,
+                    )
+                    .is_err()
+                    {
+                        // Try in-place if new is smaller.
+                        let old_clen = u32::from_le_bytes(
+                            new_rec[root_attr.offset + 16..root_attr.offset + 20]
+                                .try_into()
+                                .unwrap(),
+                        ) as usize;
+                        if new_ir.len() <= old_clen
+                            && content_ofs + new_ir.len() <= new_rec.len()
+                        {
+                            new_rec[root_attr.offset + content_ofs
+                                ..root_attr.offset + content_ofs + new_ir.len()]
+                                .copy_from_slice(&new_ir);
+                            new_rec[root_attr.offset + 16..root_attr.offset + 20]
+                                .copy_from_slice(&(new_ir.len() as u32).to_le_bytes());
+                        } else {
+                            continue;
+                        }
+                    }
+                    if crate::index::apply_usa_transform(
+                        &mut new_rec,
+                        vol.boot.bytes_per_sector,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    let off = vol.record_offset(root_rec.number)?;
+                    plan.actions.push(FixAction {
+                        code: "viewindex-prune-root".into(),
+                        description: format!(
+                            "prune dangling/mismatched entries from {meta} {idx_name} INDEX_ROOT"
+                        ),
+                        writes: vec![PlannedWrite {
+                            offset: off,
+                            old: {
+                                let mut o = vec![0u8; new_rec.len()];
+                                let _ = vol.disk.read_exact_at(&mut o, off);
+                                o
+                            },
+                            new: new_rec,
+                            live_source: None,
+                        }],
+                    });
+                }
+            }
+            continue;
+        }
+
+        let Some(alloc) = alloc else { continue };
+        // LARGE: walk leaves, drop bad entries, write USA-transformed blocks.
+        let mut findings = Vec::new();
+        let _ = crate::viewindex::walk_named_index(vol, &records, idx_name, rule, &mut findings);
+        let _ = findings;
+        // Collect child VCNs from root.
+        let hdr = &root_data[16..];
+        let entries_offset = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize + 16;
+        let index_length = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize + 16;
+        let mut queue = Vec::new();
+        let mut pos = entries_offset.min(root_data.len());
+        let end = index_length.min(root_data.len());
+        while pos + 16 <= end {
+            let length =
+                u16::from_le_bytes(root_data[pos + 8..pos + 10].try_into().unwrap()) as usize;
+            if length < 16 || pos + length > end {
+                break;
+            }
+            let flags =
+                u16::from_le_bytes(root_data[pos + 12..pos + 14].try_into().unwrap());
+            if flags & crate::index::IE_NODE != 0 {
+                let v = u64::from_le_bytes(
+                    root_data[pos + length - 8..pos + length]
+                        .try_into()
+                        .unwrap(),
+                );
+                queue.push(v);
+            }
+            if flags & crate::index::IE_END != 0 {
+                break;
+            }
+            pos += length;
+        }
+        let mut visited = std::collections::HashSet::new();
+        while let Some(vcn) = queue.pop() {
+            if !visited.insert(vcn) {
+                continue;
+            }
+            let Ok((mut view, disk_off)) =
+                crate::index::read_index_block(vol, &alloc, vcn, block_size)
+            else {
+                continue;
+            };
+            // Apply USA to get logical view for editing.
+            if crate::mst::apply_usa_fixups(&mut view, vol.boot.bytes_per_sector, "view-leaf")
+                .is_err()
+            {
+                continue;
+            }
+            let mut changed = false;
+            let entries_offset =
+                u32::from_le_bytes(view[24..28].try_into().unwrap()) as usize + 24;
+            let mut epos = entries_offset;
+            loop {
+                let index_length =
+                    u32::from_le_bytes(view[28..32].try_into().unwrap()) as usize;
+                let eend = 24 + index_length;
+                if epos + 16 > eend {
+                    break;
+                }
+                let elen =
+                    u16::from_le_bytes(view[epos + 8..epos + 10].try_into().unwrap()) as usize;
+                let flags =
+                    u16::from_le_bytes(view[epos + 12..epos + 14].try_into().unwrap());
+                let klen =
+                    u16::from_le_bytes(view[epos + 10..epos + 12].try_into().unwrap()) as usize;
+                if elen < 16 || epos + elen > eend {
+                    break;
+                }
+                if flags & crate::index::IE_NODE != 0 {
+                    let child = u64::from_le_bytes(
+                        view[epos + elen - 8..epos + elen].try_into().unwrap(),
+                    );
+                    queue.push(child);
+                }
+                if flags & crate::index::IE_END != 0 {
+                    break;
+                }
+                let key = &view[epos + 16..epos + 16 + klen.min(elen.saturating_sub(16))];
+                let drop = view_entry_should_drop(
+                    meta,
+                    idx_name,
+                    key,
+                    &reparse_tags,
+                    &object_ids,
+                    &used_sec_ids,
+                    scan,
+                    total,
+                );
+                if drop {
+                    if crate::index::remove_entry_in_block_view(&mut view, epos, elen).is_ok() {
+                        changed = true;
+                        continue; // re-examine same offset
+                    }
+                }
+                epos += elen;
+            }
+            if changed {
+                let Some(disk) =
+                    usa_block_for_write(view, block_size, vol.boot.bytes_per_sector)
+                else {
+                    continue;
+                };
+                plan.actions.push(FixAction {
+                    code: "viewindex-prune-leaf".into(),
+                    description: format!(
+                        "prune dangling/mismatched {meta} {idx_name} entries in INDX VCN {vcn}"
+                    ),
+                    writes: vec![PlannedWrite {
+                        offset: disk_off,
+                        old: {
+                            let mut o = vec![0u8; block_size];
+                            let _ = vol.disk.read_exact_at(&mut o, disk_off);
+                            o
+                        },
+                        new: disk,
+                        live_source: None,
+                    }],
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn view_entry_should_drop(
+    meta: &str,
+    idx_name: &str,
+    key: &[u8],
+    reparse_tags: &std::collections::HashMap<u64, u32>,
+    object_ids: &std::collections::HashMap<u64, Vec<u8>>,
+    used_sec_ids: &std::collections::HashSet<u32>,
+    scan: &VolumeScan,
+    total: u64,
+) -> bool {
+    match (meta, idx_name) {
+        ("$Reparse", "$R") if key.len() >= 12 => {
+            let tag = u32::from_le_bytes(key[..4].try_into().unwrap());
+            let target =
+                u64::from_le_bytes(key[4..12].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
+            if target >= total {
+                return true;
+            }
+            match scan.records.get(&target) {
+                Some((_, _, in_use)) if *in_use => reparse_tags.get(&target) != Some(&tag),
+                _ => true, // free / missing
+            }
+        }
+        ("$ObjId", "$O") if key.len() >= 16 => {
+            !object_ids
+                .values()
+                .any(|oid| oid.len() >= 16 && oid[..16] == key[..16])
+        }
+        ("$Secure", "$SII") if key.len() >= 4 => {
+            let sid = u32::from_le_bytes(key[..4].try_into().unwrap());
+            sid != 0 && !used_sec_ids.contains(&sid)
+        }
+        ("$Secure", "$SDH") if key.len() >= 8 => {
+            let sid = u32::from_le_bytes(key[4..8].try_into().unwrap());
+            sid != 0 && !used_sec_ids.contains(&sid)
+        }
+        _ => false,
+    }
+}
+
+/// Rebuild resident view INDEX_ROOT value, dropping entries that should go.
+fn filter_view_root_entries(
+    root_data: &[u8],
+    meta: &str,
+    idx_name: &str,
+    reparse_tags: &std::collections::HashMap<u64, u32>,
+    object_ids: &std::collections::HashMap<u64, Vec<u8>>,
+    used_sec_ids: &std::collections::HashSet<u32>,
+    scan: &VolumeScan,
+    total: u64,
+) -> Option<Vec<u8>> {
+    if root_data.len() < 32 {
+        return None;
+    }
+    let mut out = root_data[..16].to_vec(); // type/collation/block header
+    let hdr = &root_data[16..];
+    let entries_offset = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let index_length = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let allocated = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let flags = u16::from_le_bytes(hdr[12..14].try_into().unwrap());
+    // INDEX_HEADER placeholder; fill lengths later.
+    out.extend_from_slice(&entries_offset.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&allocated.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&[0u8; 2]);
+    // Pad to entries_offset from INDEX_HEADER start (16).
+    while out.len() < 16 + entries_offset {
+        out.push(0);
+    }
+    let mut pos = 16 + entries_offset;
+    let end = (16 + index_length).min(root_data.len());
+    let mut kept_end = None;
+    while pos + 16 <= end {
+        let length = u16::from_le_bytes(root_data[pos + 8..pos + 10].try_into().unwrap()) as usize;
+        if length < 16 || pos + length > end {
+            break;
+        }
+        let eflags = u16::from_le_bytes(root_data[pos + 12..pos + 14].try_into().unwrap());
+        let klen = u16::from_le_bytes(root_data[pos + 10..pos + 12].try_into().unwrap()) as usize;
+        if eflags & crate::index::IE_END != 0 {
+            kept_end = Some(&root_data[pos..pos + length]);
+            break;
+        }
+        let key = &root_data[pos + 16..pos + 16 + klen.min(length.saturating_sub(16))];
+        if !view_entry_should_drop(
+            meta,
+            idx_name,
+            key,
+            reparse_tags,
+            object_ids,
+            used_sec_ids,
+            scan,
+            total,
+        ) {
+            out.extend_from_slice(&root_data[pos..pos + length]);
+        }
+        pos += length;
+    }
+    if let Some(end_e) = kept_end {
+        out.extend_from_slice(end_e);
+    } else {
+        // Synthetic end marker.
+        let mut end_e = vec![0u8; 0x10];
+        end_e[8..10].copy_from_slice(&0x10u16.to_le_bytes());
+        end_e[12..14].copy_from_slice(&crate::index::IE_END.to_le_bytes());
+        out.extend_from_slice(&end_e);
+    }
+    let new_index_length = (out.len() - 16) as u32;
+    out[20..24].copy_from_slice(&new_index_length.to_le_bytes());
+    if new_index_length > allocated {
+        out[24..28].copy_from_slice(&new_index_length.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// Truncate/reset `$UsnJrnl:$J` when the journal header is unparseable.
+fn plan_usn_reset(vol: &NtfsVolume, plan: &mut FixPlan) -> Result<()> {
+    let total = vol.mft_record_count().min(512);
+    for n in 16..total {
+        let Ok(rec) = vol.read_record(n) else { continue };
+        if !rec.is_in_use() {
+            continue;
+        }
+        let mut is_usn = false;
+        for attr in rec.attributes() {
+            let Ok(a) = attr else { continue };
+            if a.type_id != types::FILE_NAME || a.non_resident {
+                continue;
+            }
+            if let Ok(d) = rec.resident_data(&a) {
+                if let Ok(fname) = crate::filename::FileNameAttr::parse(d) {
+                    if fname.name == "$UsnJrnl" {
+                        is_usn = true;
+                    }
+                }
+            }
+            break;
+        }
+        if !is_usn {
+            continue;
+        }
+        let Ok(attrs) = rec.find_attrs(types::DATA) else {
+            continue;
+        };
+        let Some(j) = attrs.into_iter().find(|a| a.name == "$J") else {
+            continue;
+        };
+        let size = match &j.data {
+            crate::attr::AttrData::NonResident { size, .. } => *size,
+            crate::attr::AttrData::Resident(d) => d.len() as u64,
+        };
+        if size == 0 {
+            return Ok(());
+        }
+        let head = match vol.read_attr_data(&j, 64) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        if crate::recover::usn::first_record_looks_valid(&head) {
+            return Ok(());
+        }
+        // Reset first run to 0x00 (empty journal), mirroring logfile empty style.
+        let crate::attr::AttrData::NonResident { runlist, .. } = &j.data else {
+            return Ok(());
+        };
+        let Some(run) = runlist.first() else {
+            return Ok(());
+        };
+        let Some(lcn) = run.lcn else {
+            return Ok(());
+        };
+        let cluster = vol.bytes_per_cluster();
+        let region = (run.length * cluster).min(size) as usize;
+        let offset = lcn * cluster;
+        let mut old = vec![0u8; region];
+        if vol.disk.read_exact_at(&mut old, offset).is_err() {
+            return Ok(());
+        }
+        if old.iter().all(|&b| b == 0) {
+            return Ok(());
+        }
+        plan.actions.push(FixAction {
+            code: "usn-reset".into(),
+            description: format!(
+                "reset corrupt $UsnJrnl:$J first region ({region} bytes at byte {offset}) to empty"
+            ),
+            writes: vec![PlannedWrite {
+                offset,
+                old,
+                new: vec![0u8; region],
+                live_source: None,
+            }],
+        });
+        return Ok(());
+    }
     Ok(())
 }
 

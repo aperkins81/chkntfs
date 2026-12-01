@@ -4,7 +4,8 @@ Updated after M4 phases A–C, recover R1–R3, enhancements E1–E3,
 v0.2.0 recursive index parent splits / INDEX_ROOT conversion / $I30 grow,
 v0.3.0 MFT-based deleted-file recovery (`recover --deleted`),
 v0.4.0 `$ATTRIBUTE_LIST` spill for overflowing INDEX_ROOT / conversion, and
-v0.5.0 recover `--carve` + `--deleted-hints`.
+v0.5.0 recover `--carve` + `--deleted-hints`, and
+v0.6.0 deep view-index prune + `$UsnJrnl` structural reset.
 
 ## Spec sources used
 
@@ -37,8 +38,8 @@ v0.5.0 recover `--carve` + `--deleted-hints`.
 | 18 | Per-directory `$I30` bitmap | COVERED (check + alloc + grow) |
 | 19 | Hard-link counts | COVERED |
 | 20 | Named `$DATA` vs `$AttrDef` | PARTIAL — AttrDef checked; ADS recovered |
-| 21 | `$Secure/$SDS` repair | OUT OF SCOPE (view indexes checked) |
-| 22 | `$UsnJrnl` / quota / `$Reparse` index | Report/view-index COVERED; repair OUT OF SCOPE |
+| 21 | `$Secure/$SDS` repair | PARTIAL (v0.6) — orphan `$SII`/`$SDH` prune; no SDS rebuild |
+| 22 | `$UsnJrnl` / quota / `$Reparse` index | COVERED (v0.6) — view walk + `$Quota $O`; prune dangling/mismatch; `usn-reset` (not replay/accounting) |
 | 23 | `$BadClus` sparse `$Bad` | COVERED |
 | 24 | Windows-illegal names (`windows_names`) | COVERED (E1 warn) |
 | 25 | Index leaf / parent split + root conversion | COVERED (v0.2.0) |
@@ -61,7 +62,6 @@ v0.5.0 recover `--carve` + `--deleted-hints`.
 
 - Full `$LogFile` transaction replay, EFS decrypt
 - Deep `$SDS` rebuild / quota usage accounting / USN content replay
-  (structural view-index repairs targeted for v0.6)
 
 ## Validation
 

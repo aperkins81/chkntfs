@@ -15,14 +15,14 @@ mount/probe volumes after repair; fixture scripts also use it.
 2. Commit all work on `master`/`main`, then tag the release:
 
    ```sh
-   git tag -a v0.5.0 -m "chkntfs 0.5.0"
+   git tag -a v0.6.0 -m "chkntfs 0.6.0"
    git push origin master
-   git push origin v0.5.0
+   git push origin v0.6.0
    ```
 
 3. Confirm the release tarball URL works:
 
-   `https://github.com/aperkins81/chkntfs/archive/refs/tags/v0.5.0.tar.gz`
+   `https://github.com/aperkins81/chkntfs/archive/refs/tags/v0.6.0.tar.gz`
 
 ## Build and test the package locally
 

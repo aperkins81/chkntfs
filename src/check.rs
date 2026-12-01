@@ -1225,85 +1225,98 @@ fn check_view_indexes(vol: &NtfsVolume, rep: &mut CheckReport) -> Result<()> {
                 }
             }
         }
-        let (idx_name, rule) = match name.as_str() {
-            "$ObjId" => ("$O", 19u32),       // per mkntfs: NTOFS_ULONGS
-            "$Quota" => ("$Q", 16u32),       // owner_id keys, NTOFS_ULONG
-            "$Reparse" => ("$R", 19u32),     // tag+file_id keys, NTOFS_ULONGS
+        let indexes: &[(&str, u32)] = match name.as_str() {
+            "$ObjId" => &[("$O", 19u32)],
+            "$Quota" => &[("$Q", 16u32), ("$O", 16u32)], // owner_id + SID index
+            "$Reparse" => &[("$R", 19u32)],
             _ => continue,
         };
-        let mut findings = Vec::new();
-        let entries =
-            crate::viewindex::walk_named_index(vol, &records, idx_name, rule, &mut findings)?;
-        for f in findings {
+        for &(idx_name, rule) in indexes {
+            let mut findings = Vec::new();
+            let entries =
+                crate::viewindex::walk_named_index(vol, &records, idx_name, rule, &mut findings)?;
+            for f in findings {
+                rep.push(
+                    Severity::Error,
+                    "viewindex.structure",
+                    format!("{name} {idx_name}: {f}"),
+                );
+            }
+            if entries.is_empty() {
+                rep.push(
+                    Severity::Info,
+                    "viewindex.empty",
+                    format!("{name} {idx_name} index is empty"),
+                );
+                continue;
+            }
             rep.push(
-                Severity::Error,
-                "viewindex.structure",
-                format!("{name} {idx_name}: {f}"),
+                Severity::Ok,
+                "viewindex.valid",
+                format!("{name} {idx_name} index: {} entries, ordering valid", entries.len()),
             );
-        }
-        if entries.is_empty() {
-            rep.push(
-                Severity::Info,
-                "viewindex.empty",
-                format!("{name} {idx_name} index is empty"),
-            );
-            continue;
-        }
-        rep.push(
-            Severity::Ok,
-            "viewindex.valid",
-            format!("{name} {idx_name} index: {} entries, ordering valid", entries.len()),
-        );
-        // Cross-checks.
-        let mut bad = 0usize;
-        for e in &entries {
-            match (name.as_str(), idx_name) {
-                ("$ObjId", "$O") => {
-                    // entry data begins with the owning file's MFT reference
-                    if e.data_length >= 8 {
-                        let target = u64::from_le_bytes(
-                            e.key.get(..8).map(|s| s.try_into().unwrap()).unwrap_or([0; 8]),
-                        );
-                        // data_offset is relative to the entry start; we did
-                        // not retain the raw entry bytes, so validate via key
-                        // presence in object_ids instead.
-                        if let Some(oid) = object_ids.get(&(target & 0x0000_FFFF_FFFF_FFFF)) {
-                            if oid != &e.key[..oid.len().min(e.key.len())] {
+            // Cross-checks.
+            let mut bad = 0usize;
+            for e in &entries {
+                match (name.as_str(), idx_name) {
+                    ("$ObjId", "$O") => {
+                        // Prefer GUID key match against collected object ids.
+                        for (recn, oid) in &object_ids {
+                            if e.key.len() >= oid.len() && &e.key[..oid.len()] == oid.as_slice() {
+                                let _ = recn;
+                                break;
+                            }
+                        }
+                        // Dangling: GUID not owned by any in-use record.
+                        if !object_ids.values().any(|oid| {
+                            e.key.len() >= oid.len() && &e.key[..oid.len()] == oid.as_slice()
+                        }) {
+                            rep.push(
+                                Severity::Warn,
+                                "objid.dangling",
+                                format!("$ObjId $O entry GUID not present on any in-use record"),
+                            );
+                            bad += 1;
+                        }
+                    }
+                    ("$Reparse", "$R") => {
+                        // key: tag u32 + file MFT ref (u64) -> compare tag
+                        if e.key.len() >= 12 {
+                            let tag = u32::from_le_bytes(e.key[..4].try_into().unwrap());
+                            let target = u64::from_le_bytes(e.key[4..12].try_into().unwrap())
+                                & 0x0000_FFFF_FFFF_FFFF;
+                            if !reparse_tags.contains_key(&target) {
+                                rep.push(
+                                    Severity::Warn,
+                                    "reparse.dangling",
+                                    format!(
+                                        "$Reparse entry for record {target} has no live $REPARSE_POINT"
+                                    ),
+                                );
+                                bad += 1;
+                            } else if reparse_tags.get(&target) != Some(&tag) {
                                 rep.push(
                                     Severity::Error,
-                                    "objid.mismatch",
-                                    format!("$ObjId entry does not match record {}'s $OBJECT_ID", target),
+                                    "reparse.mismatch",
+                                    format!("$Reparse entry tag {tag:#010x} does not match record {target}'s $REPARSE_POINT"),
                                 );
                                 bad += 1;
                             }
                         }
                     }
-                }
-                ("$Reparse", "$R") => {
-                    // key: tag u32 + file MFT ref (u64) -> compare tag
-                    if e.key.len() >= 12 {
-                        let tag = u32::from_le_bytes(e.key[..4].try_into().unwrap());
-                        let target =
-                            u64::from_le_bytes(e.key[4..12].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
-                        if reparse_tags.get(&target) != Some(&tag) {
-                            rep.push(
-                                Severity::Error,
-                                "reparse.mismatch",
-                                format!("$Reparse entry tag {tag:#010x} does not match record {target}'s $REPARSE_POINT"),
-                            );
-                            bad += 1;
-                        }
+                    ("$Quota", _) => {
+                        // Structural walk only — usage accounting is out of scope.
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        if bad == 0 {
-            rep.push(
-                Severity::Ok,
-                "viewindex.crosscheck",
-                format!("{name} {idx_name}: entries cross-checked against records"),
-            );
+            if bad == 0 {
+                rep.push(
+                    Severity::Ok,
+                    "viewindex.crosscheck",
+                    format!("{name} {idx_name}: entries cross-checked against records"),
+                );
+            }
         }
     }
 

@@ -73,6 +73,8 @@ rather than mounting with `force`.
 | index leaf / parent split | when a leaf (or internal node) is full, allocate a new index VCN, split, and cascade the median up through parent INDX blocks into `INDEX_ROOT`; grows `$I30` bitmap when needed |
 | `INDEX_ROOT` → allocation | convert a resident-only directory to a LARGE index (`$INDEX_ALLOCATION` + `$I30` bitmap) so inserts fit |
 | `$ATTRIBUTE_LIST` spill | when the base MFT record has no room, move `$INDEX_ALLOCATION` / `$I30` into an extension record and insert `$ATTRIBUTE_LIST` so INDEX_ROOT growth and conversion can proceed |
+| view-index prune | `--deep`: drop dangling/mismatched `$Reparse`/`$ObjId`/`$Secure` view-index entries; attribute side wins on mismatch |
+| `$UsnJrnl` reset | `--deep`: truncate/reset corrupt `$UsnJrnl:$J` header region (not content replay) |
 | `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
 | link counts | MFT record link count repaired to match `$FILE_NAME` count |
 | `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
@@ -155,9 +157,9 @@ cargo test
 
 ## Out of scope (for now)
 
-- Windows-only semantics: full `$LogFile` transaction replay, EFS decryption,
-  inventing `$SDS` descriptors / quota usage accounting / USN content replay
-  (structural view-index / USN-reset repairs land in v0.6).
+- Full `$LogFile` redo/undo transaction replay (reset ≠ replay).
+- EFS decryption; inventing `$SDS` descriptors; quota usage accounting;
+  USN journal content rewrite (structural reset/prune only).
 - Writing anything to the source volume during recovery.
 
 ## Packaging (AUR)

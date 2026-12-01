@@ -32,16 +32,19 @@ bitmap/runlist, mountability; corruption risk if wrong.
 - **$LogFile**: parse/report `logfile.rs` (`inspect`); `check.rs` `check_logfile`;
   **reset only** `fix.rs` `plan_reset_logfile`. Full transaction replay
   explicitly OUT OF SCOPE (spec-gaps #11).
-- **USN**: report only; no repair.
-- **Quota**: view-index check; repair OOS (spec-gaps #22).
-- **EFS**: recover skips via `RecoverStatus::Encrypted`.
-- `$Secure/$SDS` repair also OOS (#21); indexes checked.
+- **USN (v0.6)**: `plan_usn_reset` truncates corrupt `$UsnJrnl:$J` first region
+  behind `--deep` (not content replay).
+- **Quota (v0.6)**: check walks `$Q` and `$O`; no usage-accounting repair.
+- **View indexes (v0.6)**: `deep_view_indexes` prunes dangling/mismatched
+  `$Reparse`/`$ObjId`/`$Secure` entries (attribute authoritative).
+- **EFS**: recover skips via `RecoverStatus::Encrypted` (still OOS).
+- **$SDS**: orphan index prune only; no descriptor synthesis (#21 PARTIAL).
 
-**(b) Done means**: USN/$Quota structural repair; true $LogFile redo/undo
-replay; EFS key/decrypt pipeline producing plaintext in recover.
+**(b) Done means**: structural USN reset + view-index prune (covered);
+true $LogFile redo/undo replay and EFS decrypt remain future/non-goals.
 
-**(c) Difficulty/risk**: **Very high** (replay, EFS crypto/keys); USN/quota
-repair **medium–high**. Reset≠replay; do not conflate.
+**(c) Difficulty/risk**: **Very high** (replay, EFS crypto/keys); structural
+USN/view prune **medium**. Reset≠replay; do not conflate.
 
 **(d) Deps**: Replay independent of index splits; EFS independent.
 Replay conflicts philosophically with reset-empty strategy.

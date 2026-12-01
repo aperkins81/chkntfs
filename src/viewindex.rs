@@ -60,6 +60,7 @@ pub struct ViewEntry {
     pub key: Vec<u8>,
     #[allow(dead_code)]
     pub data_offset: u16,
+    #[allow(dead_code)] // retained for SDS/data-payload cross-checks
     pub data_length: u16,
     #[allow(dead_code)]
     pub child_vcn: Option<u64>,

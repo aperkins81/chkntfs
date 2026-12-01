@@ -1,4 +1,4 @@
-.TH CHKNTFS 1 "December 2026" "chkntfs 0.5.0" "User Commands"
+.TH CHKNTFS 1 "December 2026" "chkntfs 0.6.0" "User Commands"
 .SH NAME
 chkntfs \- Linux-native NTFS consistency checker, repair, and recovery
 .SH SYNOPSIS
@@ -34,7 +34,8 @@ nothing is written.
 .B \-\-deep
 enables recursive index splits, resident INDEX_ROOT to allocation
 conversion (including $ATTRIBUTE_LIST spill into extension MFT records),
-found.000 adoption, and related structural repairs.
+found.000 adoption, view-index prune ($Reparse/$ObjId/$Secure),
+$UsnJrnl reset when corrupt, and related structural repairs.
 .TP
 .B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-dry\-run]
 Extract files from a damaged volume. Never writes to

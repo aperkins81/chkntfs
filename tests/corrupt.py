@@ -18,6 +18,7 @@ Modes:
   pack-dir-mft - pad a resident-only directory MFT record so INDEX_ALLOCATION
                  + $I30 cannot fit (forces $ATTRIBUTE_LIST spill on convert)
   plant-jpeg   - write a tiny JPEG into a free cluster (for recover --carve)
+  usn-corrupt  - smash $UsnJrnl:$J header so fix --deep plans usn-reset
   reuse-clusters - mark free-record non-resident data LCNs allocated in $Bitmap
 """
 import random
@@ -1008,6 +1009,74 @@ def main():
             f.seek(0)
             f.write(img)
             print(f"planted JPEG at LCN {free_lcn} (byte {off}, {len(payload)} bytes)")
+            return
+
+        elif mode == "usn-corrupt":
+            # Locate $UsnJrnl by name and overwrite the first 64 bytes of $J.
+            def apply_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, usa_ofs + 2 * (i + 1))
+                    struct.pack_into("<H", rec, tail, saved)
+                return rec
+
+            f.seek(0)
+            img = bytearray(f.read())
+            target = None
+            for n in range(16, 512):
+                off = rec0_off + n * rec_size
+                if img[off:off + 4] != b"FILE":
+                    continue
+                rec = apply_usa(bytearray(img[off:off + rec_size]))
+                if not (rec[0x16] & 0x01):
+                    continue
+                aoff = u16(rec, 20)
+                p = aoff
+                named_usn = False
+                j_attr = None
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    name_len = rec[p + 9]
+                    name_ofs = u16(rec, p + 10)
+                    name = rec[p + name_ofs:p + name_ofs + name_len * 2]
+                    if t == 0x30 and name_len and rec[p + 8] == 0:
+                        coff = u16(rec, p + 20)
+                        clen = struct.unpack_from("<I", rec, p + 16)[0]
+                        # FILE_NAME content: name at +0x42
+                        fn = rec[p + coff:p + coff + clen]
+                        if len(fn) >= 0x42:
+                            nlen = fn[0x40]
+                            nm = fn[0x42:0x42 + nlen * 2]
+                            if nm == "$UsnJrnl".encode("utf-16-le"):
+                                named_usn = True
+                    if t == 0x80 and name == "$J".encode("utf-16-le"):
+                        j_attr = (p, ln)
+                    p += max(ln, 1)
+                if named_usn and j_attr is not None:
+                    jp, jln = j_attr
+                    if rec[jp + 8] == 0:
+                        coff = u16(rec, jp + 20)
+                        # resident $J — rare
+                        disk = off + jp + coff
+                    else:
+                        rofs = u16(rec, jp + 32)
+                        runs = decode_runlist(rec[jp + rofs:jp + jln])
+                        if not runs or runs[0][0] is None:
+                            continue
+                        disk = runs[0][0] * cluster
+                    img[disk:disk + 64] = b"\xA5" * 64
+                    target = (n, disk)
+                    break
+            if target is None:
+                raise SystemExit("no $UsnJrnl:$J found to corrupt")
+            f.seek(0)
+            f.write(img)
+            print(f"corrupted $UsnJrnl:$J header at record {target[0]} byte {target[1]}")
             return
 
         raise SystemExit(f"unknown mode {mode}")
