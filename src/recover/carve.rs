@@ -1508,6 +1508,7 @@ mod tests {
             fragmented,
             fragmented_budget: budget,
             dry_run: false,
+            adaptive: Default::default(),
         }
     }
 
@@ -1614,7 +1615,7 @@ mod tests {
         let (p0, rest) = jpeg.split_at(cluster);
         let (p1, p2) = rest.split_at(cluster);
         {
-            let mut data = vol.reader.data.borrow_mut();
+            let mut data = vol.reader.data.lock().unwrap();
             for (lcn, part) in [(a, p0), (b, p1), (c, p2)] {
                 let off = lcn as usize * cluster;
                 data[off..off + part.len()].copy_from_slice(part);

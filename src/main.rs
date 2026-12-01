@@ -81,6 +81,15 @@ enum Cmd {
         /// On I/O errors, retry sector-by-sector and zero-fill bad sectors
         #[arg(long)]
         rescue: bool,
+        /// With --rescue: per-read timeout in ms, 0 disables (default 5000)
+        #[arg(long, requires = "rescue")]
+        io_timeout_ms: Option<u64>,
+        /// With --rescue: consecutive bad sectors before skipping ahead, 0 disables (default 4)
+        #[arg(long, requires = "rescue")]
+        skip_after: Option<u32>,
+        /// With --rescue: bytes to skip once --skip-after trips (default 65536)
+        #[arg(long, requires = "rescue")]
+        skip_bytes: Option<u64>,
         /// Record SHA-256 of each recovered file in the manifest
         #[arg(long)]
         hash: bool,
@@ -153,6 +162,9 @@ fn main() -> Result<()> {
             device,
             output,
             rescue,
+            io_timeout_ms,
+            skip_after,
+            skip_bytes,
             hash,
             include,
             max_size,
@@ -168,6 +180,7 @@ fn main() -> Result<()> {
             &device,
             output,
             rescue,
+            recover::AdaptiveOptions::with_overrides(io_timeout_ms, skip_after, skip_bytes),
             hash,
             include,
             max_size,
@@ -196,6 +209,7 @@ fn cmd_recover(
     path: &std::path::Path,
     output: PathBuf,
     rescue: bool,
+    adaptive: recover::AdaptiveOptions,
     hash: bool,
     include: Option<String>,
     max_size: Option<u64>,
@@ -223,6 +237,7 @@ fn cmd_recover(
         deleted_hints,
         mft_carve,
         dry_run,
+        adaptive,
     };
     let mut extras = Vec::new();
     if rescue {

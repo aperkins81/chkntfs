@@ -20,7 +20,7 @@ use super::discovery::DiscoveredLayout;
 use super::manifest::{
     ManifestEntry, ManifestWriter, RecoverStatus, UnreadableRangeSer,
 };
-use super::reader::{RescueReader, SectorReader, UnreadableRange};
+use super::reader::{AdaptiveOptions, AdaptiveReader, SectorReader, UnreadableRange};
 
 /// Volume view used only for recovery — always read-only via `SectorReader`.
 pub struct RecoverVolume<R: SectorReader> {
@@ -199,7 +199,7 @@ impl<R: SectorReader> RecoverVolume<R> {
                             Ok(()) => {}
                             Err(e) => {
                                 if self.rescue {
-                                    // Should not happen if reader is RescueReader;
+                                    // Should not happen if reader is AdaptiveReader;
                                     // treat as zero-fill + partial.
                                     out[dst..dst + n].fill(0);
                                     unreadable.push(UnreadableRange {
@@ -356,6 +356,8 @@ pub struct RecoverOptions {
     /// (R5): no usable `$MFT` needed; manifest status `mft-carved`.
     pub mft_carve: bool,
     pub dry_run: bool,
+    /// Adaptive rescue tunables; used only when `rescue` is true.
+    pub adaptive: AdaptiveOptions,
 }
 
 /// Volume `$Bitmap` (MFT record 6) used to decide if deleted-file clusters are free.
@@ -448,7 +450,7 @@ pub fn run_recover_disk_with(
         if opts.rescue {
             // Sector size is unknown until records validate; rescue at the
             // universal 512-byte granularity (never larger than the truth).
-            let rescue = RescueReader::new(disk, 512);
+            let rescue = AdaptiveReader::new(disk, 512, opts.adaptive.clone());
             return super::mftcarve::carve_mft_with(rescue, opts, sink);
         }
         return super::mftcarve::carve_mft_with(disk, opts, sink);
@@ -469,7 +471,8 @@ pub fn run_recover_disk_with(
                 let bpc = vol.bytes_per_cluster;
                 let mrs = vol.mft_record_size;
                 let disk = crate::disk::Disk::open_ro(path)?;
-                let rescue = RescueReader::new(disk, u64::from(sector));
+                let rescue =
+                    AdaptiveReader::new(disk, u64::from(sector), opts.adaptive.clone());
                 let mut rvol = RecoverVolume {
                     reader: rescue,
                     bytes_per_sector: bps,
@@ -502,7 +505,11 @@ pub fn run_recover_disk_with(
                 layout.mft_byte_offset, layout.bytes_per_cluster, layout.mft_record_size
             );
             if opts.rescue {
-                let rescue = RescueReader::new(disk, u64::from(layout.bytes_per_sector));
+                let rescue = AdaptiveReader::new(
+                    disk,
+                    u64::from(layout.bytes_per_sector),
+                    opts.adaptive.clone(),
+                );
                 let vol = RecoverVolume::from_discovered(rescue, layout).with_rescue(true);
                 extract_all(&vol, opts, sink)
             } else {
@@ -1408,6 +1415,7 @@ mod tests {
             deleted_hints: false,
             mft_carve: false,
             dry_run: false,
+            adaptive: Default::default(),
         };
         let stats = extract_all(&rvol, &opts, &NullSink).unwrap();
         assert!(
