@@ -259,7 +259,10 @@ pub fn i30_of<'a>(records: &'a [MftRecord]) -> Result<Option<(Attribute<'a>, Opt
                 .into_iter()
                 .find(|a| a.name == "$I30");
         }
-        if root.is_some() {
+        // $INDEX_ROOT and $INDEX_ALLOCATION may live in different records
+        // (the allocation spills into an extension record); only stop once
+        // both are found or every record was visited.
+        if root.is_some() && alloc.is_some() {
             break;
         }
     }
