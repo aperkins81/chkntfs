@@ -1,4 +1,4 @@
-.TH CHKNTFS 1 "December 2026" "chkntfs 0.1.1" "User Commands"
+.TH CHKNTFS 1 "December 2026" "chkntfs 0.3.0" "User Commands"
 .SH NAME
 chkntfs \- Linux-native NTFS consistency checker, repair, and recovery
 .SH SYNOPSIS
@@ -31,10 +31,23 @@ Run consistency checks (read-only). Exits non-zero when errors are found.
 Plan (and optionally apply) repairs. Without
 .B \-\-yes
 nothing is written.
+.B \-\-deep
+enables recursive index splits, resident INDEX_ROOT to allocation
+conversion, found.000 adoption, and related structural repairs.
 .TP
-.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-dry\-run]
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-dry\-run]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
+.B \-\-deleted
+also extracts free (deleted) MFT records under
+.B deleted/
+when their clusters are still free in
+.BR $Bitmap .
+.B \-\-deleted\-partial
+implies
+.B \-\-deleted
+and extracts even when clusters were reused (manifest status
+.BR partial ).
 .SH SEE ALSO
 .BR ntfs-3g (8),
 .BR ntfsfix (8),

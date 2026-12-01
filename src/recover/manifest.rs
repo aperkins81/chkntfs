@@ -16,6 +16,8 @@ pub enum RecoverStatus {
     Failed,
     Skipped,
     Encrypted,
+    /// Successfully extracted from a free (deleted) MFT record.
+    Deleted,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +59,7 @@ pub struct RecoverStats {
     pub failed: u64,
     pub skipped: u64,
     pub encrypted: u64,
+    pub deleted: u64,
     pub bytes_written: u64,
     pub unreadable_sectors: u64,
 }
@@ -75,6 +78,10 @@ impl RecoverStats {
             RecoverStatus::Failed => self.failed += 1,
             RecoverStatus::Skipped => self.skipped += 1,
             RecoverStatus::Encrypted => self.encrypted += 1,
+            RecoverStatus::Deleted => {
+                self.deleted += 1;
+                self.bytes_written += entry.size;
+            }
         }
         for r in &entry.unreadable {
             self.unreadable_sectors += r.len.div_ceil(sector_size.max(1));
@@ -118,8 +125,13 @@ impl ManifestWriter {
 pub fn print_summary(stats: &RecoverStats, manifest_path: &Path) {
     println!("---");
     println!(
-        "recovered: {} ok, {} partial, {} failed, {} skipped, {} encrypted",
-        stats.extracted, stats.partial, stats.failed, stats.skipped, stats.encrypted
+        "recovered: {} ok, {} deleted, {} partial, {} failed, {} skipped, {} encrypted",
+        stats.extracted,
+        stats.deleted,
+        stats.partial,
+        stats.failed,
+        stats.skipped,
+        stats.encrypted
     );
     println!(
         "bytes written: {} | unreadable sectors: {}",
@@ -150,5 +162,25 @@ mod tests {
         let s = serde_json::to_string(&e).unwrap();
         assert!(s.contains("\"partial\""));
         assert!(s.contains("unreadable"));
+    }
+
+    #[test]
+    fn deleted_status_serializes() {
+        let e = ManifestEntry {
+            path: "deleted/docs/gone.txt".into(),
+            mft_record: 99,
+            size: 12,
+            status: RecoverStatus::Deleted,
+            stream: None,
+            sha256: None,
+            unreadable: vec![],
+            reason: None,
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains("\"deleted\""));
+        let mut stats = RecoverStats::default();
+        stats.note(&e, 512);
+        assert_eq!(stats.deleted, 1);
+        assert_eq!(stats.bytes_written, 12);
     }
 }

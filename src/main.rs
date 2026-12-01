@@ -85,6 +85,12 @@ enum Cmd {
         /// Skip files larger than N bytes
         #[arg(long)]
         max_size: Option<u64>,
+        /// Also attempt recovery of deleted (free) MFT records under deleted/
+        #[arg(long)]
+        deleted: bool,
+        /// With --deleted: extract even when clusters were reused (status partial)
+        #[arg(long)]
+        deleted_partial: bool,
         /// Build the file list and write the manifest without extracting contents
         #[arg(long)]
         dry_run: bool,
@@ -110,8 +116,20 @@ fn main() -> Result<()> {
             hash,
             include,
             max_size,
+            deleted,
+            deleted_partial,
             dry_run,
-        } => cmd_recover(&device, output, rescue, hash, include, max_size, dry_run),
+        } => cmd_recover(
+            &device,
+            output,
+            rescue,
+            hash,
+            include,
+            max_size,
+            deleted,
+            deleted_partial,
+            dry_run,
+        ),
     }
 }
 
@@ -122,21 +140,42 @@ fn cmd_recover(
     hash: bool,
     include: Option<String>,
     max_size: Option<u64>,
+    deleted: bool,
+    deleted_partial: bool,
     dry_run: bool,
 ) -> Result<()> {
+    let deleted = deleted || deleted_partial;
     let opts = recover::RecoverOptions {
         output,
         rescue,
         hash,
         include,
         max_size,
+        deleted,
+        deleted_partial,
         dry_run,
+    };
+    let mut extras = Vec::new();
+    if rescue {
+        extras.push("rescue");
+    }
+    if deleted {
+        extras.push(if deleted_partial {
+            "deleted+partial"
+        } else {
+            "deleted"
+        });
+    }
+    let suffix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", extras.join(", "))
     };
     println!(
         "recovering from {} → {}{}",
         path.display(),
         opts.output.display(),
-        if rescue { " (rescue mode)" } else { "" }
+        suffix
     );
     recover::run_recover_disk(path, &opts)?;
     Ok(())

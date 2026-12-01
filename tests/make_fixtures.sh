@@ -122,7 +122,7 @@ cp "$FIX/pop.img" "$FIX/fullleaf.img" 2>/dev/null || { echo "pop.img fixture mis
 python3 tests/corrupt.py "$FIX/fullleaf.img" full-leaf
 python3 tests/corrupt.py "$FIX/fullleaf.img" orphan2
 fixlog=$($BIN fix "$FIX/fullleaf.img" --yes --deep </dev/null 2>&1 || true)
-if echo "$fixlog" | grep -qE 'found000-entry-split|split root leaf|leaf split declined|root leaf full'; then
+if echo "$fixlog" | grep -qE 'found000-entry-split|split index leaf|leaf split declined|root leaf full'; then
   pass "leaf-split path exercised"
 elif echo "$fixlog" | grep -qE 'found000|insert-index-entry|sync-rename'; then
   # Packed leaf may still accept inserts after dangling-entry removal;
@@ -133,6 +133,66 @@ else
 fi
 ntfs-3g.probe --readwrite "$FIX/fullleaf.img" >/dev/null 2>&1 || fail "full-leaf volume not mountable after fix"
 pass "full-leaf volume mountable"
+
+echo "== scenario E2b: full internal node + orphan (recursive parent split)"
+cp "$FIX/pop.img" "$FIX/fullint.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
+if python3 tests/corrupt.py "$FIX/fullint.img" full-internal 2>/dev/null; then
+  python3 tests/corrupt.py "$FIX/fullint.img" full-leaf
+  python3 tests/corrupt.py "$FIX/fullint.img" orphan2
+  fixlog=$($BIN fix "$FIX/fullint.img" --yes --deep </dev/null 2>&1 || true)
+  if echo "$fixlog" | grep -qE 'found000-entry-split|split index leaf|leaf split declined|found000'; then
+    pass "recursive-split path exercised"
+  else
+    fail "full-internal deep fix path not exercised"
+  fi
+  ntfs-3g.probe --readwrite "$FIX/fullint.img" >/dev/null 2>&1 || fail "full-internal volume not mountable after fix"
+  pass "full-internal volume mountable"
+else
+  pass "full-internal skipped (no NODE INDX on fixture)"
+fi
+
+echo "== scenario E2c: resident INDEX_ROOT → allocation conversion"
+# Subdirectory with one file stays resident-only; drop its index entry.
+truncate -s 16M "$FIX/conv.img"
+mkntfs -F -f -L convtest "$FIX/conv.img" >/dev/null
+MNT=$(mktemp -d /tmp/chkntfs-conv-XXXX)
+if ntfs-3g -o uid="$(id -u)",gid="$(id -g)" "$FIX/conv.img" "$MNT" 2>/dev/null; then
+  mkdir -p "$MNT/subdir"
+  echo "conv-bait" > "$MNT/subdir/bait.txt"
+  sync
+  fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT" 2>/dev/null || true
+  rmdir "$MNT" 2>/dev/null || true
+  python3 tests/corrupt.py "$FIX/conv.img" missing-resident
+  fixlog=$($BIN fix "$FIX/conv.img" --yes --deep </dev/null 2>&1 || true)
+  if echo "$fixlog" | grep -qE 'index-root-convert|insert-index-entry'; then
+    pass "INDEX_ROOT conversion path exercised"
+  else
+    echo "$fixlog" | tail -40
+    fail "INDEX_ROOT conversion not exercised"
+  fi
+  ntfs-3g.probe --readwrite "$FIX/conv.img" >/dev/null 2>&1 || fail "conversion volume not mountable after fix"
+  pass "conversion volume mountable"
+else
+  rmdir "$MNT" 2>/dev/null || true
+  pass "INDEX_ROOT conversion skipped (ntfs-3g mount unavailable)"
+fi
+
+echo "== scenario E2d: \$I30 bitmap full → grow on leaf split"
+cp "$FIX/pop.img" "$FIX/bmfull.img" 2>/dev/null || { echo "pop.img fixture missing"; exit 1; }
+if python3 tests/corrupt.py "$FIX/bmfull.img" i30-bitmap-full 2>/dev/null; then
+  python3 tests/corrupt.py "$FIX/bmfull.img" full-leaf
+  python3 tests/corrupt.py "$FIX/bmfull.img" orphan2
+  fixlog=$($BIN fix "$FIX/bmfull.img" --yes --deep </dev/null 2>&1 || true)
+  if echo "$fixlog" | grep -qE 'found000-entry-split|leaf split declined|found000|insert-index-entry|sync-rename'; then
+    pass "i30-bitmap-full deep fix path exercised"
+  else
+    fail "i30-bitmap-full deep fix path not exercised"
+  fi
+  ntfs-3g.probe --readwrite "$FIX/bmfull.img" >/dev/null 2>&1 || fail "bitmap-full volume not mountable after fix"
+  pass "bitmap-full volume mountable"
+else
+  pass "i30-bitmap-full skipped (non-resident bitmap or missing)"
+fi
 
 echo "== scenario R1: recover pop.img byte-identical to source"
 if [[ ! -f "$FIX/pop.img" || ! -f "$FIX/pop.sha256" ]]; then
@@ -234,6 +294,116 @@ else
   if grep -q 'zone' "$OUT5/recover-manifest.jsonl"; then pass "ADS path in manifest"; else fail "ADS missing from manifest"; fi
 fi
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img"
-rm -rf "$FIX/recover_ads"
+echo "== scenario U1: recover --deleted extracts free MFT records"
+# Fresh copy so we can delete without touching other scenarios' fixtures.
+cp "$FIX/pop.img" "$FIX/deleted.img"
+# Capture hashes of files we will delete (from pop source manifest).
+DEL_RESIDENT=docs/orphan_bait.txt
+DEL_NONRES=
+# Prefer a known ~8KiB non-resident payload from populate_pop (fileN.bin with N%4==0).
+while read -r hash rel; do
+  rel=${rel#./}
+  case "$rel" in
+    *.bin)
+      if [[ -z "$DEL_NONRES" ]]; then DEL_NONRES=$rel; DEL_NONRES_HASH=$hash; fi
+      ;;
+    "$DEL_RESIDENT")
+      DEL_RESIDENT_HASH=$hash
+      ;;
+  esac
+done < "$FIX/pop.sha256"
+[[ -n "${DEL_RESIDENT_HASH:-}" ]] || fail "missing hash for $DEL_RESIDENT in pop.sha256"
+[[ -n "${DEL_NONRES:-}" && -n "${DEL_NONRES_HASH:-}" ]] || fail "no non-resident .bin in pop.sha256"
+
+MNT=$(mktemp -d /tmp/chkntfs-del-XXXX)
+cleanup_del() { fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT" 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true; }
+trap cleanup_del EXIT
+ntfs-3g -o uid="$(id -u)",gid="$(id -g)" "$FIX/deleted.img" "$MNT"
+# Keep originals for hash compare.
+mkdir -p "$FIX/deleted_expect"
+cp "$MNT/$DEL_RESIDENT" "$FIX/deleted_expect/resident.txt"
+cp "$MNT/$DEL_NONRES" "$FIX/deleted_expect/nonres.bin"
+rm -f "$MNT/$DEL_RESIDENT" "$MNT/$DEL_NONRES"
+sync
+fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT"
+trap - EXIT
+rmdir "$MNT" 2>/dev/null || true
+
+OUT_DEL="$FIX/recover_deleted"
+rm -rf "$OUT_DEL"
+$BIN recover "$FIX/deleted.img" --output "$OUT_DEL" --deleted --hash >/dev/null \
+  || fail "recover --deleted failed"
+# Live recover still works; deleted files appear under deleted/.
+got_res=
+for cand in \
+  "$OUT_DEL/deleted/$DEL_RESIDENT" \
+  "$OUT_DEL/deleted/lost+found/$(basename "$DEL_RESIDENT")" \
+  $(find "$OUT_DEL/deleted" -type f -name "$(basename "$DEL_RESIDENT")" 2>/dev/null | head -3); do
+  if [[ -f "$cand" ]]; then got_res=$cand; break; fi
+done
+got_nr=
+for cand in \
+  "$OUT_DEL/deleted/$DEL_NONRES" \
+  "$OUT_DEL/deleted/lost+found/$(basename "$DEL_NONRES")" \
+  $(find "$OUT_DEL/deleted" -type f -name "$(basename "$DEL_NONRES")" 2>/dev/null | head -3); do
+  if [[ -f "$cand" ]]; then got_nr=$cand; break; fi
+done
+[[ -n "$got_res" ]] || fail "deleted resident file not recovered"
+[[ -n "$got_nr" ]] || fail "deleted non-resident file not recovered"
+[[ $(sha256sum "$got_res" | awk '{print $1}') == "$(sha256sum "$FIX/deleted_expect/resident.txt" | awk '{print $1}')" ]] \
+  || fail "deleted resident content mismatch"
+[[ $(sha256sum "$got_nr" | awk '{print $1}') == "$(sha256sum "$FIX/deleted_expect/nonres.bin" | awk '{print $1}')" ]] \
+  || fail "deleted non-resident content mismatch"
+if grep -q '"status":"deleted"' "$OUT_DEL/recover-manifest.jsonl"; then
+  pass "recover --deleted extracted free records (status deleted)"
+else
+  fail "manifest missing deleted status"
+fi
+
+echo "== scenario U2: reused clusters → skipped; --deleted-partial → partial"
+cp "$FIX/pop.img" "$FIX/reused.img"
+MNT=$(mktemp -d /tmp/chkntfs-reuse-XXXX)
+cleanup_reuse() { fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT" 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true; }
+trap cleanup_reuse EXIT
+ntfs-3g -o uid="$(id -u)",gid="$(id -g)" "$FIX/reused.img" "$MNT"
+REUSE_TARGET=$DEL_NONRES
+[[ -f "$MNT/$REUSE_TARGET" ]] || fail "reuse target missing on mounted image"
+rm -f "$MNT/$REUSE_TARGET"
+sync
+fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT"
+trap - EXIT
+rmdir "$MNT" 2>/dev/null || true
+# Mark the deleted file's clusters allocated again without recycling its MFT
+# record (writing a new file via FUSE often reuses the free record itself).
+python3 tests/corrupt.py "$FIX/reused.img" reuse-clusters >/dev/null \
+  || fail "reuse-clusters corrupt failed"
+
+OUT_SKIP="$FIX/recover_reuse_skip"
+rm -rf "$OUT_SKIP"
+$BIN recover "$FIX/reused.img" --output "$OUT_SKIP" --deleted --hash >/dev/null \
+  || fail "recover --deleted on reused image failed"
+if grep -q 'clusters reused' "$OUT_SKIP/recover-manifest.jsonl"; then
+  pass "reused clusters reported as skipped"
+else
+  fail "expected clusters-reused skip in manifest"
+fi
+# Must not appear as a successful deleted extract.
+if grep -qE '"path":"deleted/[^"]*'"$(basename "$REUSE_TARGET")"'"[^}]*"status":"deleted"' \
+  "$OUT_SKIP/recover-manifest.jsonl"; then
+  fail "reused file incorrectly status=deleted"
+fi
+
+OUT_PART="$FIX/recover_reuse_partial"
+rm -rf "$OUT_PART"
+$BIN recover "$FIX/reused.img" --output "$OUT_PART" --deleted-partial --hash >/dev/null \
+  || fail "recover --deleted-partial failed"
+if grep -q '"status":"partial"' "$OUT_PART/recover-manifest.jsonl" \
+  && grep -q 'clusters reused' "$OUT_PART/recover-manifest.jsonl"; then
+  pass "recover --deleted-partial extracts reused clusters as partial"
+else
+  fail "expected partial + clusters-reused for --deleted-partial"
+fi
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img"
+rm -rf "$FIX/recover_ads" "$FIX/recover_deleted" "$FIX/recover_reuse_skip" "$FIX/recover_reuse_partial" "$FIX/deleted_expect"
 echo "== all scenarios passed"

@@ -13,7 +13,7 @@ use crate::error::{NtfsError, Result};
 use crate::filename::{FileNameAttr, NAME_DOS};
 use crate::mft::MftRecord;
 use crate::runlist::{self, Run};
-use crate::volume::MFT_ROOT;
+use crate::volume::{MFT_BITMAP, MFT_ROOT};
 
 use super::discovery::DiscoveredLayout;
 use super::manifest::{
@@ -319,7 +319,85 @@ pub struct RecoverOptions {
     pub hash: bool,
     pub include: Option<String>,
     pub max_size: Option<u64>,
+    /// Attempt recovery of free (deleted) MFT records under `deleted/`.
+    pub deleted: bool,
+    /// With `deleted`: extract even when `$Bitmap` shows reused clusters.
+    pub deleted_partial: bool,
     pub dry_run: bool,
+}
+
+/// Volume `$Bitmap` (MFT record 6) used to decide if deleted-file clusters are free.
+struct VolumeBitmap {
+    bits: Vec<u8>,
+}
+
+impl VolumeBitmap {
+    fn load<R: SectorReader>(vol: &RecoverVolume<R>) -> Result<Self> {
+        let rec = vol.read_record(MFT_BITMAP)?;
+        let attr = rec
+            .find_attr(types::DATA)?
+            .ok_or(NtfsError::AttrNotFound {
+                attr: types::DATA,
+                wanted: "$Bitmap $DATA",
+                record: MFT_BITMAP,
+            })?;
+        let (bits, _) = read_attr_bytes(vol, &attr)?;
+        Ok(Self { bits })
+    }
+
+    fn is_allocated(&self, lcn: u64) -> bool {
+        let byte = (lcn / 8) as usize;
+        let bit = (lcn % 8) as u8;
+        byte < self.bits.len() && self.bits[byte] & (1 << bit) != 0
+    }
+
+    /// True if any non-sparse cluster in `runlist` is still marked allocated.
+    fn any_cluster_reused(&self, runlist: &[Run]) -> bool {
+        for run in runlist {
+            let Some(base) = run.lcn else {
+                continue; // sparse — no physical clusters
+            };
+            for i in 0..run.length {
+                if self.is_allocated(base + i) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn owned_clusters_reused(bitmap: &VolumeBitmap, owned: &OwnedAttr) -> bool {
+    match &owned.data {
+        OwnedAttrData::Resident(_) => false,
+        OwnedAttrData::NonResident { runlist, .. } => bitmap.any_cluster_reused(runlist),
+    }
+}
+
+/// Adjust a successful extract entry for deleted-file recovery.
+fn finalize_deleted_entry(mut entry: ManifestEntry, reused: bool) -> ManifestEntry {
+    match entry.status {
+        RecoverStatus::Ok => {
+            if reused {
+                entry.status = RecoverStatus::Partial;
+                entry.reason = Some(
+                    "clusters reused (extracted with --deleted-partial)".into(),
+                );
+            } else {
+                entry.status = RecoverStatus::Deleted;
+            }
+        }
+        RecoverStatus::Partial => {
+            if reused {
+                entry.reason = Some(
+                    "clusters reused and/or unreadable sectors (extracted with --deleted-partial)"
+                        .into(),
+                );
+            }
+        }
+        _ => {}
+    }
+    entry
 }
 
 pub fn run_recover_disk(path: &Path, opts: &RecoverOptions) -> anyhow::Result<super::manifest::RecoverStats> {
@@ -380,6 +458,10 @@ fn extract_all<R: SectorReader>(
     if !opts.dry_run {
         fs::create_dir_all(&opts.output)?;
         fs::create_dir_all(opts.output.join("lost+found"))?;
+        if opts.deleted {
+            fs::create_dir_all(opts.output.join("deleted"))?;
+            fs::create_dir_all(opts.output.join("deleted/lost+found"))?;
+        }
     } else {
         fs::create_dir_all(&opts.output)?;
     }
@@ -387,7 +469,23 @@ fn extract_all<R: SectorReader>(
     let mut manifest = ManifestWriter::create(&opts.output, u64::from(vol.bytes_per_sector))?;
     let count = vol.mft_record_count();
 
+    let bitmap = if opts.deleted {
+        match VolumeBitmap::load(vol) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!(
+                    "warning: could not load $Bitmap for deleted-file cluster checks: {e}; \
+                     treating non-resident deleted streams as reused"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Pass 1: collect names for path reconstruction.
+    // With --deleted, also index free records so deleted parent dirs still resolve.
     let mut names: HashMap<u64, NameInfo> = HashMap::new();
     let mut is_dir: HashSet<u64> = HashSet::new();
     for n in 0..count {
@@ -395,7 +493,10 @@ fn extract_all<R: SectorReader>(
             Ok(r) => r,
             Err(_) => continue,
         };
-        if !rec.is_in_use() || rec.is_baad {
+        if rec.is_baad {
+            continue;
+        }
+        if !rec.is_in_use() && !opts.deleted {
             continue;
         }
         if rec.base_record_number() != 0 && rec.base_record_number() != n {
@@ -409,17 +510,20 @@ fn extract_all<R: SectorReader>(
         }
     }
 
-    // Pass 2: extract files.
+    // Pass 2: extract live files (and deleted when requested).
     for n in 0..count {
         let rec = match vol.read_record(n) {
             Ok(r) => r,
             Err(e) => {
-                // Unreadable MFT record — note only if it looked in-use from bitmap? skip.
                 let _ = e;
                 continue;
             }
         };
-        if !rec.is_in_use() || rec.is_baad {
+        if rec.is_baad {
+            continue;
+        }
+        let is_deleted = !rec.is_in_use();
+        if is_deleted && !opts.deleted {
             continue;
         }
         if rec.base_record_number() != 0 && rec.base_record_number() != n {
@@ -438,9 +542,17 @@ fn extract_all<R: SectorReader>(
             }
         }
 
-        let rel_path = reconstruct_path(n, &names, &is_dir);
+        let base_path = reconstruct_path(n, &names, &is_dir);
+        let rel_path = if is_deleted {
+            format!("deleted/{base_path}")
+        } else {
+            base_path
+        };
         if let Some(pat) = &opts.include {
-            if !glob_match(pat, &rel_path) {
+            if !glob_match(pat, &rel_path)
+                && !(is_deleted
+                    && glob_match(pat, rel_path.strip_prefix("deleted/").unwrap_or(&rel_path)))
+            {
                 continue;
             }
         }
@@ -474,9 +586,40 @@ fn extract_all<R: SectorReader>(
                     continue;
                 }
             }
-            vol.reader.clear_unreadable();
-            let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts)?;
-            manifest.write_entry(&entry)?;
+
+            if is_deleted {
+                let reused = match &bitmap {
+                    Some(bm) => owned_clusters_reused(bm, &owned),
+                    // No bitmap → non-resident streams treated as reused (safe default).
+                    None => matches!(owned.data, OwnedAttrData::NonResident { .. }),
+                };
+                if reused && !opts.deleted_partial {
+                    let size = match &owned.data {
+                        OwnedAttrData::Resident(d) => d.len() as u64,
+                        OwnedAttrData::NonResident { size, .. } => *size,
+                    };
+                    let entry = ManifestEntry {
+                        path: out_path,
+                        mft_record: n,
+                        size,
+                        status: RecoverStatus::Skipped,
+                        stream: stream_name,
+                        sha256: None,
+                        unreadable: vec![],
+                        reason: Some("clusters reused".into()),
+                    };
+                    manifest.write_entry(&entry)?;
+                    continue;
+                }
+                vol.reader.clear_unreadable();
+                let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts)?;
+                let entry = finalize_deleted_entry(entry, reused);
+                manifest.write_entry(&entry)?;
+            } else {
+                vol.reader.clear_unreadable();
+                let entry = extract_owned(vol, n, &out_path, stream_name, owned, opts)?;
+                manifest.write_entry(&entry)?;
+            }
         }
     }
 
@@ -1002,6 +1145,66 @@ mod tests {
         assert_eq!(sanitize_stream_name("a:b/c"), "a_b_c");
     }
 
+    #[test]
+    fn bitmap_detects_free_and_reused() {
+        // Cluster 0 free, 1 allocated, 8 allocated.
+        let bm = VolumeBitmap {
+            bits: vec![0b0000_0010, 0b0000_0001],
+        };
+        assert!(!bm.is_allocated(0));
+        assert!(bm.is_allocated(1));
+        assert!(!bm.is_allocated(2));
+        assert!(bm.is_allocated(8));
+
+        let free_run = [Run {
+            vcn: 0,
+            lcn: Some(0),
+            length: 1,
+        }];
+        let reused_run = [Run {
+            vcn: 0,
+            lcn: Some(1),
+            length: 1,
+        }];
+        let sparse_run = [Run {
+            vcn: 0,
+            lcn: None,
+            length: 4,
+        }];
+        assert!(!bm.any_cluster_reused(&free_run));
+        assert!(bm.any_cluster_reused(&reused_run));
+        assert!(!bm.any_cluster_reused(&sparse_run));
+    }
+
+    #[test]
+    fn reconstruct_deleted_falls_back_to_lost_found() {
+        let names = HashMap::new();
+        let is_dir = HashSet::new();
+        assert_eq!(
+            reconstruct_path(42, &names, &is_dir),
+            "lost+found/record_42"
+        );
+    }
+
+    #[test]
+    fn finalize_deleted_status() {
+        let ok = ManifestEntry {
+            path: "deleted/a.txt".into(),
+            mft_record: 1,
+            size: 3,
+            status: RecoverStatus::Ok,
+            stream: None,
+            sha256: None,
+            unreadable: vec![],
+            reason: None,
+        };
+        let d = finalize_deleted_entry(ok.clone(), false);
+        assert_eq!(d.status, RecoverStatus::Deleted);
+        let p = finalize_deleted_entry(ok, true);
+        assert_eq!(p.status, RecoverStatus::Partial);
+        assert!(p.reason.unwrap().contains("reused"));
+    }
+
     fn find_unnamed_data_test<R: SectorReader>(
         vol: &RecoverVolume<R>,
         base: &MftRecord,
@@ -1071,6 +1274,8 @@ mod tests {
             hash: false,
             include: None,
             max_size: None,
+            deleted: false,
+            deleted_partial: false,
             dry_run: false,
         };
         let stats = extract_all(&rvol, &opts).unwrap();

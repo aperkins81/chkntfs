@@ -70,7 +70,8 @@ rather than mounting with `force`.
 | insert/replace index entries | missing entries inserted at the collation-correct leaf position; corrupted keys replaced; dangling crash-garbage entries removed |
 | complete interrupted renames | sync index entry ↔ `$FILE_NAME` parent both directions |
 | found.000 adoption | genuine orphans (invalid parent, no entry anywhere) get a new `found.000` directory in the root |
-| found.000 leaf split | when the target root leaf is full, allocate a new index VCN, split the leaf, promote the median into `INDEX_ROOT` (declines cleanly if the root has no room) |
+| index leaf / parent split | when a leaf (or internal node) is full, allocate a new index VCN, split, and cascade the median up through parent INDX blocks into `INDEX_ROOT`; grows `$I30` bitmap when needed |
+| `INDEX_ROOT` → allocation | convert a resident-only directory to a LARGE index (`$INDEX_ALLOCATION` + `$I30` bitmap) so inserts fit |
 | `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
 | link counts | MFT record link count repaired to match `$FILE_NAME` count |
 | `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
@@ -96,6 +97,7 @@ pulls files **out** — always read-only on the source, writing only to
 chkntfs recover /dev/sdX --output /tmp/recovered
 chkntfs recover broken.img --output /tmp/out --rescue --hash
 chkntfs recover broken.img --output /tmp/out --dry-run   # list only
+chkntfs recover broken.img --output /tmp/out --deleted   # also undelete free MFT records
 ```
 
 | capability | notes |
@@ -108,9 +110,11 @@ chkntfs recover broken.img --output /tmp/out --dry-run   # list only
 | named streams (ADS) | extracted as `path:stream`; `stream` field in the manifest |
 | reparse / junctions | noted in the manifest (tag decoded); targets are not followed |
 | encrypted streams | skipped with an `encrypted` manifest note (out of scope) |
+| `--deleted` | free MFT records under `deleted/`; only when all data clusters are still free in `$Bitmap` (resident `$DATA` always eligible); status `deleted` |
+| `--deleted-partial` | implies `--deleted`; extract even if clusters were reused (status `partial`, reason `clusters reused`) |
 
 A JSONL manifest (`recover-manifest.jsonl`) records path, MFT record, size,
-status (`ok` / `partial` / `failed` / `skipped` / `encrypted`), optional
+status (`ok` / `deleted` / `partial` / `failed` / `skipped` / `encrypted`), optional
 stream name, SHA-256, and unreadable byte ranges.
 
 ## Why the fix semantics are trustworthy
@@ -146,13 +150,13 @@ cargo test
 
 ## Out of scope (for now)
 
-- Recursive index parent splits / converting small `INDEX_ROOT`-only
-  directories to allocation (leaf split into `INDEX_ROOT` with room is
-  supported; deeper trees still decline cleanly).
+- Spilling a full resident `INDEX_ROOT` into `$ATTRIBUTE_LIST` extension
+  records when the MFT record itself has no room (multi-level splits that
+  still fit in the root attribute are supported).
 - Windows-only semantics: USN journal repair, quota repair, full `$LogFile`
   transaction replay, EFS decryption.
 - Signature carving (PhotoRec-style) for MFT-less volumes — possible R4.
-- Journal-based deleted-file undeletion (`ntfsrecover` territory).
+- `$LogFile` / `$UsnJrnl` hint-based undeletion (MFT-based `--deleted` is supported).
 - Writing anything to the source volume during recovery.
 
 ## Packaging (AUR)

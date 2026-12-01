@@ -11,6 +11,11 @@ Modes:
   mft-shred    - zero random mid-range user MFT records (salvage test)
   win-name     - rewrite a user $FILE_NAME to contain a Windows-illegal ':'
   full-leaf    - shrink root leaf allocated_size to index_length (forces split)
+  full-internal- shrink first NODE INDX allocated_size (forces parent split)
+  i30-bitmap-full - set every bit in root $I30 bitmap (forces bitmap grow on split)
+  orphan-resident - found.000-class orphan against a resident-only INDEX_ROOT
+  missing-resident - drop a child's entry from a resident-only subdirectory
+  reuse-clusters - mark free-record non-resident data LCNs allocated in $Bitmap
 """
 import random
 import struct
@@ -18,6 +23,55 @@ import sys
 
 def u16(b, o): return struct.unpack_from("<H", b, o)[0]
 def u64(b, o): return struct.unpack_from("<Q", b, o)[0]
+
+def decode_runlist(data):
+    """Decode NTFS data runs → list of (lcn_or_None, length)."""
+    runs = []
+    pos = 0
+    lcn = 0
+    while pos < len(data):
+        header = data[pos]
+        if header == 0:
+            break
+        lsz, osz = header & 0x0F, header >> 4
+        pos += 1
+        if lsz == 0 or pos + lsz + osz > len(data):
+            break
+        length = 0
+        for i in range(lsz):
+            length |= data[pos + i] << (8 * i)
+        pos += lsz
+        if osz == 0:
+            runs.append((None, length))
+            continue
+        delta = 0
+        for i in range(osz):
+            delta |= data[pos + i] << (8 * i)
+        bits = osz * 8
+        if bits < 128 and delta & (1 << (bits - 1)):
+            delta |= -1 << bits
+        pos += osz
+        if delta == -1:
+            runs.append((None, length))
+        else:
+            lcn += delta
+            runs.append((lcn, length))
+    return runs
+
+def fix_usa(raw, bps):
+    """Apply update-sequence array so attribute bytes are readable."""
+    usa_off = u16(raw, 4)
+    usa_count = u16(raw, 6)
+    if usa_off == 0 or usa_count < 2:
+        return raw
+    out = bytearray(raw)
+    for i in range(1, usa_count):
+        sector_end = i * bps
+        if sector_end < 2 or sector_end > len(out):
+            break
+        src = usa_off + i * 2
+        out[sector_end - 2:sector_end] = out[src:src + 2]
+    return out
 
 def main():
     img_path, mode = sys.argv[1], sys.argv[2]
@@ -395,6 +449,401 @@ def main():
                 if len(shredded) >= 8:
                     break
             print(f"shredded MFT records: {shredded}")
+            return
+
+        elif mode == "full-internal":
+            # Shrink the first NODE (non-leaf) INDX block so a median promotion
+            # into it must split the parent.
+            f.seek(0)
+            img = bytearray(f.read())
+            pos = img.find(b"INDX", rec0_off)
+            found = False
+            while pos >= 0 and pos + 0x28 < len(img):
+                index_length = struct.unpack_from("<I", img, pos + 0x1C)[0]
+                allocated = struct.unpack_from("<I", img, pos + 0x20)[0]
+                flags = struct.unpack_from("<I", img, pos + 0x24)[0]
+                if (flags & 1) != 0 and allocated > index_length >= 0x20:
+                    struct.pack_into("<I", img, pos + 0x20, index_length)
+                    found = True
+                    print(f"NODE INDX at {pos}: allocated_size shrunk {allocated} -> {index_length}")
+                    break
+                pos = img.find(b"INDX", pos + 1)
+            if not found:
+                raise SystemExit("no NODE INDX found to shrink")
+            f.seek(0)
+            f.write(img)
+            return
+
+        elif mode == "i30-bitmap-full":
+            # Fill every bit of the root directory's $I30 $BITMAP so the next
+            # index-block allocation must grow the bitmap.
+            def apply_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, usa_ofs + 2 * (i + 1))
+                    struct.pack_into("<H", rec, tail, saved)
+                return rec
+
+            def write_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                usn = u16(rec, usa_ofs)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, tail)
+                    struct.pack_into("<H", rec, usa_ofs + 2 * (i + 1), saved)
+                    struct.pack_into("<H", rec, tail, usn)
+                return rec
+
+            root_off = rec0_off + 5 * rec_size
+            f.seek(root_off)
+            rec = apply_usa(bytearray(f.read(rec_size)))
+            if rec[0:4] != b"FILE":
+                raise SystemExit("root record not FILE")
+            aoff = u16(rec, 0x14)
+            p = aoff
+            patched = False
+            while p + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec, p)[0]
+                ln = struct.unpack_from("<I", rec, p + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                name_len = rec[p + 9]
+                name_ofs = u16(rec, p + 10)
+                name = rec[p + name_ofs:p + name_ofs + name_len * 2]
+                if t == 0xB0 and name == "$I30".encode("utf-16-le"):
+                    if rec[p + 8] != 0:
+                        raise SystemExit("$I30 bitmap is non-resident; fixture expects resident")
+                    coff = u16(rec, p + 20)
+                    clen = struct.unpack_from("<I", rec, p + 16)[0]
+                    for i in range(clen):
+                        rec[p + coff + i] = 0xFF
+                    patched = True
+                    print(f"root $I30 bitmap ({clen} bytes) filled with 0xFF")
+                    break
+                p += ln
+            if not patched:
+                raise SystemExit("root $I30 $BITMAP not found")
+            write_usa(rec)
+            f.seek(root_off)
+            f.write(rec)
+            return
+
+        elif mode == "orphan-resident":
+            # found.000-class orphan for a resident-only INDEX_ROOT: flip the
+            # first user file's parent to record 0 and remove its name from the
+            # root's resident index so no live entry remains.
+            def apply_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, usa_ofs + 2 * (i + 1))
+                    struct.pack_into("<H", rec, tail, saved)
+                return rec
+
+            def write_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                usn = u16(rec, usa_ofs)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, tail)
+                    struct.pack_into("<H", rec, usa_ofs + 2 * (i + 1), saved)
+                    struct.pack_into("<H", rec, tail, usn)
+                return rec
+
+            f.seek(0)
+            img = bytearray(f.read())
+            victim = None
+            victim_name = None
+            victim_off = None
+            for n in range(16, 512):
+                off = rec0_off + n * rec_size
+                if img[off:off + 4] != b"FILE" or not (img[off + 0x16] & 0x01):
+                    continue
+                if img[off + 0x16] & 0x02:
+                    continue
+                rec = apply_usa(bytearray(img[off:off + rec_size]))
+                aoff = struct.unpack_from("<H", rec, 20)[0]
+                p = aoff
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    if t == 0x30 and rec[p + 8] == 0:
+                        coff = struct.unpack_from("<H", rec, p + 20)[0]
+                        name_len = rec[p + coff + 0x40]
+                        victim_name = bytes(rec[p + coff + 0x42:p + coff + 0x42 + name_len * 2])
+                        struct.pack_into("<Q", rec, p + coff, 0)  # parent = 0
+                        write_usa(rec)
+                        img[off:off + rec_size] = rec
+                        victim = n
+                        victim_off = off
+                        break
+                    p += ln
+                if victim is not None:
+                    break
+            if victim is None:
+                raise SystemExit("no user file for orphan-resident")
+            # Strip matching entry from root record 5's resident INDEX_ROOT.
+            root_off = rec0_off + 5 * rec_size
+            rec = apply_usa(bytearray(img[root_off:root_off + rec_size]))
+            aoff = struct.unpack_from("<H", rec, 20)[0]
+            p = aoff
+            removed = False
+            while p + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec, p)[0]
+                ln = struct.unpack_from("<I", rec, p + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                name_len = rec[p + 9]
+                name_ofs = u16(rec, p + 10)
+                name = rec[p + name_ofs:p + name_ofs + name_len * 2]
+                if t == 0x90 and name == "$I30".encode("utf-16-le") and rec[p + 8] == 0:
+                    # Reject LARGE_INDEX roots — this mode is resident-only.
+                    coff = u16(rec, p + 20)
+                    ih = p + coff + 16
+                    flags = struct.unpack_from("<H", rec, ih + 12)[0]
+                    if flags & 1:
+                        raise SystemExit("root INDEX_ROOT is LARGE; not resident-only")
+                    entries_rel = struct.unpack_from("<I", rec, ih)[0]
+                    index_length = struct.unpack_from("<I", rec, ih + 4)[0]
+                    entries_start = ih + entries_rel
+                    entries_end = ih + index_length
+                    pos = entries_start
+                    while pos + 16 <= entries_end:
+                        eln = struct.unpack_from("<H", rec, pos + 8)[0]
+                        klen = struct.unpack_from("<H", rec, pos + 10)[0]
+                        eflags = struct.unpack_from("<H", rec, pos + 12)[0]
+                        if eln < 16:
+                            break
+                        if not (eflags & 0x0002) and klen >= 0x42:
+                            nlen = rec[pos + 16 + 0x40]
+                            if rec[pos + 16 + 0x42:pos + 16 + 0x42 + nlen * 2] == victim_name:
+                                tail = pos + eln
+                                rec[pos:entries_end - eln] = rec[tail:entries_end]
+                                struct.pack_into("<I", rec, ih + 4, index_length - eln)
+                                for i in range(entries_end - eln, entries_end):
+                                    rec[i] = 0
+                                removed = True
+                                break
+                        if eflags & 0x0002:
+                            break
+                        pos += eln
+                    break
+                p += ln
+            if not removed:
+                raise SystemExit("could not remove resident INDEX_ROOT entry")
+            write_usa(rec)
+            img[root_off:root_off + rec_size] = rec
+            f.seek(0)
+            f.write(img)
+            print(f"record {victim} (off {victim_off}): orphaned against resident INDEX_ROOT")
+            return
+
+        elif mode == "missing-resident":
+            # Remove one child's index entry from a resident-only subdirectory
+            # (not the root), leaving $FILE_NAME parent intact → triggers
+            # INDEX_ROOT→allocation conversion on insert.
+            def apply_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, usa_ofs + 2 * (i + 1))
+                    struct.pack_into("<H", rec, tail, saved)
+                return rec
+
+            def write_usa(rec):
+                usa_ofs = u16(rec, 4)
+                usa_count = u16(rec, 6)
+                usn = u16(rec, usa_ofs)
+                for i in range(usa_count - 1):
+                    tail = (i + 1) * bps - 2
+                    saved = u16(rec, tail)
+                    struct.pack_into("<H", rec, usa_ofs + 2 * (i + 1), saved)
+                    struct.pack_into("<H", rec, tail, usn)
+                return rec
+
+            f.seek(0)
+            img = bytearray(f.read())
+            # Find a non-root directory with resident (non-LARGE) $INDEX_ROOT.
+            for n in range(16, 512):
+                off = rec0_off + n * rec_size
+                if img[off:off + 4] != b"FILE" or not (img[off + 0x16] & 0x03) == 0x03:
+                    continue
+                rec = apply_usa(bytearray(img[off:off + rec_size]))
+                aoff = struct.unpack_from("<H", rec, 20)[0]
+                p = aoff
+                ir_attr = None
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    name_len = rec[p + 9]
+                    name_ofs = u16(rec, p + 10)
+                    name = rec[p + name_ofs:p + name_ofs + name_len * 2]
+                    if t == 0x90 and name == "$I30".encode("utf-16-le") and rec[p + 8] == 0:
+                        coff = u16(rec, p + 20)
+                        ih = p + coff + 16
+                        flags = struct.unpack_from("<H", rec, ih + 12)[0]
+                        if flags & 1:
+                            break  # LARGE — skip
+                        ir_attr = (p, coff, ih)
+                        break
+                    p += ln
+                if ir_attr is None:
+                    continue
+                _p, _coff, ih = ir_attr
+                entries_rel = struct.unpack_from("<I", rec, ih)[0]
+                index_length = struct.unpack_from("<I", rec, ih + 4)[0]
+                entries_start = ih + entries_rel
+                entries_end = ih + index_length
+                pos = entries_start
+                while pos + 16 <= entries_end:
+                    eln = struct.unpack_from("<H", rec, pos + 8)[0]
+                    klen = struct.unpack_from("<H", rec, pos + 10)[0]
+                    eflags = struct.unpack_from("<H", rec, pos + 12)[0]
+                    if eln < 16:
+                        break
+                    if not (eflags & 0x0002) and klen >= 0x42:
+                        # Skip . and .. (name_len 1, name '.' / '..')
+                        nlen = rec[pos + 16 + 0x40]
+                        name_bytes = rec[pos + 16 + 0x42:pos + 16 + 0x42 + nlen * 2]
+                        if name_bytes in (b".\x00", b".\x00.\x00"):
+                            pos += eln
+                            continue
+                        # Remove this entry.
+                        tail = pos + eln
+                        rec[pos:entries_end - eln] = rec[tail:entries_end]
+                        struct.pack_into("<I", rec, ih + 4, index_length - eln)
+                        for i in range(entries_end - eln, entries_end):
+                            rec[i] = 0
+                        write_usa(rec)
+                        img[off:off + rec_size] = rec
+                        f.seek(0)
+                        f.write(img)
+                        print(f"directory record {n}: removed resident index entry for child")
+                        return
+                    if eflags & 0x0002:
+                        break
+                    pos += eln
+            raise SystemExit("no resident-only subdirectory with a removable child entry")
+
+        elif mode == "reuse-clusters":
+            # Simulate cluster reuse without recycling the free MFT record:
+            # find free records with non-resident $DATA and set those LCNs
+            # allocated again in volume $Bitmap.
+            f.seek(0)
+            img = bytearray(f.read())
+            # Locate $Bitmap $DATA first run for on-disk byte offsets.
+            rec6 = fix_usa(img[rec0_off + 6 * rec_size:rec0_off + 7 * rec_size], bps)
+            bm_lcn = None
+            off = u16(rec6, 20)
+            while off + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec6, off)[0]
+                ln = struct.unpack_from("<I", rec6, off + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                if t == 0x80 and rec6[off + 9] == 0:
+                    # non-resident unnamed $DATA
+                    nonres = rec6[off + 8] & 0x01
+                    if nonres:
+                        rofs = u16(rec6, off + 32)
+                        runs = decode_runlist(rec6[off + rofs:])
+                        for lcn, length in runs:
+                            if lcn is not None and length > 0:
+                                bm_lcn = lcn
+                                break
+                if bm_lcn is not None:
+                    break
+                off += ln
+            if bm_lcn is None:
+                raise SystemExit("$Bitmap runlist not found")
+
+            def set_bitmap_bit(lcn_bit):
+                byte_i = lcn_bit // 8
+                bit = lcn_bit % 8
+                # Assume $Bitmap content is contiguous from first run for the
+                # small fixture volumes used in tests (64MB → ~2KB bitmap).
+                disk_off = bm_lcn * cluster + byte_i
+                img[disk_off] = img[disk_off] | (1 << bit)
+
+            marked = 0
+            records = 0
+            # Prefer reading $MFT runlist; fall back to contiguous assumption.
+            rec0u = fix_usa(img[rec0_off:rec0_off + rec_size], bps)
+            mft_runs = [(mft_lcn, 10**9)]  # fallback: huge contiguous
+            aoff = u16(rec0u, 20)
+            p = aoff
+            while p + 16 <= rec_size:
+                t = struct.unpack_from("<I", rec0u, p)[0]
+                ln = struct.unpack_from("<I", rec0u, p + 4)[0]
+                if t in (0xFFFFFFFF, 0) or ln < 16:
+                    break
+                if t == 0x80 and rec0u[p + 9] == 0 and (rec0u[p + 8] & 0x01):
+                    rofs = u16(rec0u, p + 32)
+                    mft_runs = [(l, length) for l, length in decode_runlist(rec0u[p + rofs:]) if l is not None]
+                    break
+                p += ln
+
+            def record_offset(n):
+                byte_off = n * rec_size
+                vcn = byte_off // cluster
+                within = byte_off % cluster
+                walked = 0
+                for lcn, length in mft_runs:
+                    if vcn < walked + length:
+                        return (lcn + (vcn - walked)) * cluster + within
+                    walked += length
+                return None
+
+            # Estimate record count from runlist length.
+            total_mft_clusters = sum(length for _, length in mft_runs)
+            count = (total_mft_clusters * cluster) // rec_size
+            for n in range(16, min(count, 4096)):
+                roff = record_offset(n)
+                if roff is None:
+                    continue
+                raw = img[roff:roff + rec_size]
+                if raw[0:4] != b"FILE":
+                    continue
+                rec = fix_usa(raw, bps)
+                flags = u16(rec, 22)
+                if flags & 0x01:  # still in use
+                    continue
+                if flags & 0x02:  # directory
+                    continue
+                aoff = u16(rec, 20)
+                p = aoff
+                found_data = False
+                while p + 16 <= rec_size:
+                    t = struct.unpack_from("<I", rec, p)[0]
+                    ln = struct.unpack_from("<I", rec, p + 4)[0]
+                    if t in (0xFFFFFFFF, 0) or ln < 16:
+                        break
+                    if t == 0x80 and rec[p + 9] == 0 and (rec[p + 8] & 0x01):
+                        rofs = u16(rec, p + 32)
+                        for lcn, length in decode_runlist(rec[p + rofs:]):
+                            if lcn is None:
+                                continue
+                            for i in range(length):
+                                set_bitmap_bit(lcn + i)
+                                marked += 1
+                        found_data = True
+                    p += max(ln, 1)
+                if found_data:
+                    records += 1
+            if marked == 0:
+                raise SystemExit("no free non-resident records to mark reused")
+            f.seek(0)
+            f.write(img)
+            print(f"marked {marked} clusters allocated across {records} free record(s)")
             return
 
         raise SystemExit(f"unknown mode {mode}")

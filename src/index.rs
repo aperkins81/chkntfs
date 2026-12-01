@@ -643,6 +643,42 @@ pub fn remove_entry_in_block_view(block: &mut [u8], at: usize, len: usize) -> Re
     Ok(())
 }
 
+/// One entry to place in an INDX block: leaf entries omit `child_vcn`;
+/// internal (NODE) entries carry the child VCN in the last 8 bytes.
+#[derive(Debug, Clone)]
+pub struct IndexEntrySpec {
+    pub mft_ref: u64,
+    pub key: Vec<u8>,
+    pub child_vcn: Option<u64>,
+}
+
+impl IndexEntrySpec {
+    pub fn leaf(mft_ref: u64, key: Vec<u8>) -> Self {
+        Self {
+            mft_ref,
+            key,
+            child_vcn: None,
+        }
+    }
+    #[allow(dead_code)] // used by unit tests and callers building NODE specs
+    pub fn node(mft_ref: u64, key: Vec<u8>, child_vcn: u64) -> Self {
+        Self {
+            mft_ref,
+            key,
+            child_vcn: Some(child_vcn),
+        }
+    }
+    fn encoded_len(&self) -> usize {
+        let key_part = 16 + self.key.len();
+        let with_child = if self.child_vcn.is_some() {
+            key_part + 8
+        } else {
+            key_part
+        };
+        (with_child + 7) & !7
+    }
+}
+
 /// Build a complete INDX leaf block (Phase C: lost-block reconstruction).
 /// `entries` are (mft_ref, key_bytes) pairs, MUST already be sorted by
 /// COLLATION_FILE_NAME order. USA fixups are applied last so the block
@@ -655,10 +691,29 @@ pub fn build_leaf_indx_block(
     entries: &[(u64, Vec<u8>)],
     usn: u16,
 ) -> Result<Vec<u8>> {
+    let specs: Vec<IndexEntrySpec> = entries
+        .iter()
+        .map(|(r, k)| IndexEntrySpec::leaf(*r, k.clone()))
+        .collect();
+    build_indx_block(vcn, block_size, sector_size, &specs, None, usn)
+}
+
+/// Build an INDX block (leaf or internal). When `end_child_vcn` is `Some`,
+/// the block is marked as a NODE (`IH` flags bit 0) and the end marker
+/// carries that child VCN (rightmost subtree).
+pub fn build_indx_block(
+    vcn: u64,
+    block_size: usize,
+    sector_size: u16,
+    entries: &[IndexEntrySpec],
+    end_child_vcn: Option<u64>,
+    usn: u16,
+) -> Result<Vec<u8>> {
     let sector_size = usize::from(sector_size);
     if block_size < 0x40 || !block_size.is_power_of_two() || block_size % sector_size != 0 {
         return Err(NtfsError::Parse(format!("invalid index block size {block_size}")));
     }
+    let is_node = end_child_vcn.is_some() || entries.iter().any(|e| e.child_vcn.is_some());
     let usa_count = block_size / sector_size + 1;
     let usa_ofs = 0x28usize;
     let mut first_entry = usa_ofs + 2 * usa_count;
@@ -675,31 +730,52 @@ pub fn build_leaf_indx_block(
     let entries_rel = (first_entry - hdr_len) as u32;
     block[0x18..0x1C].copy_from_slice(&entries_rel.to_le_bytes());
     block[0x20..0x24].copy_from_slice(&((block_size - hdr_len) as u32).to_le_bytes());
-    block[0x24..0x26].copy_from_slice(&0u16.to_le_bytes()); // LEAF_NODE
+    let ih_flags: u32 = if is_node { IH_LARGE } else { 0 }; // bit0 = has children (node)
+    // INDEX_HEADER flags: bit 0 = LARGE/node (children present). Reuse IH_LARGE.
+    block[0x24..0x28].copy_from_slice(&ih_flags.to_le_bytes());
 
     let mut pos = first_entry;
-    for (mft_ref, key) in entries {
-        if key.len() > 0xFFFF || key.len() > block_size - 0x40 {
+    for ent in entries {
+        if ent.key.len() > 0xFFFF || ent.key.len() > block_size - 0x40 {
             return Err(NtfsError::Parse("index entry key too large".into()));
         }
-        let entry_len = (16 + key.len() + 7) & !7;
+        let entry_len = ent.encoded_len();
         if pos + entry_len + 0x10 > block_size {
             return Err(NtfsError::Parse(format!(
                 "reconstructed index overflows block (need {entry_len} more bytes at {pos})"
             )));
         }
-        block[pos..pos + 8].copy_from_slice(&mft_ref.to_le_bytes());
+        block[pos..pos + 8].copy_from_slice(&ent.mft_ref.to_le_bytes());
         block[pos + 8..pos + 10].copy_from_slice(&(entry_len as u16).to_le_bytes());
-        block[pos + 10..pos + 12].copy_from_slice(&(key.len() as u16).to_le_bytes());
-        // ie_flags 0 (no child), reserved 0
-        block[pos + 16..pos + 16 + key.len()].copy_from_slice(key);
+        block[pos + 10..pos + 12].copy_from_slice(&(ent.key.len() as u16).to_le_bytes());
+        let mut flags: u16 = 0;
+        if ent.child_vcn.is_some() {
+            flags |= IE_NODE;
+        }
+        block[pos + 12..pos + 14].copy_from_slice(&flags.to_le_bytes());
+        block[pos + 16..pos + 16 + ent.key.len()].copy_from_slice(&ent.key);
+        if let Some(child) = ent.child_vcn {
+            let vcn_at = pos + entry_len - 8;
+            block[vcn_at..vcn_at + 8].copy_from_slice(&child.to_le_bytes());
+        }
         pos += entry_len;
     }
-    // end marker
+    // End marker (optionally with child VCN for node blocks).
+    let end_len = if end_child_vcn.is_some() { 0x18usize } else { 0x10 };
+    if pos + end_len > block_size {
+        return Err(NtfsError::Parse("end marker overflows index block".into()));
+    }
     block[pos..pos + 8].copy_from_slice(&0u64.to_le_bytes());
-    block[pos + 8..pos + 10].copy_from_slice(&0x10u16.to_le_bytes());
-    block[pos + 12..pos + 14].copy_from_slice(&IE_END.to_le_bytes());
-    pos += 0x10;
+    block[pos + 8..pos + 10].copy_from_slice(&(end_len as u16).to_le_bytes());
+    let mut end_flags = IE_END;
+    if end_child_vcn.is_some() {
+        end_flags |= IE_NODE;
+    }
+    block[pos + 12..pos + 14].copy_from_slice(&end_flags.to_le_bytes());
+    if let Some(child) = end_child_vcn {
+        block[pos + end_len - 8..pos + end_len].copy_from_slice(&child.to_le_bytes());
+    }
+    pos += end_len;
 
     // index_length: everything from INDEX_HEADER to end of entries
     block[0x1C..0x20].copy_from_slice(&((pos - hdr_len) as u32).to_le_bytes());
@@ -719,110 +795,223 @@ pub fn build_leaf_indx_block(
 
 /// One leaf entry as owned bytes (mft_ref + key), excluding end markers.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // retained for leaf-only callers / unit tests
 pub struct OwnedLeafEntry {
     pub mft_ref: u64,
     pub key: Vec<u8>,
-    #[allow(dead_code)] // full on-disk entry bytes; key/mft_ref used for splits
+    pub raw: Vec<u8>,
+}
+
+/// Owned index entry including optional child VCN (for internal nodes).
+#[derive(Debug, Clone)]
+pub struct OwnedIndexEntry {
+    pub mft_ref: u64,
+    pub key: Vec<u8>,
+    pub child_vcn: Option<u64>,
+    #[allow(dead_code)]
     pub raw: Vec<u8>,
 }
 
 /// Parse non-end entries from a fixup-applied leaf view.
+#[allow(dead_code)] // leaf-only helper; splits use collect_index_entries_with_end_child
 pub fn collect_leaf_entries(view: &[u8]) -> Result<Vec<OwnedLeafEntry>> {
+    Ok(collect_index_entries(view)?
+        .into_iter()
+        .map(|e| OwnedLeafEntry {
+            mft_ref: e.mft_ref,
+            key: e.key,
+            raw: e.raw,
+        })
+        .collect())
+}
+
+/// Parse non-end entries (leaf or node) from a fixup-applied INDX view.
+/// Also returns the end-marker child VCN when the block is a node.
+#[allow(dead_code)]
+pub fn collect_index_entries(view: &[u8]) -> Result<Vec<OwnedIndexEntry>> {
+    let (entries, _) = collect_index_entries_with_end_child(view)?;
+    Ok(entries)
+}
+
+/// Like [`collect_index_entries`], but also returns the end-marker child VCN
+/// (rightmost subtree) when present.
+pub fn collect_index_entries_with_end_child(
+    view: &[u8],
+) -> Result<(Vec<OwnedIndexEntry>, Option<u64>)> {
     let entries_offset = u32::from_le_bytes(view[24..28].try_into().unwrap()) as usize + 24;
     let index_length = u32::from_le_bytes(view[28..32].try_into().unwrap()) as usize;
     let end = 24 + index_length;
     let mut out = Vec::new();
+    let mut end_child = None;
     let mut pos = entries_offset;
     while pos + 16 <= end {
         let len = u16::from_le_bytes(view[pos + 8..pos + 10].try_into().unwrap()) as usize;
         if len < 16 || pos + len > view.len() {
-            return Err(NtfsError::Parse("malformed leaf entry during split".into()));
+            return Err(NtfsError::Parse("malformed index entry during split".into()));
         }
         let flags = u16::from_le_bytes(view[pos + 12..pos + 14].try_into().unwrap());
         if flags & IE_END != 0 {
+            if flags & IE_NODE != 0 && len >= 8 {
+                end_child = Some(u64::from_le_bytes(
+                    view[pos + len - 8..pos + len].try_into().unwrap(),
+                ));
+            }
             break;
         }
         let key_len = u16::from_le_bytes(view[pos + 10..pos + 12].try_into().unwrap()) as usize;
         let mft_ref = u64::from_le_bytes(view[pos..pos + 8].try_into().unwrap());
         let key = view[pos + 16..pos + 16 + key_len].to_vec();
-        out.push(OwnedLeafEntry {
+        let child_vcn = if flags & IE_NODE != 0 && len >= 8 {
+            Some(u64::from_le_bytes(
+                view[pos + len - 8..pos + len].try_into().unwrap(),
+            ))
+        } else {
+            None
+        };
+        out.push(OwnedIndexEntry {
             mft_ref,
             key,
+            child_vcn,
             raw: view[pos..pos + len].to_vec(),
         });
         pos += len;
     }
-    Ok(out)
+    Ok((out, end_child))
 }
 
-/// Split a leaf: keep entries[0..median) in `left_view` (cut in place), return
-/// the median entry (to promote, with NODE + child_vcn = `right_vcn`), and the
-/// right-side entries (median+1..). Requires at least 3 entries.
-pub fn split_leaf_entries(
-    left_view: &mut [u8],
-    right_vcn: u64,
-) -> Result<(Vec<u8> /*median_node_entry*/, Vec<(u64, Vec<u8>)> /*right*/)> {
-    let entries = collect_leaf_entries(left_view)?;
-    if entries.len() < 3 {
-        return Err(NtfsError::Parse(
-            "leaf too small to split (need >= 3 entries)".into(),
-        ));
-    }
-    let mid = entries.len() / 2;
-    let median = &entries[mid];
-    let right: Vec<(u64, Vec<u8>)> = entries[mid + 1..]
-        .iter()
-        .map(|e| (e.mft_ref, e.key.clone()))
-        .collect();
-
-    // Build NODE entry for parent: same key/mft_ref, flag NODE, child = right_vcn.
-    let key = &median.key;
+/// Encode a NODE entry for promotion into a parent: same key/mft_ref, child =
+/// `right_vcn`.
+pub fn build_median_node_entry(mft_ref: u64, key: &[u8], right_vcn: u64) -> Vec<u8> {
     let entry_len = (16 + key.len() + 8 + 7) & !7;
     let mut med = vec![0u8; entry_len];
-    med[0..8].copy_from_slice(&median.mft_ref.to_le_bytes());
+    med[0..8].copy_from_slice(&mft_ref.to_le_bytes());
     med[8..10].copy_from_slice(&(entry_len as u16).to_le_bytes());
     med[10..12].copy_from_slice(&(key.len() as u16).to_le_bytes());
     med[12..14].copy_from_slice(&IE_NODE.to_le_bytes());
     med[16..16 + key.len()].copy_from_slice(key);
     let vcn_at = entry_len - 8;
     med[vcn_at..vcn_at + 8].copy_from_slice(&right_vcn.to_le_bytes());
+    med
+}
+
+/// Split a leaf: keep entries[0..median) in `left_view` (cut in place), return
+/// the median entry (to promote, with NODE + child_vcn = `right_vcn`), and the
+/// right-side entries (median+1..). Requires at least 3 entries.
+#[allow(dead_code)] // convenience wrapper over split_index_block
+pub fn split_leaf_entries(
+    left_view: &mut [u8],
+    right_vcn: u64,
+) -> Result<(Vec<u8> /*median_node_entry*/, Vec<(u64, Vec<u8>)> /*right*/)> {
+    let (median, right_specs, _end_child) = split_index_block(left_view, right_vcn)?;
+    let right: Vec<(u64, Vec<u8>)> = right_specs
+        .into_iter()
+        .map(|e| (e.mft_ref, e.key))
+        .collect();
+    Ok((median, right))
+}
+
+/// Split an INDX block (leaf or internal node).
+///
+/// - Left keeps entries[0..mid); its end-marker child becomes the median's
+///   *old* child VCN when splitting a node (the subtree that sorted before
+///   the median key), or none for a leaf.
+/// - Median is promoted with `child_vcn = right_vcn` (the new right block).
+/// - Right keeps entries[mid+1..] plus the original end-marker child VCN.
+///
+/// Requires at least 3 non-end entries.
+pub fn split_index_block(
+    left_view: &mut [u8],
+    right_vcn: u64,
+) -> Result<(Vec<u8>, Vec<IndexEntrySpec>, Option<u64> /*right end_child*/)> {
+    let (entries, end_child) = collect_index_entries_with_end_child(left_view)?;
+    if entries.len() < 3 {
+        return Err(NtfsError::Parse(
+            "index block too small to split (need >= 3 entries)".into(),
+        ));
+    }
+    let mid = entries.len() / 2;
+    let median = &entries[mid];
+    // When splitting a node, the median's own child becomes the left block's
+    // end-marker child (keys < median stay left, including that subtree).
+    let left_end_child = median.child_vcn;
+    let right_specs: Vec<IndexEntrySpec> = entries[mid + 1..]
+        .iter()
+        .map(|e| IndexEntrySpec {
+            mft_ref: e.mft_ref,
+            key: e.key.clone(),
+            child_vcn: e.child_vcn,
+        })
+        .collect();
+    let med = build_median_node_entry(median.mft_ref, &median.key, right_vcn);
 
     // Rebuild left half in place: entries[0..mid] + end marker.
-    let left_pairs: Vec<(u64, Vec<u8>)> = entries[..mid]
+    let left_specs: Vec<IndexEntrySpec> = entries[..mid]
         .iter()
-        .map(|e| (e.mft_ref, e.key.clone()))
+        .map(|e| IndexEntrySpec {
+            mft_ref: e.mft_ref,
+            key: e.key.clone(),
+            child_vcn: e.child_vcn,
+        })
         .collect();
     let entries_offset = u32::from_le_bytes(left_view[24..28].try_into().unwrap()) as usize + 24;
     let allocated = u32::from_le_bytes(left_view[32..36].try_into().unwrap()) as usize;
-    // Clear the old entries region.
     let clear_to = (24 + allocated).min(left_view.len());
     for b in &mut left_view[entries_offset..clear_to] {
         *b = 0;
     }
+    let is_node = left_end_child.is_some() || left_specs.iter().any(|e| e.child_vcn.is_some());
+    let ih_flags: u32 = if is_node { IH_LARGE } else { 0 };
+    left_view[0x24..0x28].copy_from_slice(&ih_flags.to_le_bytes());
+
     let mut pos = entries_offset;
-    for (mft_ref, key) in &left_pairs {
-        let entry_len = (16 + key.len() + 7) & !7;
-        if pos + entry_len + 0x10 > left_view.len() {
-            return Err(NtfsError::Parse("left half overflows leaf".into()));
+    for ent in &left_specs {
+        let entry_len = ent.encoded_len();
+        if pos + entry_len + 0x18 > left_view.len() {
+            return Err(NtfsError::Parse("left half overflows index block".into()));
         }
-        left_view[pos..pos + 8].copy_from_slice(&mft_ref.to_le_bytes());
+        left_view[pos..pos + 8].copy_from_slice(&ent.mft_ref.to_le_bytes());
         left_view[pos + 8..pos + 10].copy_from_slice(&(entry_len as u16).to_le_bytes());
-        left_view[pos + 10..pos + 12].copy_from_slice(&(key.len() as u16).to_le_bytes());
-        left_view[pos + 16..pos + 16 + key.len()].copy_from_slice(key);
+        left_view[pos + 10..pos + 12].copy_from_slice(&(ent.key.len() as u16).to_le_bytes());
+        let mut flags: u16 = 0;
+        if ent.child_vcn.is_some() {
+            flags |= IE_NODE;
+        }
+        left_view[pos + 12..pos + 14].copy_from_slice(&flags.to_le_bytes());
+        left_view[pos + 16..pos + 16 + ent.key.len()].copy_from_slice(&ent.key);
+        if let Some(child) = ent.child_vcn {
+            left_view[pos + entry_len - 8..pos + entry_len]
+                .copy_from_slice(&child.to_le_bytes());
+        }
         pos += entry_len;
     }
+    let end_len = if left_end_child.is_some() { 0x18usize } else { 0x10 };
     left_view[pos..pos + 8].fill(0);
-    left_view[pos + 8..pos + 10].copy_from_slice(&0x10u16.to_le_bytes());
-    left_view[pos + 12..pos + 14].copy_from_slice(&IE_END.to_le_bytes());
-    pos += 0x10;
+    left_view[pos + 8..pos + 10].copy_from_slice(&(end_len as u16).to_le_bytes());
+    let mut end_flags = IE_END;
+    if left_end_child.is_some() {
+        end_flags |= IE_NODE;
+    }
+    left_view[pos + 12..pos + 14].copy_from_slice(&end_flags.to_le_bytes());
+    if let Some(child) = left_end_child {
+        left_view[pos + end_len - 8..pos + end_len].copy_from_slice(&child.to_le_bytes());
+    }
+    pos += end_len;
     left_view[28..32].copy_from_slice(&((pos - 24) as u32).to_le_bytes());
 
-    Ok((med, right))
+    Ok((med, right_specs, end_child))
 }
 
 #[cfg(test)]
 mod split_tests {
     use super::*;
+
+    fn fname_key(ch: u8) -> Vec<u8> {
+        let mut k = vec![0u8; 0x44];
+        k[0x40] = 1;
+        k[0x42] = ch;
+        k[0x43] = 0;
+        k
+    }
 
     #[test]
     fn split_needs_three_entries() {
@@ -845,13 +1034,7 @@ mod split_tests {
     #[test]
     fn split_three_entries_ok() {
         let keys: Vec<(u64, Vec<u8>)> = (0..3u64)
-            .map(|i| {
-                let mut k = vec![0u8; 0x44]; // 0x42 header + 1 UTF-16 char
-                k[0x40] = 1; // name_length
-                k[0x42] = b'a' + i as u8;
-                k[0x43] = 0;
-                (10 + i, k)
-            })
+            .map(|i| (10 + i, fname_key(b'a' + i as u8)))
             .collect();
         let mut block = build_leaf_indx_block(0, 4096, 512, &keys, 1).unwrap();
         crate::mst::apply_usa_fixups(&mut block, 512, "test").unwrap();
@@ -863,5 +1046,43 @@ mod split_tests {
         let child = u64::from_le_bytes(med[med.len() - 8..].try_into().unwrap());
         assert_eq!(child, 7);
         assert_eq!(collect_leaf_entries(&block).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn split_internal_node_routes_children() {
+        // Three NODE entries with children 10/20/30; end-marker child = 40.
+        let specs = vec![
+            IndexEntrySpec::node(1, fname_key(b'a'), 10),
+            IndexEntrySpec::node(2, fname_key(b'b'), 20),
+            IndexEntrySpec::node(3, fname_key(b'c'), 30),
+        ];
+        let mut block = build_indx_block(5, 4096, 512, &specs, Some(40), 1).unwrap();
+        crate::mst::apply_usa_fixups(&mut block, 512, "node").unwrap();
+        let (med, right, right_end) = split_index_block(&mut block, 99).unwrap();
+        // Median is 'b'; promoted with child = new right VCN 99.
+        let med_child = u64::from_le_bytes(med[med.len() - 8..].try_into().unwrap());
+        assert_eq!(med_child, 99);
+        // Left keeps 'a'; end-child becomes median's old child (20).
+        let (left_ents, left_end) = collect_index_entries_with_end_child(&block).unwrap();
+        assert_eq!(left_ents.len(), 1);
+        assert_eq!(left_ents[0].child_vcn, Some(10));
+        assert_eq!(left_end, Some(20));
+        // Right keeps 'c' + original end child 40.
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].child_vcn, Some(30));
+        assert_eq!(right_end, Some(40));
+    }
+
+    #[test]
+    fn build_node_block_roundtrip() {
+        let specs = vec![IndexEntrySpec::node(9, fname_key(b'x'), 3)];
+        let mut block = build_indx_block(1, 4096, 512, &specs, Some(7), 2).unwrap();
+        crate::mst::apply_usa_fixups(&mut block, 512, "rt").unwrap();
+        let flags = u32::from_le_bytes(block[0x24..0x28].try_into().unwrap());
+        assert_eq!(flags & IH_LARGE, IH_LARGE);
+        let (ents, end) = collect_index_entries_with_end_child(&block).unwrap();
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].child_vcn, Some(3));
+        assert_eq!(end, Some(7));
     }
 }

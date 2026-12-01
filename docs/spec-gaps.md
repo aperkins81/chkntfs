@@ -1,7 +1,8 @@
 # NTFS spec gap analysis
 
-Updated after M4 phases A–C, recover R1–R3, and enhancements E1–E3
-(Windows-illegal names, index leaf-split MVP, recover ADS/reparse).
+Updated after M4 phases A–C, recover R1–R3, enhancements E1–E3,
+v0.2.0 recursive index parent splits / INDEX_ROOT conversion / $I30 grow,
+and v0.3.0 MFT-based deleted-file recovery (`recover --deleted`).
 
 ## Spec sources used
 
@@ -21,7 +22,7 @@ Updated after M4 phases A–C, recover R1–R3, and enhancements E1–E3
 | 5 | MFT sequence numbers (index refs) | COVERED in index cross-check |
 | 6 | Runlists incl. sparse + **encode** | COVERED |
 | 7 | Resident/non-resident attributes | COVERED |
-| 8 | `$ATTRIBUTE_LIST` | PARTIAL — used for index/recover; cluster merge still soft |
+| 8 | `$ATTRIBUTE_LIST` | PARTIAL — used for index/recover; cluster merge still soft; no root spill into extension records |
 | 9 | `$Volume` dirty / chkdsk flags | COVERED |
 | 10 | `$MFTMirr` sync | COVERED |
 | 11 | `$LogFile` restart pages | COVERED (report); full replay OUT OF SCOPE |
@@ -30,15 +31,15 @@ Updated after M4 phases A–C, recover R1–R3, and enhancements E1–E3
 | 14 | Cluster accounting vs `$Bitmap` | COVERED (+ set-only repair) |
 | 15 | `$STANDARD_INFORMATION` | COVERED (presence + timestamp repair) |
 | 16 | `$FILE_NAME` parents / orphans | COVERED |
-| 17 | Directory index B+ trees | COVERED (check + deep fix) |
-| 18 | Per-directory `$I30` bitmap | COVERED (check + alloc for split) |
+| 17 | Directory index B+ trees | COVERED (check + deep fix incl. recursive splits) |
+| 18 | Per-directory `$I30` bitmap | COVERED (check + alloc + grow) |
 | 19 | Hard-link counts | COVERED |
 | 20 | Named `$DATA` vs `$AttrDef` | PARTIAL — AttrDef checked; ADS recovered |
 | 21 | `$Secure/$SDS` repair | OUT OF SCOPE (view indexes checked) |
 | 22 | `$UsnJrnl` / quota / `$Reparse` index | Report/view-index COVERED; repair OUT OF SCOPE |
 | 23 | `$BadClus` sparse `$Bad` | COVERED |
 | 24 | Windows-illegal names (`windows_names`) | COVERED (E1 warn) |
-| 25 | Index leaf split for found.000 | COVERED MVP (E2; no recursive parent split) |
+| 25 | Index leaf / parent split + root conversion | COVERED (v0.2.0) |
 | 26 | Recover ADS + reparse notes | COVERED (E3) |
 
 ## Recover coverage (R1–R3)
@@ -49,17 +50,19 @@ Updated after M4 phases A–C, recover R1–R3, and enhancements E1–E3
 | R2 | Bootless MFT discovery | COVERED |
 | R3 | mft-shred salvage + bad-sector partials | COVERED |
 | E3 | Named `$DATA` (`path:stream`) + reparse manifest | COVERED |
+| U1 | MFT-based deleted-file recover (`--deleted`) | COVERED (v0.3.0) |
+| U2 | Reused-cluster skip / `--deleted-partial` | COVERED (v0.3.0) |
 | R4 | Signature carving without MFT | out of scope |
 
 ## Remaining gaps (intentional)
 
-- Recursive index parent splits / `INDEX_ROOT`→allocation conversion
+- Spilling a full resident `INDEX_ROOT` into `$ATTRIBUTE_LIST` when the MFT
+  record cannot grow
 - Full `$LogFile` transaction replay, USN/quota/`$SDS` repair, EFS
-- PhotoRec-style carving; journal undelete
-- Growing `$I30` bitmap when no free VCN bit remains
+- PhotoRec-style carving; `$LogFile`/`$UsnJrnl` hint-based undeletion
 
 ## Validation
 
 1. `cargo test`
-2. `tests/make_fixtures.sh` (includes E1 win-name, E2 full-leaf, E3 ADS)
+2. `tests/make_fixtures.sh` (includes E1–E3, E2b–E2d index-split scenarios)
 3. Read-only check/fix dry-run on real devices when permissions allow

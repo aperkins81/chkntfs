@@ -11,3 +11,6 @@ dist/aur/*.tar.gz
 dist/aur/*.tar.zst
 dist/aur/pkg/
 dist/aur/src/
+
+# Local Cursor notes/rules (not published)
+.cursor/

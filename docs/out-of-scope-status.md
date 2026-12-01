@@ -1,0 +1,106 @@
+# Out-of-scope status map (README)
+
+Generated from codebase + docs/spec-gaps.md + docs/rea-findings.md.
+
+## 1. Recursive index parent splits / INDEX_ROOT→allocation
+
+**(a) Status / touchpoints**
+- **DONE in v0.2.0**: recursive parent splits through internal INDX nodes;
+  resident `INDEX_ROOT`→allocation conversion; `$I30` bitmap growth.
+- `fix.rs`: `try_found000_leaf_split_insert` (path descent + bottom-up
+  cascade), `try_convert_resident_root_insert`, `append_alloc_plan_writes`.
+- `index.rs`: `split_index_block`, `build_indx_block` (leaf + NODE).
+- `alloc.rs`: `plan_new_index_block` grows `$I30` when needed;
+  `patch_resident_i30_bitmap`.
+- Remaining soft limit: declines cleanly when a multi-level tree's resident
+  `INDEX_ROOT` cannot grow inside its MFT record (no `$ATTRIBUTE_LIST` spill).
+
+**(b) Done means**: recursive parent splits; promote through internal nodes;
+convert small INDEX_ROOT-only dirs to INDEX_ALLOCATION+$I30; grow $I30
+bitmap when needed; resident-root→large conversion. (ATTRIBUTE_LIST spill
+still future.)
+
+**(c) Difficulty/risk**: **High** — B+ tree correctness, MFT record packing,
+bitmap/runlist, mountability; corruption risk if wrong.
+
+**(d) Deps**: Soft dep on ATTRIBUTE_LIST merge (spec-gaps #8 PARTIAL) for
+roots that overflow the base MFT record.
+
+## 2. Windows-only: USN repair, quota repair, full $LogFile replay, EFS decrypt
+
+**(a) Status / touchpoints**
+- **$LogFile**: parse/report `logfile.rs` (`inspect`); `check.rs` `check_logfile`;
+  **reset only** `fix.rs` `plan_reset_logfile`. Full transaction replay
+  explicitly OUT OF SCOPE (spec-gaps #11).
+- **USN**: report only; no repair.
+- **Quota**: view-index check; repair OOS (spec-gaps #22).
+- **EFS**: recover skips via `RecoverStatus::Encrypted`.
+- `$Secure/$SDS` repair also OOS (#21); indexes checked.
+
+**(b) Done means**: USN/$Quota structural repair; true $LogFile redo/undo
+replay; EFS key/decrypt pipeline producing plaintext in recover.
+
+**(c) Difficulty/risk**: **Very high** (replay, EFS crypto/keys); USN/quota
+repair **medium–high**. Reset≠replay; do not conflate.
+
+**(d) Deps**: Replay independent of index splits; EFS independent.
+Replay conflicts philosophically with reset-empty strategy.
+
+## 3. Signature carving (PhotoRec-style) — possible R4
+
+**(a) Status / touchpoints**
+- Recover R1–R3 COVERED; **R4 out of scope**.
+- No carve signatures / freelist scanners found.
+
+**(b) Done means**: cluster/signature scan without usable MFT; emit carved
+files + manifest; coexist with R1–R3.
+
+**(c) Difficulty/risk**: **Medium–high** (false positives, fragmentation);
+lower FS-corruption risk (read-only).
+
+**(d) Deps**: Builds on `SectorReader`/rescue; independent of fix/index.
+
+## 4. Deleted-file undeletion
+
+**(a) Status / touchpoints**
+- **DONE in v0.3.0 (MFT-based)**: `recover --deleted` walks free MFT
+  records; extracts under `deleted/` when clusters are still free in
+  `$Bitmap` (resident `$DATA` always eligible). `--deleted-partial`
+  extracts reused clusters as `partial`. Manifest status `deleted`.
+- `$LogFile` / `$UsnJrnl` hint-based undeletion still OUT OF SCOPE.
+- `$LogFile` remains inspect/reset only.
+
+**(b) Done means**: MFT-based free-record recover with meticulous bitmap
+gate (covered); optional journal/USN hints (still future).
+
+**(c) Difficulty/risk**: **Medium** for MFT path (bitmap reuse checks);
+journal hints remain **High**.
+
+**(d) Deps**: Soft know-how from #2 USN/LogFile for future hints; must
+stay RO (#5).
+
+## 5. Writing to source volume during recovery
+
+**(a) Status / touchpoints**
+- **Intentionally enforced RO**: README Recovery; recover CLI; writes only
+  to `--output`. Contrast: `fix --yes` is the only source writer.
+
+**(b) Done means** (if ever): deliberate in-place recovery writes with
+safety rails — currently a **hard non-goal**, not a missing feature.
+
+**(c) Difficulty/risk**: **Extreme** product/safety risk; flips trust model.
+
+**(d) Deps**: Would undermine #3/#4 RO guarantees.
+
+## Cross-deps summary
+
+```
+#1 index parent splits ──DONE──► $I30 bitmap grow / alloc (v0.2.0)
+#1 remaining ──needs──► $ATTRIBUTE_LIST spill for full INDEX_ROOT
+#2 LogFile replay ──≠── reset (plan_reset_logfile)
+#2 EFS ──touches──► recover encrypted skip path
+#3 R4 carve ──uses──► recover reader; ──||── #1/#2
+#4 MFT undelete ──DONE──► recover --deleted / --deleted-partial (v0.3.0)
+#4 journal hints ──RO──► #5; soft know-how from #2 USN/LogFile
+#5 source writes in recover ──forbidden──► keeps #3/#4 safe
+```

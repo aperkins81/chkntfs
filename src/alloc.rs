@@ -158,6 +158,21 @@ pub fn index_block_disk_offset(
     Ok(lcn * cluster + run_off * cluster)
 }
 
+/// Plan for growing a directory's `$I30` bitmap so a new index VCN bit fits.
+#[derive(Debug)]
+pub struct PlannedI30BitmapGrow {
+    /// Absolute disk writes for bitmap content (`offset`, old bytes, new bytes).
+    pub content_writes: Vec<(u64, Vec<u8>, Vec<u8>)>,
+    /// Volume `$Bitmap` bits set for newly allocated bitmap clusters.
+    pub volume_bitmap_writes: Vec<(u64, u8, u8)>,
+    /// Non-resident `$I30` bitmap: new runlist to patch into the attribute.
+    pub bitmap_runs: Option<Vec<Run>>,
+    pub bitmap_record_number: u64,
+    pub bitmap_attr_offset: usize,
+    /// Resident grow: full new bitmap content (caller patches the MFT record).
+    pub resident_new_content: Option<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub struct PlannedIndexBlockAlloc {
     pub new_vcn: u64,
@@ -170,13 +185,164 @@ pub struct PlannedIndexBlockAlloc {
     pub i30_bitmap_write: Option<(u64, u8, u8)>,
     /// New runlist when allocation was extended; `None` if VCN already mapped.
     pub extended_runs: Option<Vec<Run>>,
+    /// When the `$I30` bitmap itself must grow to hold the new VCN bit.
+    pub i30_bitmap_grow: Option<PlannedI30BitmapGrow>,
+}
+
+/// Grow `$I30` bitmap so bit `new_vcn` exists, with that bit set.
+///
+/// Resident: expands content inside the attribute / record free space when
+/// possible. Non-resident: allocates a new cluster and extends the runlist.
+fn plan_grow_i30_bitmap(
+    vol: &NtfsVolume,
+    records: &[MftRecord],
+    new_vcn: u64,
+    avoid: &mut Vec<u64>,
+) -> Result<Option<PlannedI30BitmapGrow>> {
+    let Some(attr) = find_i30_bitmap(records) else {
+        return Ok(None);
+    };
+    let old = vol.read_attr_data_all(&attr)?;
+    let byte_i = (new_vcn / 8) as usize;
+    let bit = (new_vcn % 8) as u8;
+    let needed_len = byte_i + 1;
+    if needed_len <= old.len() {
+        // Should have been handled by the non-grow path.
+        return Ok(None);
+    }
+    let mut new_content = vec![0u8; needed_len];
+    new_content[..old.len()].copy_from_slice(&old);
+    new_content[byte_i] |= 1 << bit;
+
+    match &attr.data {
+        AttrData::Resident(_) => {
+            let content_ofs = u16::from_le_bytes(
+                attr.record.raw[attr.offset + 20..attr.offset + 22]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let attr_len = u32::from_le_bytes(
+                attr.record.raw[attr.offset + 4..attr.offset + 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let room_in_attr = attr_len.saturating_sub(content_ofs);
+            if needed_len <= room_in_attr {
+                // Content grows inside existing attribute padding.
+                let rec_off = vol.record_offset(attr.record.number)?;
+                let disk = rec_off + (attr.offset + content_ofs) as u64;
+                let mut old_bytes = vec![0u8; needed_len];
+                old_bytes[..old.len()].copy_from_slice(&old);
+                return Ok(Some(PlannedI30BitmapGrow {
+                    content_writes: vec![(disk, old_bytes, new_content.clone())],
+                    volume_bitmap_writes: vec![],
+                    bitmap_runs: None,
+                    bitmap_record_number: attr.record.number,
+                    bitmap_attr_offset: attr.offset,
+                    resident_new_content: Some(new_content),
+                }));
+            }
+            // Try expanding the attribute into free space before the end marker
+            // when this attribute is last (common for small directories).
+            let new_attr_len = (content_ofs + needed_len + 7) & !7;
+            let next = attr.offset + attr_len;
+            if next + 4 > attr.record.raw.len() {
+                return Ok(None);
+            }
+            let next_type = u32::from_le_bytes(
+                attr.record.raw[next..next + 4].try_into().unwrap(),
+            );
+            if next_type != 0xFFFF_FFFF {
+                return Ok(None); // not last attribute — decline
+            }
+            let end_needed = attr.offset + new_attr_len + 4; // + end marker
+            if end_needed > attr.record.raw.len() {
+                return Ok(None);
+            }
+            // Caller rewrites the whole attribute via resident_new_content +
+            // attr length patch; no separate content_writes (record USA).
+            Ok(Some(PlannedI30BitmapGrow {
+                content_writes: vec![],
+                volume_bitmap_writes: vec![],
+                bitmap_runs: None,
+                bitmap_record_number: attr.record.number,
+                bitmap_attr_offset: attr.offset,
+                resident_new_content: Some(new_content),
+            }))
+        }
+        AttrData::NonResident { runlist, .. } => {
+            let cluster = vol.bytes_per_cluster() as usize;
+            let old_alloc_clusters = runlist::total_vcn_length(runlist);
+            let new_clusters = ((needed_len + cluster - 1) / cluster) as u64;
+            let mut volume_bitmap_writes = Vec::new();
+            let mut runs = runlist.clone();
+            let mut content_writes = Vec::new();
+
+            if new_clusters > old_alloc_clusters {
+                for _ in 0..(new_clusters - old_alloc_clusters) {
+                    let Some(lcn) = find_free_cluster(vol, avoid)? else {
+                        return Ok(None);
+                    };
+                    avoid.push(lcn);
+                    if let Some(w) = plan_set_volume_bitmap_bit(vol, lcn)? {
+                        volume_bitmap_writes.push(w);
+                    }
+                    runlist::append_run(&mut runs, lcn, 1);
+                    // New cluster starts zeroed on disk; write zeros for safety.
+                    let disk = lcn * vol.bytes_per_cluster();
+                    content_writes.push((disk, vec![0u8; cluster], vec![0u8; cluster]));
+                }
+            }
+
+            // Overlay the grown bitmap onto the attribute's address space.
+            // Write only the tail that changed (from old.len() onward), plus
+            // the byte that receives the new VCN bit when it falls in old range
+            // (it doesn't — byte_i >= old.len()).
+            for bi in old.len()..needed_len {
+                let disk = attr_byte_disk_offset(vol, &attr, bi as u64).or_else(|_| {
+                    // Byte falls in the newly appended region: map via new runs.
+                    let vcn = (bi as u64) / vol.bytes_per_cluster();
+                    let within = (bi as u64) % vol.bytes_per_cluster();
+                    let (lcn, run_off) = runlist::vcn_to_lcn(&runs, vcn).ok_or(
+                        NtfsError::Parse("grown bitmap byte outside new runlist".into()),
+                    )?;
+                    let lcn = lcn.ok_or(NtfsError::Parse(
+                        "grown bitmap byte in sparse region".into(),
+                    ))?;
+                    Ok(lcn * vol.bytes_per_cluster() + run_off * vol.bytes_per_cluster() + within)
+                })?;
+                // If we already planned a whole-cluster zero write, patch that
+                // buffer instead of adding a conflicting single-byte write.
+                let mut merged = false;
+                for (off, _old, new) in &mut content_writes {
+                    if disk >= *off && disk < *off + new.len() as u64 {
+                        new[(disk - *off) as usize] = new_content[bi];
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    content_writes.push((disk, vec![0u8], vec![new_content[bi]]));
+                }
+            }
+
+            Ok(Some(PlannedI30BitmapGrow {
+                content_writes,
+                volume_bitmap_writes,
+                bitmap_runs: Some(runs),
+                bitmap_record_number: attr.record.number,
+                bitmap_attr_offset: attr.offset,
+                resident_new_content: None,
+            }))
+        }
+    }
 }
 
 /// Allocate one new index-block VCN for a large directory.
 ///
 /// Prefers a clear bit inside the already-mapped VCN range. Otherwise extends
-/// the allocation by `clusters_per_index_block` free volume clusters when the
-/// next VCN index bit is free inside the existing `$I30` bitmap (no bitmap grow).
+/// the allocation by `clusters_per_index_block` free volume clusters. When the
+/// next VCN bit falls past the end of `$I30` bitmap, plans a bitmap grow.
 pub fn plan_new_index_block(
     vol: &NtfsVolume,
     records: &[MftRecord],
@@ -212,19 +378,14 @@ pub fn plan_new_index_block(
             volume_bitmap_writes: vec![],
             i30_bitmap_write,
             extended_runs: None,
+            i30_bitmap_grow: None,
         }));
     }
 
-    // Extend: need next VCN bit free in bitmap (bit must exist in current bytes).
+    // Extend allocation: next VCN is covered_vcns.
     let new_vcn = covered_vcns;
     let byte_i = (new_vcn / 8) as usize;
     let bit = (new_vcn % 8) as u8;
-    if byte_i >= bitmap.len() {
-        return Ok(None); // would grow $I30 bitmap
-    }
-    if bitmap[byte_i] & (1 << bit) != 0 {
-        return Ok(None);
-    }
 
     let mut avoid = Vec::new();
     let mut volume_bitmap_writes = Vec::new();
@@ -244,10 +405,22 @@ pub fn plan_new_index_block(
         runlist::append_run(&mut runs, lcn, 1);
     }
     let first_lcn = first_lcn.unwrap();
-    let old_b = bitmap[byte_i];
-    let new_b = old_b | (1 << bit);
-    let i30_bitmap_write =
-        i30_bitmap_byte_disk_offset(vol, records, byte_i)?.map(|off| (off, old_b, new_b));
+
+    let (i30_bitmap_write, i30_bitmap_grow) = if byte_i < bitmap.len() {
+        if bitmap[byte_i] & (1 << bit) != 0 {
+            return Ok(None);
+        }
+        let old_b = bitmap[byte_i];
+        let new_b = old_b | (1 << bit);
+        let w = i30_bitmap_byte_disk_offset(vol, records, byte_i)?.map(|off| (off, old_b, new_b));
+        (w, None)
+    } else {
+        // Grow `$I30` bitmap so the new VCN bit exists (volume bits stay in grow).
+        match plan_grow_i30_bitmap(vol, records, new_vcn, &mut avoid)? {
+            Some(grow) => (None, Some(grow)),
+            None => return Ok(None),
+        }
+    };
 
     Ok(Some(PlannedIndexBlockAlloc {
         new_vcn,
@@ -257,7 +430,74 @@ pub fn plan_new_index_block(
         volume_bitmap_writes,
         i30_bitmap_write,
         extended_runs: Some(runs),
+        i30_bitmap_grow,
     }))
+}
+
+/// Patch a resident `$I30` bitmap attribute in an MFT record buffer to hold
+/// `new_content`, growing the attribute length when it is the last attribute
+/// before the end marker. Also updates the record's used size.
+pub fn patch_resident_i30_bitmap(
+    record_raw: &mut [u8],
+    attr_offset: usize,
+    new_content: &[u8],
+) -> Result<()> {
+    if attr_offset + 22 > record_raw.len() || record_raw[attr_offset + 8] != 0 {
+        return Err(NtfsError::Parse("not a resident $I30 bitmap".into()));
+    }
+    let content_ofs = u16::from_le_bytes(
+        record_raw[attr_offset + 20..attr_offset + 22]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let old_attr_len = u32::from_le_bytes(
+        record_raw[attr_offset + 4..attr_offset + 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let new_attr_len = (content_ofs + new_content.len() + 7) & !7;
+    if new_attr_len > old_attr_len {
+        let next = attr_offset + old_attr_len;
+        if next + 4 > record_raw.len() {
+            return Err(NtfsError::Parse("resident bitmap grow: no end marker room".into()));
+        }
+        let next_type =
+            u32::from_le_bytes(record_raw[next..next + 4].try_into().unwrap());
+        if next_type != 0xFFFF_FFFF {
+            return Err(NtfsError::Parse(
+                "resident bitmap grow: attribute is not last".into(),
+            ));
+        }
+        if attr_offset + new_attr_len + 4 > record_raw.len() {
+            return Err(NtfsError::Parse(
+                "resident bitmap grow: overflows MFT record".into(),
+            ));
+        }
+        // Shift end marker out; clear newly claimed attribute bytes first.
+        for b in &mut record_raw[attr_offset + old_attr_len..attr_offset + new_attr_len] {
+            *b = 0;
+        }
+        record_raw[attr_offset + new_attr_len..attr_offset + new_attr_len + 4]
+            .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        record_raw[attr_offset + 4..attr_offset + 8]
+            .copy_from_slice(&(new_attr_len as u32).to_le_bytes());
+        let used = attr_offset + new_attr_len + 4;
+        record_raw[24..28].copy_from_slice(&(((used + 7) & !7) as u32).to_le_bytes());
+    } else if content_ofs + new_content.len() > old_attr_len {
+        return Err(NtfsError::Parse(
+            "resident bitmap grow: content exceeds attribute".into(),
+        ));
+    }
+    record_raw[attr_offset + 16..attr_offset + 20]
+        .copy_from_slice(&(new_content.len() as u32).to_le_bytes());
+    if attr_offset + content_ofs + new_content.len() > record_raw.len() {
+        return Err(NtfsError::Parse(
+            "resident bitmap grow: content write overflows record".into(),
+        ));
+    }
+    record_raw[attr_offset + content_ofs..attr_offset + content_ofs + new_content.len()]
+        .copy_from_slice(new_content);
+    Ok(())
 }
 
 /// Patch a non-resident attribute's runlist in an MFT record buffer if the
@@ -322,5 +562,40 @@ mod tests {
     fn free_vcn_none_when_full() {
         let bm = vec![0xFFu8];
         assert_eq!(find_free_index_vcn(&bm, 8), None);
+    }
+
+    #[test]
+    fn resident_bitmap_patch_grows_last_attr() {
+        // Minimal fake MFT record: USA + one resident $BITMAP "$I30" + end.
+        let mut rec = vec![0u8; 256];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&0x30u16.to_le_bytes()); // usa_ofs
+        rec[6..8].copy_from_slice(&2u16.to_le_bytes());
+        rec[20..22].copy_from_slice(&0x38u16.to_le_bytes()); // first attr
+        let attr_off = 0x38usize;
+        // Resident attr: type BITMAP, len 0x28, name "I30", content 1 byte at +0x20.
+        rec[attr_off..attr_off + 4].copy_from_slice(&0xB0u32.to_le_bytes());
+        rec[attr_off + 4..attr_off + 8].copy_from_slice(&0x28u32.to_le_bytes());
+        rec[attr_off + 8] = 0;
+        rec[attr_off + 9] = 3; // name len
+        rec[attr_off + 10..attr_off + 12].copy_from_slice(&0x18u16.to_le_bytes());
+        rec[attr_off + 16..attr_off + 20].copy_from_slice(&1u32.to_le_bytes());
+        rec[attr_off + 20..attr_off + 22].copy_from_slice(&0x20u16.to_le_bytes());
+        // name I30 at +0x18
+        for (i, u) in [b'I' as u16, b'3' as u16, b'0' as u16].iter().enumerate() {
+            rec[attr_off + 0x18 + i * 2..attr_off + 0x1A + i * 2]
+                .copy_from_slice(&u.to_le_bytes());
+        }
+        rec[attr_off + 0x20] = 0x01; // bit 0 set
+        rec[attr_off + 0x28..attr_off + 0x2C].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let new_content = vec![0x01u8, 0x01u8]; // grow to 2 bytes
+        patch_resident_i30_bitmap(&mut rec, attr_off, &new_content).unwrap();
+        let new_len = u32::from_le_bytes(rec[attr_off + 4..attr_off + 8].try_into().unwrap());
+        assert!(new_len >= 0x28);
+        let clen = u32::from_le_bytes(rec[attr_off + 16..attr_off + 20].try_into().unwrap());
+        assert_eq!(clen, 2);
+        let coff = u16::from_le_bytes(rec[attr_off + 20..attr_off + 22].try_into().unwrap()) as usize;
+        assert_eq!(&rec[attr_off + coff..attr_off + coff + 2], &[0x01, 0x01]);
     }
 }
