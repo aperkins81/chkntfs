@@ -15,3 +15,6 @@ dist/aur/src/
 # Local Cursor notes/rules (not published)
 .cursor/
 tests/fixtures/ads_zone.expected
+
+# TUI/CLI rescue output (user data — never publish)
+recover-out/

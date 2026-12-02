@@ -210,7 +210,7 @@ Permission denied on open no longer exits the TUI: the ticker shows a
 | `D` / `R` / `M` | recover deleted / carve(+frag) / mft-carve (uses image when complete) |
 | `1`–`8` | toggles: rescue, deep, frag, hints, partial, budget, hash, dry |
 | `O` | cycle output directory |
-| `S` / `P` | stop / pause (stop during image/recover; pause between fix batches) |
+| `S` / `P` | stop / pause (stop during image/recover/carve; pause between fix batches) |
 | `V` | browse recovered tree (manifest status); `Enter` detail |
 | `Z` / `L` / `Q` | zoom grid / log pane / quit |
 

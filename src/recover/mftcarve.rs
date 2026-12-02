@@ -1106,7 +1106,7 @@ pub fn carve_mft_with_stop<R: SectorReader>(
     // numbered; otherwise carve all clusters (bitmap unknown).
     if opts.carve {
         let bits = load_carved_bitmap(&vol, &number_to_rec, &recs);
-        super::carve::carve_clusters_with(&vol, opts, &mut manifest, bits, sink)?;
+        super::carve::carve_clusters_with(&vol, opts, &mut manifest, bits, sink, stop)?;
     }
 
     let (mpath, mut stats) = manifest.finish()?;

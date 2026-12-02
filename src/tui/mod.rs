@@ -877,8 +877,12 @@ fn run_live<T: Send>(
                 use crossterm::event::KeyCode;
                 match key.code {
                     KeyCode::Char('s' | 'p' | 'q') | KeyCode::Esc => {
-                        stop.store(true, Ordering::Relaxed);
-                        live.note("stopping — progress is saved; run again to resume");
+                        let already = stop.swap(true, Ordering::Relaxed);
+                        live.note(if already {
+                            "already stopping — waiting for the current phase to reach its checkpoint"
+                        } else {
+                            "stopping — progress is saved; run again to resume"
+                        });
                     }
                     _ => {}
                 }
@@ -964,8 +968,9 @@ fn run_recover_ui(
 
 /// `A`: one-shot auto-rescue (`probe → optional image → recover`) via
 /// [`crate::rescue::run_rescue_on`]. Prefers a completed `disk.img` the same
-/// way the CLI rescue path / D/R/M do. The rescue pipeline does not yet honor
-/// cooperative stop — `S` sets the flag but A is non-interruptible in v0.15.
+/// way the CLI rescue path / D/R/M do. `S`/`P`/`Q` cooperatively stop the
+/// image and recover phases (between blocks/records/cluster chunks); the
+/// short probe phase runs to completion.
 fn run_auto_rescue_ui(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut AppState,
@@ -977,6 +982,7 @@ fn run_auto_rescue_ui(
     detect_image(app);
     let device = app.drives[app.drive_idx].clone();
     let output = app.output.clone();
+    let stop = std::sync::Arc::clone(&app.stop);
 
     app.busy = true;
     app.tree_view = false;
@@ -993,7 +999,7 @@ fn run_auto_rescue_ui(
     let live = Live::new(app, None);
     live.note("auto-rescue: starting probe …");
     let result = run_live(terminal, app, &live, || {
-        crate::rescue::run_rescue_on(&device, output)
+        crate::rescue::run_rescue_on(&device, output, Some(stop.as_ref()))
     })?;
     live.sync(app);
     app.eta_secs = None;

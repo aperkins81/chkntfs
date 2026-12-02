@@ -11,9 +11,12 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 
 use crate::disk::Disk;
-use crate::recover::image::{MapFile, Status};
+use crate::events::NullSink;
+use crate::recover::image::{run_image_with, MapFile, Status};
 use crate::recover::session::{self, RecoverSession};
-use crate::recover::{run_image, run_recover_disk, AdaptiveOptions, ImageOptions, RecoverOptions};
+use crate::recover::{run_recover_disk_stopped, AdaptiveOptions, ImageOptions, RecoverOptions};
+
+use std::sync::atomic::AtomicBool;
 
 use self::probe::{probe_drive, DriveClass};
 
@@ -177,11 +180,17 @@ pub struct RescueSummary {
 /// Never mounts, never writes the source, never invokes `fix`.
 pub fn run_rescue(device: Option<PathBuf>, output: PathBuf) -> Result<RescueSummary> {
     let device = pick_device(device)?;
-    run_rescue_on(&device, output)
+    run_rescue_on(&device, output, None)
 }
 
 /// Pipeline entry with an already-resolved device path (used by tests).
-pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
+/// `stop` (when provided) makes the image and recover phases honor a
+/// cooperative stop request; the short probe phase is not interruptible.
+pub fn run_rescue_on(
+    device: &Path,
+    output: PathBuf,
+    stop: Option<&AtomicBool>,
+) -> Result<RescueSummary> {
     fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
 
     let health_start = match crate::health::probe_detailed(device) {
@@ -259,7 +268,7 @@ pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
                 adaptive,
             };
             let t0 = Instant::now();
-            let st = run_image(&img_opts)?;
+            let st = run_image_with(&img_opts, &NullSink, stop)?;
             image_ms = t0.elapsed().as_millis();
             image_bad = st.bad;
             image_finished = st.finished;
@@ -329,7 +338,7 @@ pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
         if opts.rescue { ", rescue" } else { "" }
     );
     let t0 = Instant::now();
-    let _stats = run_recover_disk(&recover_source, &opts)?;
+    let _stats = run_recover_disk_stopped(&recover_source, &opts, &NullSink, stop)?;
     let recover_ms = t0.elapsed().as_millis();
 
     let summary = RescueSummary {

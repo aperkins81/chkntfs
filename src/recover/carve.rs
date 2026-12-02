@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
@@ -871,7 +872,7 @@ pub fn carve_free_clusters<R: SectorReader>(
     opts: &RecoverOptions,
     manifest: &mut ManifestWriter,
 ) -> anyhow::Result<u64> {
-    carve_free_clusters_with(vol, opts, manifest, &NullSink)
+    carve_free_clusters_with(vol, opts, manifest, &NullSink, None)
 }
 
 pub fn carve_free_clusters_with<R: SectorReader>(
@@ -879,9 +880,10 @@ pub fn carve_free_clusters_with<R: SectorReader>(
     opts: &RecoverOptions,
     manifest: &mut ManifestWriter,
     sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
 ) -> anyhow::Result<u64> {
     let bitmap = load_bitmap_bits(vol);
-    carve_clusters_with(vol, opts, manifest, bitmap, sink)
+    carve_clusters_with(vol, opts, manifest, bitmap, sink, stop)
 }
 
 /// Like [`carve_free_clusters_with`], but the caller supplies the `$Bitmap`
@@ -893,6 +895,7 @@ pub fn carve_clusters_with<R: SectorReader>(
     manifest: &mut ManifestWriter,
     bitmap: Option<Vec<u8>>,
     sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
 ) -> anyhow::Result<u64> {
     sink.emit(ProgressEvent::PhaseStart { name: "carve" });
     super::session::record_phase(opts, "carve");
@@ -912,9 +915,23 @@ pub fn carve_clusters_with<R: SectorReader>(
     }
     let free_list: Vec<u64> = if frag_active {
         let bits = bitmap.as_ref().expect("checked above");
-        (1..total_clusters)
-            .filter(|&lcn| !bit_allocated(bits, lcn))
-            .collect()
+        // Manual loop so a stop request during the (potentially huge, one
+        // entry per free cluster) pool build is honored without scanning a
+        // single data cluster.
+        let mut list = Vec::new();
+        for lcn in 1..total_clusters {
+            if lcn.is_multiple_of(1 << 20) && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                eprintln!(
+                    "carve stopped during candidate-pool build \
+                     (manifest kept; re-run to resume)"
+                );
+                return Ok(0);
+            }
+            if !bit_allocated(bits, lcn) {
+                list.push(lcn);
+            }
+        }
+        list
     } else {
         Vec::new()
     };
@@ -938,6 +955,16 @@ pub fn carve_clusters_with<R: SectorReader>(
     let mut cluster_buf = vec![0u8; cluster as usize];
 
     while lcn < total_clusters {
+        // Cooperative stop: a relaxed atomic load per cluster is negligible
+        // next to the disk read below, so S/P/Q take effect within one
+        // cluster instead of after a whole-volume scan.
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            eprintln!(
+                "carve stopped at LCN {lcn} of {total_clusters} \
+                 (manifest kept; re-run to resume)"
+            );
+            break;
+        }
         if lcn.is_multiple_of(4096) {
             sink.emit(ProgressEvent::ClusterRange {
                 start: lcn,
@@ -1571,6 +1598,78 @@ mod tests {
         assert!(man.contains("\"carved\""));
         let _ = fs::remove_dir_all(&out1);
         let _ = fs::remove_dir_all(&out2);
+    }
+
+    #[test]
+    fn carve_honors_stop_before_scanning() {
+        // Stop already requested: the scan loop must bail before reading a
+        // single data cluster, even though a JPEG signature sits at LCN 1.
+        let cluster = 4096usize;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        jpeg.extend_from_slice(&rand_bytes(64, 111));
+        jpeg.extend_from_slice(&rand_bytes(cluster + 512 - jpeg.len() - 2, 113));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let mut img = vec![0u8; cluster * 8];
+        img[cluster..cluster + jpeg.len()].copy_from_slice(&jpeg);
+
+        let out = std::env::temp_dir().join("chkntfs_carve_stop_pre");
+        let _ = fs::remove_dir_all(&out);
+        let vol = RecoverVolume::from_discovered(
+            MemImage::new(img),
+            empty_layout(cluster as u64),
+        );
+        let opts = test_opts(&out, false, None);
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        let stop = AtomicBool::new(true);
+        let n =
+            carve_free_clusters_with(&vol, &opts, &mut manifest, &NullSink, Some(&stop)).unwrap();
+        assert_eq!(n, 0);
+        let (_, stats) = manifest.finish().unwrap();
+        assert_eq!(stats.carved, 0);
+        assert!(!out.join("carved/jpeg/00001.jpg").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn carve_honors_stop_mid_scan() {
+        // Stop set by the sink at the first progress event (LCN 4096): the
+        // JPEG at LCN 1 is already carved, the one at LCN 6000 must not be.
+        let cluster = 4096usize;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        jpeg.extend_from_slice(&rand_bytes(64, 111));
+        jpeg.extend_from_slice(&rand_bytes(cluster + 512 - jpeg.len() - 2, 113));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let mut img = vec![0u8; cluster * 8192];
+        img[cluster..cluster + jpeg.len()].copy_from_slice(&jpeg);
+        img[cluster * 6000..cluster * 6000 + jpeg.len()].copy_from_slice(&jpeg);
+
+        let out = std::env::temp_dir().join("chkntfs_carve_stop_mid");
+        let _ = fs::remove_dir_all(&out);
+        let vol = RecoverVolume::from_discovered(
+            MemImage::new(img),
+            empty_layout(cluster as u64),
+        );
+        let opts = test_opts(&out, false, None);
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+
+        struct StopOnProgress<'a>(&'a AtomicBool);
+        impl ProgressSink for StopOnProgress<'_> {
+            fn emit(&self, event: ProgressEvent) {
+                if let ProgressEvent::ClusterRange { .. } = event {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let sink = StopOnProgress(&stop);
+        let n =
+            carve_free_clusters_with(&vol, &opts, &mut manifest, &sink, Some(&stop)).unwrap();
+        assert_eq!(n, 1, "first JPEG carved before the stop took effect");
+        let (_, stats) = manifest.finish().unwrap();
+        assert_eq!(stats.carved, 1);
+        assert!(out.join("carved/jpeg/00001.jpg").exists());
+        assert!(!out.join("carved/jpeg/00002.jpg").exists());
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]

@@ -14,8 +14,7 @@ pub mod usn;
 
 pub use extract::{run_recover_disk, RecoverOptions};
 pub use partscan::scan_ntfs_volumes;
-// Only the TUI drives recover with an external stop flag.
-#[cfg(feature = "tui")]
+// Used by the TUI live runs and by the CLI rescue pipeline (cooperative stop).
 pub use extract::run_recover_disk_stopped;
 pub use image::{run_image, ImageOptions};
 pub use reader::AdaptiveOptions;
