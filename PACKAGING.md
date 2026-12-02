@@ -2,9 +2,10 @@
 
 ## Runtime dependencies
 
-The `chkntfs` binary only needs `gcc-libs` (and libc). It does **not** link
-against `libntfs-3g`. `ntfs-3g` is listed as an **optdepend** so users can
-mount/probe volumes after repair; fixture scripts also use it.
+The `chkntfs` binary links `glibc` and `libgcc` (`libgcc_s`). It does **not**
+link against `libntfs-3g`, and it does not need the `gcc-libs` meta package.
+`ntfs-3g` is listed as an **optdepend** so users can mount/probe volumes after
+repair; fixture scripts also use it.
 
 ## Prepare upstream for AUR
 
