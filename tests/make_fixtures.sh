@@ -550,6 +550,73 @@ else
   pass "plant-jpeg-frag skipped (bitmap unreadable)"
 fi
 
-rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img" "$FIX/carve.img" "$FIX/carvefrag.img" "$FIX/usn.img" "$FIX/sdsimg.img" "$FIX/sdslost.img" "$FIX/quota.img"
+echo "== scenario X: separate cross-linked clusters"
+truncate -s 32M "$FIX/xlink.img"
+mkntfs -F -f -c 4096 -L xlink "$FIX/xlink.img" >/dev/null
+CLUSTER=$(python3 -c 'import struct,sys; b=open(sys.argv[1],"rb").read(512); print(struct.unpack_from("<H", b, 11)[0]*b[13])' "$FIX/xlink.img")
+MNT=$(mktemp -d /tmp/chkntfs-xlink-XXXX)
+if ntfs-3g -o uid="$(id -u)",gid="$(id -g)" "$FIX/xlink.img" "$MNT" 2>/dev/null; then
+  python3 -c 'import os,sys; n=int(sys.argv[1]); p=sys.argv[2]; open(os.path.join(p,"a.bin"),"wb").write(b"A"*n); open(os.path.join(p,"b.bin"),"wb").write(b"B"*n)' "$CLUSTER" "$MNT"
+  sync
+  if ! fusermount3 -u "$MNT" 2>/dev/null && ! fusermount -u "$MNT" 2>/dev/null; then
+    fail "xlink unmount failed"
+  fi
+  rmdir "$MNT" 2>/dev/null || true
+  python3 tests/corrupt.py "$FIX/xlink.img" crosslink
+  chk=$($BIN check "$FIX/xlink.img" 2>&1 || true)
+  if echo "$chk" | grep -q 'cluster.double-referenced'; then
+    pass "double-referenced cluster reported"
+  else
+    echo "$chk" | tail -30
+    fail "crosslink not reported"
+  fi
+  dry=$($BIN fix "$FIX/xlink.img" --deep </dev/null 2>&1 || true)
+  if echo "$dry" | grep -q 'split-crosslink'; then
+    pass "split-crosslink planned"
+  else
+    echo "$dry" | tail -40
+    fail "split-crosslink not planned"
+  fi
+  fixlog=$($BIN fix "$FIX/xlink.img" --deep --yes </dev/null 2>&1 || true)
+  if echo "$fixlog" | grep -E -q 'refusing|dry-run:' || ! echo "$fixlog" | grep -q 'wrote '; then
+    echo "$fixlog" | tail -40
+    fail "crosslink fix did not write"
+  fi
+  chk2=$($BIN check "$FIX/xlink.img" 2>&1 || true)
+  if echo "$chk2" | grep -q 'cluster.double-referenced'; then
+    echo "$chk2" | tail -30
+    fail "double-ref remains after fix"
+  fi
+  if echo "$chk2" | grep -q 'cluster.crosslinked'; then
+    echo "$chk2" | tail -30
+    fail "referenced-but-unallocated cluster remains after fix"
+  fi
+  pass "double-ref cleared"
+  dry2=$($BIN fix "$FIX/xlink.img" --deep </dev/null 2>&1 || true)
+  if echo "$dry2" | grep -q 'double-referenced clusters present'; then
+    echo "$dry2" | tail -20
+    fail "bitmap repair still skipped after split"
+  fi
+  pass "bitmap repair no longer skipped"
+  MNT=$(mktemp -d /tmp/chkntfs-xlink-XXXX)
+  if ntfs-3g -o uid="$(id -u)",gid="$(id -g)" "$FIX/xlink.img" "$MNT" 2>/dev/null; then
+    python3 -c 'import os,sys; n=int(sys.argv[1]); p=sys.argv[2]; exp=b"A"*n; a=open(os.path.join(p,"a.bin"),"rb").read(); b=open(os.path.join(p,"b.bin"),"rb").read(); raise SystemExit(0 if a==exp and b==exp else 1)' "$CLUSTER" "$MNT" \
+      || fail "shared-cluster bytes not preserved"
+    if ! fusermount3 -u "$MNT" 2>/dev/null && ! fusermount -u "$MNT" 2>/dev/null; then
+      fail "xlink remount unmount failed"
+    fi
+    rmdir "$MNT" 2>/dev/null || true
+    ntfs-3g.probe --readwrite "$FIX/xlink.img" >/dev/null 2>&1 || fail "xlink volume not mountable after fix"
+    pass "both files keep the shared cluster bytes"
+  else
+    rmdir "$MNT" 2>/dev/null || true
+    fail "remount after crosslink fix failed"
+  fi
+else
+  rmdir "$MNT" 2>/dev/null || true
+  pass "cross-link split skipped (ntfs-3g mount unavailable)"
+fi
+
+rm -f "$FIX/dirty.img" "$FIX/boot.img" "$FIX/orphan.img" "$FIX/key.img" "$FIX/lostblk.img" "$FIX/t1.img" "$FIX/f1000.img" "$FIX/bootshred.img" "$FIX/mftshred.img" "$FIX/winname.img" "$FIX/fullleaf.img" "$FIX/deleted.img" "$FIX/reused.img" "$FIX/carve.img" "$FIX/carvefrag.img" "$FIX/usn.img" "$FIX/sdsimg.img" "$FIX/sdslost.img" "$FIX/quota.img" "$FIX/xlink.img"
 rm -rf "$FIX/recover_ads" "$FIX/recover_deleted" "$FIX/recover_reuse_skip" "$FIX/recover_reuse_partial" "$FIX/deleted_expect" "$FIX/recover_carve" "$FIX/recover_carvefrag" "$FIX/recover_carvefrag_budget"
 echo "== all scenarios passed"

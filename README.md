@@ -21,6 +21,7 @@ Commands:
   check    Run consistency checks (read-only)
   fix      Repair problems found on the volume
   recover  Extract files from an unmountable volume (read-only on source)
+  image    Clone a failing drive to an image with a resumable mapfile (read-only on source)
   rescue   Probe → (optional) image → recover in one shot (read-only on source)
   tui      Win98-style Disk Doctor console (cluster map + keyboard recovery)
 ```
@@ -86,6 +87,7 @@ refuses to plan clear-dirty until you fully shut down Windows (`powercfg /h off`
 | `$SDS` rebuild | `--deep`: rewrite `$Secure:$SDS` sorted by security hash with valid offsets (ntfs-3g `secure.c` 16-byte alignment + 256 KiB double-copy rules), heal hash-mangled entries, drop orphan descriptors, and resync `$SII`/`$SDH` (resident roots or index-block trees); files whose descriptor was lost are re-pointed to an equivalent/inherited descriptor via their `$STANDARD_INFORMATION` security_id |
 | quota reaccount | `--deep`: recompute `$Quota $Q` `bytes_used` per owner from the MFT walk and prune dangling `$O` owner-id↔SID map entries |
 | `$Bitmap` repair | set-only: marks referenced-but-unallocated clusters, never frees |
+| separate cross-linked clusters | `--deep`: the lowest in-use MFT record keeps a shared cluster; each later owner gets a byte copy in a newly allocated cluster and a rewritten runlist |
 | `$BadClus` rescan | `--deep --rescan-bad`: re-read clusters listed in `$BadClus:$Bad` and drop ones that now read clean (chkdsk `/b` after cloning to healthy media) |
 | link counts | MFT record link count repaired to match `$FILE_NAME` count |
 | `$STANDARD_INFORMATION` timestamps | zeroed times restored from `$FILE_NAME` (chkdsk parity) |
@@ -263,12 +265,16 @@ cd fuzz && cargo build --bins
 
 ## Out of scope (for now)
 
+The locked command list and the rescue lane that is still allowed to grow
+are in [docs/v1-boundary.md](docs/v1-boundary.md).
+
 - Full `$LogFile` redo/undo transaction replay (reset ≠ replay).
 - EFS decryption; USN journal content rewrite (structural reset/prune only).
 - Inventing `$SDS` descriptor *content* — the v0.9.0 rebuild re-points files
   with lost descriptors to equivalent/inherited descriptors and never
   fabricates ACLs.
 - Writing anything to the source volume during recovery.
+- A model inside the tool: generated file bytes, or an agent choosing repairs.
 
 ## Packaging (AUR)
 

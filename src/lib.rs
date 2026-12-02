@@ -13,6 +13,7 @@ pub mod badclus;
 pub mod boot;
 pub mod check;
 pub mod compress;
+pub mod crosslink;
 pub mod disk;
 pub mod error;
 pub mod events;

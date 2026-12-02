@@ -27,6 +27,7 @@ Modes:
   sds-hash     - mangle the stored hash of the first $SDS descriptor
   sds-lost     - point a user file's SI security_id at a nonexistent id
   quota-usage  - write a bogus bytes_used into the first user $Quota $Q entry
+  crosslink    - point b.bin's only cluster at a.bin's cluster
 """
 import hashlib
 import random
@@ -84,6 +85,95 @@ def fix_usa(raw, bps):
         src = usa_off + i * 2
         out[sector_end - 2:sector_end] = out[src:src + 2]
     return out
+
+def restore_usa(raw, bps):
+    """Inverse of fix_usa: save current sector tails and write the USN back."""
+    out = bytearray(raw)
+    usa_off = u16(out, 4)
+    usa_count = u16(out, 6)
+    if usa_off == 0 or usa_count < 2:
+        return out
+    usn = u16(out, usa_off)
+    for i in range(1, usa_count):
+        tail = i * bps - 2
+        if tail < 0 or tail + 2 > len(out) or usa_off + 2 * i + 2 > len(out):
+            break
+        struct.pack_into("<H", out, usa_off + 2 * i, u16(out, tail))
+        struct.pack_into("<H", out, tail, usn)
+    return out
+
+def _signed_fits(delta, nbytes):
+    bits = nbytes * 8
+    limit = 1 << (bits - 1)
+    return -limit <= delta < limit
+
+def encode_runs(runs):
+    """Encode absolute (lcn_or_None, length) runs, including the terminator."""
+    out = bytearray()
+    prev = 0
+    for lcn, length in runs:
+        len_size = 1
+        while len_size < 8 and length >= (1 << (8 * len_size)):
+            len_size += 1
+        if lcn is None:
+            off_size = 0
+            delta = 0
+        else:
+            delta = lcn - prev
+            prev = lcn
+            off_size = 1
+            while off_size < 8 and not _signed_fits(delta, off_size):
+                off_size += 1
+        out.append((off_size << 4) | len_size)
+        for i in range(len_size):
+            out.append((length >> (8 * i)) & 0xFF)
+        if off_size:
+            for i in range(off_size):
+                out.append((delta >> (8 * i)) & 0xFF)
+    out.append(0)
+    return bytes(out)
+
+def iter_attrs(rec):
+    off = u16(rec, 20)
+    while off + 16 <= len(rec):
+        t = struct.unpack_from("<I", rec, off)[0]
+        ln = struct.unpack_from("<I", rec, off + 4)[0]
+        if t in (0xFFFFFFFF, 0) or ln < 16 or off + ln > len(rec):
+            break
+        yield t, off, ln
+        off += ln
+
+def record_filenames(rec):
+    names = []
+    for t, off, ln in iter_attrs(rec):
+        if t != 0x30 or rec[off + 8] != 0:
+            continue
+        coff = u16(rec, off + 20)
+        base = off + coff
+        if base + 0x42 > len(rec):
+            continue
+        nlen = rec[base + 0x40]
+        start = base + 0x42
+        end = start + nlen * 2
+        if nlen == 0 or end > off + ln or end > len(rec):
+            continue
+        names.append(bytes(rec[start:end]))
+    return names
+
+def single_cluster_data(rec, cluster):
+    """Unnamed non-resident $DATA of exactly one cluster → (attr_off, lcn)."""
+    for t, off, ln in iter_attrs(rec):
+        if t != 0x80 or rec[off + 8] == 0 or rec[off + 9] != 0 or ln < 0x40:
+            continue
+        if struct.unpack_from("<Q", rec, off + 0x30)[0] != cluster:
+            continue
+        rl_ofs = u16(rec, off + 0x20)
+        if rl_ofs < 0x40 or rl_ofs >= ln:
+            continue
+        runs = decode_runlist(bytes(rec[off + rl_ofs:off + ln]))
+        if len(runs) == 1 and runs[0][0] is not None and runs[0][1] == 1:
+            return off, runs[0][0]
+    return None
 
 def main():
     img_path, mode = sys.argv[1], sys.argv[2]
@@ -1345,6 +1435,58 @@ def main():
             f.seek(off)
             f.write(quota)
             print("bogus bytes_used (0xDEADBEEF) planted in the first user $Quota $Q entry")
+            return
+
+        elif mode == "crosslink":
+            # Point b.bin's single data cluster at a.bin's cluster. Both
+            # in-use files then reference one LCN; the cluster still holds
+            # a.bin's bytes. MFT is assumed contiguous, as mkntfs lays it out.
+            want = {
+                "a.bin".encode("utf-16-le"): None,
+                "b.bin".encode("utf-16-le"): None,
+            }
+            img_size = f.seek(0, 2)
+            for n in range(24, 4096):
+                off = rec0_off + n * rec_size
+                if off + rec_size > img_size:
+                    break
+                f.seek(off)
+                raw = bytearray(f.read(rec_size))
+                if raw[0:4] != b"FILE":
+                    continue
+                flags = u16(raw, 22)
+                if not (flags & 0x01) or (flags & 0x02):
+                    continue
+                logical = bytearray(fix_usa(raw, bps))
+                names = record_filenames(logical)
+                for name in want:
+                    if name in names:
+                        data = single_cluster_data(logical, cluster)
+                        if data is None:
+                            raise SystemExit(f"{name!r} is not a one-cluster non-resident file")
+                        want[name] = (n, off, logical, data[0], data[1])
+            missing = [n for n, found in want.items() if found is None]
+            if missing:
+                raise SystemExit(f"crosslink files not found: {missing!r}")
+            a = want["a.bin".encode("utf-16-le")]
+            b = want["b.bin".encode("utf-16-le")]
+            if a[4] == b[4]:
+                raise SystemExit("a.bin and b.bin already share a cluster")
+            logical = b[2]
+            attr_off = b[3]
+            ln = struct.unpack_from("<I", logical, attr_off + 4)[0]
+            rl_ofs = u16(logical, attr_off + 0x20)
+            room = ln - rl_ofs
+            encoded = encode_runs([(a[4], 1)])
+            if len(encoded) > room:
+                raise SystemExit(f"crosslink runlist does not fit ({len(encoded)} > {room})")
+            start = attr_off + rl_ofs
+            logical[start:start + room] = b"\x00" * room
+            logical[start:start + len(encoded)] = encoded
+            on_disk = restore_usa(logical, bps)
+            f.seek(b[1])
+            f.write(on_disk)
+            print(f"crosslinked record {b[0]} LCN {b[4]} -> record {a[0]} LCN {a[4]}")
             return
 
         raise SystemExit(f"unknown mode {mode}")

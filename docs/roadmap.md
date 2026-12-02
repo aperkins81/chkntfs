@@ -75,6 +75,26 @@ does not re-read the prefix. Spec: `docs/v019-carve-resume-plan.md`.
 
 ---
 
+## Cross-linked clusters
+
+`fix --deep` separates a cluster referenced by more than one in-use file.
+The lowest MFT record keeps the LCN. Each later owner gets a byte copy in a
+freshly allocated cluster, a rewritten runlist, and a `$Bitmap` bit for the
+copy. The split is skipped when a run extends past the volume, a shared
+cluster is listed in `$BadClus`, or an owner is compressed, encrypted, or
+sparse. Included with the v1 polish. No version bump yet.
+
+---
+
+## v1 boundary (current)
+
+Check and fix are frozen. Rescue may still grow as more ways to copy bytes
+off an old or dying disk. The command list, the non-goals, and the closed
+polish queue (cross-link, man page, spec row 14, 28-scenario fixture
+baseline) are in `docs/v1-boundary.md`. No version bump in this change.
+
+---
+
 ## v0.13.0 — one-command auto rescue (shipped)
 
 `chkntfs rescue [DEVICE] --output DIR` — zero-decision recovery for old

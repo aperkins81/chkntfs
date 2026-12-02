@@ -39,7 +39,7 @@ structure matrix below; intentional non-goals unchanged.
 | 11 | `$LogFile` restart pages | COVERED (report); full replay OUT OF SCOPE |
 | 12 | `$AttrDef` conformance | COVERED |
 | 13 | `$UpCase` collation | COVERED |
-| 14 | Cluster accounting vs `$Bitmap` | COVERED (+ set-only repair) |
+| 14 | Cluster accounting vs `$Bitmap` | COVERED (+ set-only repair; `fix --deep` splits a doubly referenced cluster: the lowest in-use record keeps it, each later owner gets a byte copy and a rewritten runlist; leaked clusters stay allocated) |
 | 15 | `$STANDARD_INFORMATION` | COVERED (presence + timestamp repair) |
 | 16 | `$FILE_NAME` parents / orphans | COVERED |
 | 17 | Directory index B+ trees | COVERED (check + deep fix incl. recursive splits) |
@@ -69,8 +69,12 @@ structure matrix below; intentional non-goals unchanged.
 
 ## Remaining gaps (intentional)
 
+Held there on purpose. The command freeze and the open rescue lane are
+`docs/v1-boundary.md`.
+
 - Full `$LogFile` transaction replay, EFS decrypt, USN content replay,
   `$SDS` descriptor-content invention
+- A model inside the tool (generated file bytes, or an agent choosing repairs)
 
 ## Validation
 

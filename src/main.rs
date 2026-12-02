@@ -6,6 +6,7 @@ mod badclus;
 mod boot;
 mod check;
 mod compress;
+mod crosslink;
 mod disk;
 mod error;
 mod events;

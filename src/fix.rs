@@ -2591,6 +2591,7 @@ pub fn plan_deep_fixes(vol: &NtfsVolume, plan: &mut FixPlan, rescan_bad: bool) -
     deep_found000(vol, plan, &scan, &upcase)?;
     deep_link_counts(vol, plan, &scan)?;
     deep_si_timestamps(vol, plan, &scan)?;
+    crate::crosslink::plan_split(vol, plan)?;
     deep_bitmap_repair(vol, plan)?;
     deep_boot_checksum(vol, plan)?;
     deep_view_indexes(vol, plan, &scan)?;

@@ -58,7 +58,11 @@ $Secure:$SDS descriptor stream with valid offsets, resync
 $SII/$SDH, drop orphan descriptors, re-point files whose descriptor
 was lost to equivalent/inherited descriptors), quota reaccount
 (recompute $Quota $Q bytes_used, prune dangling $O map entries),
-and related structural repairs.
+cross-link separation (the lowest in-use MFT record keeps a shared
+cluster; each later owner gets a byte copy in a newly allocated cluster
+and a rewritten runlist), set-only $Bitmap repair (marks
+referenced-but-unallocated clusters, never frees them), link-count
+repair, and $STANDARD_INFORMATION timestamps restored from $FILE_NAME.
 .B \-\-rescan\-bad
 (requires
 .BR \-\-deep )

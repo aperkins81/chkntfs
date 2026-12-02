@@ -1,6 +1,9 @@
 # Out-of-scope status map (README)
 
 Generated from codebase + docs/spec-gaps.md + docs/rea-findings.md.
+The v1 freeze (locked commands, non-goals, open rescue lane) is
+`docs/v1-boundary.md`. A model inside the tool is a non-goal, same as
+writing the source volume during recover.
 
 ## 1. Recursive index parent splits / INDEX_ROOT→allocation
 
@@ -50,7 +53,7 @@ bitmap/runlist, mountability; corruption risk if wrong.
 
 **(b) Done means**: structural USN reset, view-index prune, full `$SDS`
 rebuild/resync, quota reaccounting (covered); true $LogFile redo/undo
-replay and EFS decrypt remain future/non-goals.
+replay and EFS decrypt remain non-goals (see `docs/v1-boundary.md`).
 
 **(c) Difficulty/risk**: **Very high** (replay, EFS crypto/keys); structural
 USN/view prune **medium**. Reset≠replay; do not conflate.
