@@ -309,8 +309,8 @@ fn draw_legend(frame: &mut Frame, area: Rect) {
 
 fn draw_actions(frame: &mut Frame, area: Rect) {
     let lines = vec![
-        Line::from("[C]heck  f[I]x --yes  [D] deleted  ca[R]ve  [M]ft-carve  [G] image  [A]uto-rescue"),
-        Line::from("[S]/P] stop  [O]utput  [V]iew tree  [L]og  [Z]oom"),
+        Line::from("[C]heck  f[I]x --yes  [D] deleted  ca[R]ve  [M]ft-carve  [G] image"),
+        Line::from("[A]uto-rescue  [S]top/[P]ause  [O]utput  [V]iew tree  [L]og  [Z]oom"),
     ];
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -467,7 +467,11 @@ mod tests {
         }));
         assert!(one_line(&rows, 17).contains("allocated"));
         assert!(one_line(&rows, 18).contains("[C]heck"));
-        assert!(one_line(&rows, 19).contains("[S]/P] stop"));
+        // Full shortcut labels fit inside the frame at 80 columns (no clipping)
+        // and the stop/pause binding is spelled out.
+        assert!(one_line(&rows, 19).contains("[A]uto-rescue"));
+        assert!(one_line(&rows, 19).contains("[S]top/[P]ause"));
+        assert!(one_line(&rows, 19).contains("[Z]oom"));
         assert!(one_line(&rows, 20).contains("[1]rescue:"));
         assert!(one_line(&rows, 22).contains("idle"));
     }
