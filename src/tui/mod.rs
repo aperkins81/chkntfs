@@ -557,7 +557,7 @@ fn event_loop(
         // Keep grid geometry roughly matched to the terminal.
         let size = terminal.size()?;
         let cols = size.width.saturating_sub(2).max(10) as usize;
-        let rows = size.height.saturating_sub(17).max(4) as usize;
+        let rows = size.height.saturating_sub(10).max(4) as usize;
         if app.grid.cols != cols || app.grid.rows != rows {
             app.grid.resize(cols, rows);
         }
