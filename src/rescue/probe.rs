@@ -1,6 +1,6 @@
 //! Drive health probing for the auto-rescue pipeline (v0.13).
 //!
-//! [`probe_reader`] samples a source through a short-timeout
+//! [`probe_reader_outcome`] samples a source through a short-timeout
 //! [`AdaptiveReader`] — boot sector, first `$MFT` sectors, 8 scattered sample
 //! sectors, and a 1 MiB sequential tail — and classifies the drive:
 //!
@@ -9,6 +9,11 @@
 //!   that stalled past the timeout but answered
 //! * [`DriveClass::Dying`]    — any hard (unrecovered) error, or more than 2
 //!   timeout trips
+//!
+//! A read failing with ENODEV (19) / ENXIO (6) means the *device vanished*
+//! mid-probe (unplug / USB yank): the outcome reports [`DriveClass::Dying`]
+//! with `device_gone: true` — a distinct device-disappeared reason, never
+//! counted as a stall or an ordinary EIO hard error.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -73,18 +78,48 @@ impl std::fmt::Display for DriveClass {
     }
 }
 
-/// Probe a block device or image file with the standard short timeout.
-pub fn probe_drive(path: &Path) -> anyhow::Result<DriveClass> {
-    let disk = Disk::open_ro(path)?;
-    Ok(probe_reader(disk, PROBE_TIMEOUT_MS))
+/// Probe classification plus the distinct device-disappeared reason.
+/// ENODEV (19) / ENXIO (6) reads mean the drive vanished mid-probe —
+/// classified [`DriveClass::Dying`] with `device_gone: true`, unlike EIO
+/// hard errors or timeout stalls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    pub class: DriveClass,
+    /// True when a read failed with ENODEV/ENXIO: the device disappeared.
+    pub device_gone: bool,
 }
 
-/// Classification rule (matrix unit-tested on its own): any hard error or
-/// more than [`TRIPS_DYING`] timeout trips is [`DriveClass::Dying`]; anything
-/// that needed a retry or stalled once is [`DriveClass::Degraded`]; only a
-/// flawless probe is [`DriveClass::Stable`].
-pub(crate) fn classify(hard_error: bool, recovered_after_retry: bool, trips: u32) -> DriveClass {
-    if hard_error || trips > TRIPS_DYING {
+/// ENODEV (19) / ENXIO (6): the device disappeared mid-probe (unplug /
+/// USB yank) — a distinct device-gone reason, not a stall and not an
+/// ordinary EIO hard error.
+fn is_device_gone(e: &crate::error::NtfsError) -> bool {
+    matches!(
+        e,
+        crate::error::NtfsError::Io { source, .. }
+            if matches!(source.raw_os_error(), Some(6) | Some(19))
+    )
+}
+
+/// Probe a block device or image file with the standard short timeout.
+/// The outcome distinguishes a vanished device (ENODEV/ENXIO) from
+/// ordinary EIO errors and timeout stalls.
+pub fn probe_drive(path: &Path) -> anyhow::Result<ProbeOutcome> {
+    let disk = Disk::open_ro(path)?;
+    Ok(probe_reader_outcome(disk, PROBE_TIMEOUT_MS))
+}
+
+/// Classification rule (matrix unit-tested on its own): a vanished device,
+/// any hard error, or more than [`TRIPS_DYING`] timeout trips is
+/// [`DriveClass::Dying`]; anything that needed a retry or stalled once is
+/// [`DriveClass::Degraded`]; only a flawless probe is
+/// [`DriveClass::Stable`].
+pub(crate) fn classify(
+    hard_error: bool,
+    recovered_after_retry: bool,
+    trips: u32,
+    device_gone: bool,
+) -> DriveClass {
+    if device_gone || hard_error || trips > TRIPS_DYING {
         DriveClass::Dying
     } else if recovered_after_retry || trips > 0 {
         DriveClass::Degraded
@@ -111,10 +146,10 @@ pub(crate) fn sample_offsets(size: u64) -> Vec<u64> {
 }
 
 /// Probe a source through a short-timeout adaptive reader and classify it.
-pub fn probe_reader<R: SectorReader + Send + Sync + 'static>(
+pub fn probe_reader_outcome<R: SectorReader + Send + Sync + 'static>(
     reader: R,
     timeout_ms: u64,
-) -> DriveClass {
+) -> ProbeOutcome {
     let size = reader.size();
     let (instrument, stats) = ProbeReader::new(reader, timeout_ms);
     let opts = AdaptiveOptions {
@@ -127,26 +162,46 @@ pub fn probe_reader<R: SectorReader + Send + Sync + 'static>(
     };
     let adaptive = AdaptiveReader::new(instrument, SECTOR, opts);
     let mut bad: Vec<UnreadableRange> = Vec::new();
+    let vanished = ProbeOutcome {
+        class: DriveClass::Dying,
+        device_gone: true,
+    };
 
-    // Boot sector (kept around to locate $MFT).
+    // Boot sector (kept around to locate $MFT). A vanished device aborts
+    // the probe immediately: no stall counting, no further reads.
     let mut boot = vec![0u8; SECTOR.min(size) as usize];
-    let _ = adaptive.read_exact_at(&mut boot, 0);
+    if let Err(e) = adaptive.read_exact_at(&mut boot, 0) {
+        if is_device_gone(&e) {
+            return vanished;
+        }
+    }
     bad.extend(adaptive.take_unreadable());
     if let Ok(b) = BootSector::parse(boot) {
         let mft_off = b.mft_lcn.saturating_mul(b.bytes_per_cluster());
-        if mft_off < size {
-            probe_read(&adaptive, &mut bad, mft_off, MFT_PROBE_BYTES.min(size - mft_off));
+        if mft_off < size
+            && probe_read(
+                &adaptive,
+                &mut bad,
+                mft_off,
+                MFT_PROBE_BYTES.min(size - mft_off),
+            )
+        {
+            return vanished;
         }
     }
     for off in sample_offsets(size) {
-        probe_read(&adaptive, &mut bad, off, SECTOR);
+        if probe_read(&adaptive, &mut bad, off, SECTOR) {
+            return vanished;
+        }
     }
     // 1 MiB sequential tail.
     let start = size - TAIL_BYTES.min(size);
     let mut pos = start;
     while pos < size {
         let len = TAIL_CHUNK.min(size - pos);
-        probe_read(&adaptive, &mut bad, pos, len);
+        if probe_read(&adaptive, &mut bad, pos, len) {
+            return vanished;
+        }
         pos += len;
     }
 
@@ -158,21 +213,30 @@ pub fn probe_reader<R: SectorReader + Send + Sync + 'static>(
     let recovered = failures
         .iter()
         .any(|&(off, len)| overlap(&bad, off, len) < len);
-    classify(hard_error, recovered, trips)
+    ProbeOutcome {
+        class: classify(hard_error, recovered, trips, false),
+        device_gone: false,
+    }
 }
 
+/// One probe read: records unreadable ranges and returns `true` when the
+/// device vanished (ENODEV/ENXIO) mid-probe.
 fn probe_read<R: SectorReader + Send + Sync + 'static>(
     reader: &AdaptiveReader<ProbeReader<R>>,
     bad: &mut Vec<UnreadableRange>,
     offset: u64,
     len: u64,
-) {
+) -> bool {
     if len == 0 {
-        return;
+        return false;
     }
     let mut buf = vec![0u8; len as usize];
-    let _ = reader.read_exact_at(&mut buf, offset);
+    let gone = match reader.read_exact_at(&mut buf, offset) {
+        Err(e) => is_device_gone(&e),
+        Ok(()) => false,
+    };
     bad.extend(reader.take_unreadable());
+    gone
 }
 
 /// Bytes of `[off, off+len)` covered by an unreadable range.
@@ -279,15 +343,19 @@ mod tests {
     fn classify_matrix() {
         use DriveClass::{Degraded, Dying, Stable};
         // Stable: nothing happened at all.
-        assert_eq!(classify(false, false, 0), Stable);
+        assert_eq!(classify(false, false, 0, false), Stable);
         // Degraded: recovered after retry, or a single stall.
-        assert_eq!(classify(false, true, 0), Degraded);
-        assert_eq!(classify(false, false, 1), Degraded);
-        assert_eq!(classify(false, false, TRIPS_DYING), Degraded);
+        assert_eq!(classify(false, true, 0, false), Degraded);
+        assert_eq!(classify(false, false, 1, false), Degraded);
+        assert_eq!(classify(false, false, TRIPS_DYING, false), Degraded);
         // Dying: hard error wins, and more than TRIPS_DYING trips.
-        assert_eq!(classify(false, false, TRIPS_DYING + 1), Dying);
-        assert_eq!(classify(true, false, 0), Dying);
-        assert_eq!(classify(true, true, TRIPS_DYING + 3), Dying);
+        assert_eq!(classify(false, false, TRIPS_DYING + 1, false), Dying);
+        assert_eq!(classify(true, false, 0, false), Dying);
+        assert_eq!(classify(true, true, TRIPS_DYING + 3, false), Dying);
+        // A vanished device is Dying even with a flawless-looking probe —
+        // distinct from a stall-only Degraded and from an EIO hard error.
+        assert_eq!(classify(false, false, 0, true), Dying);
+        assert_eq!(classify(false, true, 0, true), Dying);
     }
 
     #[test]
@@ -304,7 +372,7 @@ mod tests {
     #[test]
     fn healthy_reader_is_stable() {
         let r = MemImage::new(pattern(SIZE as usize));
-        assert_eq!(probe_reader(r, TIMEOUT), DriveClass::Stable);
+        assert_eq!(probe_reader_outcome(r, TIMEOUT).class, DriveClass::Stable);
     }
 
     /// Fails the first read overlapping `off` with EIO, then succeeds.
@@ -341,7 +409,7 @@ mod tests {
             off,
             fails: AtomicU32::new(1),
         };
-        assert_eq!(probe_reader(r, TIMEOUT), DriveClass::Degraded);
+        assert_eq!(probe_reader_outcome(r, TIMEOUT).class, DriveClass::Degraded);
     }
 
     #[test]
@@ -351,7 +419,7 @@ mod tests {
             MemImage::new(pattern(SIZE as usize)),
             vec![(off, off + SECTOR)],
         );
-        assert_eq!(probe_reader(r, TIMEOUT), DriveClass::Dying);
+        assert_eq!(probe_reader_outcome(r, TIMEOUT).class, DriveClass::Dying);
     }
 
     /// Returns TimedOut once per distinct overlapping offset, then succeeds.
@@ -390,7 +458,7 @@ mod tests {
             offs: offs[..1].to_vec(),
             hit: Mutex::new(HashSet::new()),
         };
-        assert_eq!(probe_reader(r, TIMEOUT), DriveClass::Degraded);
+        assert_eq!(probe_reader_outcome(r, TIMEOUT).class, DriveClass::Degraded);
     }
 
     #[test]
@@ -401,7 +469,7 @@ mod tests {
             offs: offs[..3].to_vec(), // 3 timeout trips → Dying
             hit: Mutex::new(HashSet::new()),
         };
-        assert_eq!(probe_reader(r, TIMEOUT), DriveClass::Dying);
+        assert_eq!(probe_reader_outcome(r, TIMEOUT).class, DriveClass::Dying);
     }
 
     #[test]
@@ -419,7 +487,61 @@ mod tests {
             off: mft_off,
             fails: AtomicU32::new(1),
         };
-        assert_eq!(probe_reader(r, TIMEOUT), DriveClass::Degraded);
+        assert_eq!(probe_reader_outcome(r, TIMEOUT).class, DriveClass::Degraded);
+    }
+
+    /// Fails every read with the given errno (ENODEV 19 / ENXIO 6): the
+    /// device vanished before the probe could sample anything.
+    struct GoneReader {
+        errno: i32,
+    }
+
+    impl SectorReader for GoneReader {
+        fn read_exact_at(&self, _buf: &mut [u8], offset: u64) -> Result<()> {
+            Err(NtfsError::Io {
+                offset,
+                source: std::io::Error::from_raw_os_error(self.errno),
+            })
+        }
+
+        fn size(&self) -> u64 {
+            SIZE
+        }
+    }
+
+    #[test]
+    fn vanished_device_is_dying_with_device_gone_reason() {
+        for errno in [19, 6] {
+            let o = probe_reader_outcome(GoneReader { errno }, TIMEOUT);
+            assert_eq!(o.class, DriveClass::Dying, "errno {errno}");
+            assert!(o.device_gone, "errno {errno} must be classified device-gone");
+        }
+    }
+
+    #[test]
+    fn device_gone_is_distinct_from_eio_and_from_a_stall() {
+        let off = sample_offsets(SIZE)[0];
+        // EIO hard error: dying, but NOT device-gone.
+        let eio = probe_reader_outcome(
+            FaultReader::new(
+                MemImage::new(pattern(SIZE as usize)),
+                vec![(off, off + SECTOR)],
+            ),
+            TIMEOUT,
+        );
+        assert_eq!(eio.class, DriveClass::Dying);
+        assert!(!eio.device_gone);
+        // A single timeout stall: degraded, not device-gone and not dying.
+        let stall = probe_reader_outcome(
+            TimeoutOnceReader {
+                inner: MemImage::new(pattern(SIZE as usize)),
+                offs: sample_offsets(SIZE)[..1].to_vec(),
+                hit: Mutex::new(HashSet::new()),
+            },
+            TIMEOUT,
+        );
+        assert_eq!(stall.class, DriveClass::Degraded);
+        assert!(!stall.device_gone);
     }
 
     #[test]
@@ -429,7 +551,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("src.img");
         std::fs::write(&p, pattern(1024 * 1024)).unwrap();
-        assert_eq!(probe_drive(&p).unwrap(), DriveClass::Stable);
+        assert_eq!(probe_drive(&p).unwrap().class, DriveClass::Stable);
         assert!(probe_drive(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

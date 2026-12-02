@@ -38,6 +38,12 @@ pub enum NtfsError {
         #[source]
         source: std::io::Error,
     },
+    /// A classified I/O failure (device-gone, permission-denied,
+    /// destination-full, …) already rendered into a user-facing message at
+    /// the failing site. Sites classify locally; a shared classifier
+    /// unifies them at merge time.
+    #[error("{0}")]
+    IoClassified(String),
     #[error("{}", bad_oem_message(.found))]
     BadOem { found: [u8; 8] },
     #[error("boot sector signature 0x{found:#06x} is not 0xAA55")]

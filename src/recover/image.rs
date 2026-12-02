@@ -328,6 +328,24 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// ENOSPC (raw errno 28 / `ErrorKind::StorageFull`): the destination disk
+/// is full. Retrying can never succeed, so the run aborts immediately
+/// (after saving the map for a later resume).
+fn dest_full(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(28) || e.kind() == std::io::ErrorKind::StorageFull
+}
+
+/// ENODEV (19) / ENXIO (6) on the source: the device disappeared mid-copy.
+/// Retrying or marking ranges bad can never help; the run aborts with the
+/// map kept resumable for when the device is back.
+fn source_device_gone(e: &crate::error::NtfsError) -> bool {
+    matches!(
+        e,
+        crate::error::NtfsError::Io { source, .. }
+            if matches!(source.raw_os_error(), Some(6) | Some(19))
+    )
+}
+
 /// Image `opts.source` into `opts.dest`, tracking progress in `opts.map`.
 pub fn run_image(opts: &ImageOptions) -> Result<ImageStats> {
     run_image_with(opts, &NullSink, None)
@@ -367,7 +385,6 @@ pub fn image_from_reader<R: SectorReader + ?Sized>(
 
     let size = reader.size();
     let sector = opts.sector_size;
-    let block = align_down(opts.block_size, sector).max(sector);
 
     // Keep a size-matching map even when the destination is missing (recreate
     // the dest and continue). Refuse a wrong-sized dest so we never silently
@@ -416,9 +433,44 @@ pub fn image_from_reader<R: SectorReader + ?Sized>(
         dest.set_len(size)?;
     }
 
+    image_with_dest(reader, dest, map, opts, sink, stop)
+}
+
+/// Positioned destination writer, so tests can inject an ENOSPC-full
+/// destination without a real full filesystem.
+trait DestWriter {
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
+    fn sync_data(&self) -> std::io::Result<()>;
+}
+
+impl DestWriter for std::fs::File {
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        FileExt::write_all_at(self, buf, offset)
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        std::fs::File::sync_data(self)
+    }
+}
+
+/// Core imaging loop shared by [`image_from_reader`] and the
+/// fault-injecting tests: checkpoints the map, then runs the four passes.
+/// The map must already be loaded/validated (see [`image_from_reader`]).
+fn image_with_dest<R: SectorReader + ?Sized, W: DestWriter>(
+    reader: &R,
+    dest: W,
+    map: MapFile,
+    opts: &ImageOptions,
+    sink: &dyn ProgressSink,
+    stop: Option<&AtomicBool>,
+) -> Result<ImageStats> {
+    let size = reader.size();
+    let sector = opts.sector_size;
+    let block = align_down(opts.block_size, sector).max(sector);
     let mut imager = Imager {
         reader,
         dest,
+        dest_path: &opts.dest,
         finished: map.bytes(Status::Finished),
         bad: map.bytes(Status::Bad),
         map,
@@ -442,9 +494,10 @@ pub fn image_from_reader<R: SectorReader + ?Sized>(
     })
 }
 
-struct Imager<'a, R: SectorReader + ?Sized> {
+struct Imager<'a, R: SectorReader + ?Sized, W: DestWriter> {
     reader: &'a R,
-    dest: std::fs::File,
+    dest: W,
+    dest_path: &'a Path,
     map: MapFile,
     map_path: &'a Path,
     sector: u64,
@@ -457,7 +510,7 @@ struct Imager<'a, R: SectorReader + ?Sized> {
     buf: Vec<u8>,
 }
 
-impl<R: SectorReader + ?Sized> Imager<'_, R> {
+impl<R: SectorReader + ?Sized, W: DestWriter> Imager<'_, R, W> {
     fn stopped(&self) -> bool {
         self.stop.is_some_and(|s| s.load(Ordering::Relaxed))
     }
@@ -489,7 +542,9 @@ impl<R: SectorReader + ?Sized> Imager<'_, R> {
     }
 
     /// Read one chunk; on success write it and mark finished, otherwise mark
-    /// bad. Returns whether the read succeeded.
+    /// bad. Returns whether the read succeeded. Never-retryable errors abort
+    /// the whole run (after a checkpoint, so the map stays resumable):
+    /// destination-full (ENOSPC) and source-vanished (ENODEV/ENXIO).
     fn copy(&mut self, offset: u64, len: u64) -> Result<bool> {
         let n = len as usize;
         self.sink.emit(ProgressEvent::ClusterRange {
@@ -498,11 +553,32 @@ impl<R: SectorReader + ?Sized> Imager<'_, R> {
             state: ClusterState::Reading,
         });
         let was_bad = self.map.bytes_in(offset, len, Status::Bad);
-        let ok = self.reader.read_exact_at(&mut self.buf[..n], offset).is_ok();
+        let ok = match self.reader.read_exact_at(&mut self.buf[..n], offset) {
+            Ok(()) => true,
+            Err(e) if source_device_gone(&e) => {
+                let _ = self.checkpoint();
+                bail!(
+                    "source device disappeared while reading at offset {offset:#x} \
+                     (ENODEV/ENXIO — drive unplugged or lost); partial progress is \
+                     saved in the mapfile, re-run once the device is back to resume"
+                );
+            }
+            Err(_) => false,
+        };
         if ok {
-            self.dest
-                .write_all_at(&self.buf[..n], offset)
-                .with_context(|| format!("writing destination at offset {offset:#x}"))?;
+            if let Err(e) = self.dest.write_all_at(&self.buf[..n], offset) {
+                if dest_full(&e) {
+                    let _ = self.checkpoint();
+                    bail!(
+                        "destination {} is full — the write at offset {offset:#x} hit \
+                         no-space-left (ENOSPC), so retrying can never succeed; partial \
+                         progress is saved in the mapfile, free up space or use a larger \
+                         destination, then re-run to resume",
+                        self.dest_path.display()
+                    );
+                }
+                return Err(e).with_context(|| format!("writing destination at offset {offset:#x}"));
+            }
             self.map.set(offset, len, Status::Finished);
             self.finished += len;
             self.bad -= was_bad;
@@ -871,5 +947,137 @@ mod tests {
         same.dest = src_path.clone();
         assert!(run_image(&same).is_err());
         assert_eq!(std::fs::read(&src_path).unwrap(), src);
+    }
+
+    /// Destination that accepts `ok_writes` writes, then fails with ENOSPC.
+    /// The counter is borrowed so it survives the move into the imager.
+    struct FullAfter<'a> {
+        ok_writes: u32,
+        writes: &'a Cell<u32>,
+    }
+
+    impl DestWriter for FullAfter<'_> {
+        fn write_all_at(&self, _buf: &[u8], _offset: u64) -> std::io::Result<()> {
+            let n = self.writes.get() + 1;
+            self.writes.set(n);
+            if n > self.ok_writes {
+                Err(std::io::Error::from_raw_os_error(28)) // ENOSPC
+            } else {
+                Ok(())
+            }
+        }
+
+        fn sync_data(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Source whose reads all fail with the given errno (device vanished).
+    struct VanishedSource {
+        errno: i32,
+        size: u64,
+    }
+
+    impl SectorReader for VanishedSource {
+        fn read_exact_at(&self, _buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+            Err(crate::error::NtfsError::Io {
+                offset,
+                source: std::io::Error::from_raw_os_error(self.errno),
+            })
+        }
+
+        fn size(&self) -> u64 {
+            self.size
+        }
+    }
+
+    #[test]
+    fn destination_full_aborts_promptly_and_map_stays_resumable() {
+        let dir = TempDir::new("destfull");
+        let src = pattern(64 * 1024);
+        let o = opts(&dir);
+        let writes = Cell::new(0);
+        let dest = FullAfter {
+            ok_writes: 3,
+            writes: &writes,
+        };
+        let err = image_with_dest(
+            &MemImage::new(src.clone()),
+            dest,
+            MapFile::new(src.len() as u64, SECTOR),
+            &o,
+            &NullSink,
+            None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("destination") && msg.contains("full"),
+            "message should say the destination is full: {msg}"
+        );
+        // Aborted immediately: exactly one failing write, no retries, no
+        // further passes.
+        assert_eq!(writes.get(), 4);
+
+        // The map is saved and valid for a later resume.
+        let map = MapFile::load(&o.map).unwrap().unwrap();
+        assert_eq!(map.size, src.len() as u64);
+        assert_eq!(map.bytes(Status::Finished), 3 * 4096);
+        assert_eq!(map.bytes(Status::Bad), 0);
+        assert_eq!(map.bytes(Status::Nontried), map.size - 3 * 4096);
+
+        // Resume with a real destination: ranges finished before the disk
+        // filled are never re-read, and the run completes.
+        std::fs::write(&o.dest, vec![0u8; src.len()]).unwrap();
+        let counting = CountingReader {
+            inner: MemImage::new(src.clone()),
+            reads: RefCell::new(Vec::new()),
+        };
+        let second = image_from_reader(&counting, &o, &NullSink, None).unwrap();
+        assert!(!second.stopped);
+        assert_eq!(second.finished, second.size);
+        assert_eq!(second.bad, 0);
+        let reread = counting
+            .reads
+            .borrow()
+            .iter()
+            .filter(|&&(off, len)| map.bytes_in(off, len, Status::Finished) > 0)
+            .count();
+        assert_eq!(reread, 0, "resume must not re-read pre-fill ranges");
+        // The fake destination never held the pre-fill bytes, so that span
+        // is the only hole; everything past it must match the source.
+        assert_dest_matches(&o.dest, &src, &[(0, 3 * 4096)]);
+    }
+
+    #[test]
+    fn vanished_source_aborts_with_clear_error_and_resumable_map() {
+        for errno in [19, 6] {
+            let dir = TempDir::new("gone");
+            let o = opts(&dir);
+            let size = 32 * 1024u64;
+            let err = image_with_dest(
+                &VanishedSource { errno, size },
+                FullAfter {
+                    ok_writes: u32::MAX,
+                    writes: &Cell::new(0),
+                },
+                MapFile::new(size, SECTOR),
+                &o,
+                &NullSink,
+                None,
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("source device disappeared"),
+                "errno {errno}: {msg}"
+            );
+            // Nothing was written and nothing marked bad: everything stays
+            // nontried, so a later run resumes cleanly.
+            let map = MapFile::load(&o.map).unwrap().unwrap();
+            assert_eq!(map.bytes(Status::Finished), 0, "errno {errno}");
+            assert_eq!(map.bytes(Status::Bad), 0, "errno {errno}");
+            assert_eq!(map.bytes(Status::Nontried), size, "errno {errno}");
+        }
     }
 }
