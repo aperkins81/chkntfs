@@ -2,10 +2,11 @@
 //!
 //! v0.5.0: contiguous-only carve. v0.8.0 (R6): opt-in fragmented carving via
 //! `--carve --fragmented` — greedy best-first chaining with a small beam over
-//! ordered bitmap-free cluster candidates, using per-signature `block_score`
-//! hooks and a whole-file `validate_final` acceptance gate. When `$Bitmap` is
-//! unavailable, `--fragmented` falls back to the contiguous carve (all-cluster
-//! beam search is too slow / false-positive prone).
+//! ordered candidate clusters, using per-signature `block_score` hooks and a
+//! whole-file `validate_final` acceptance gate. Candidates are `$Bitmap` free
+//! clusters when the bitmap is readable. Without it, in-use MFT runs supply
+//! the unreferenced pool (`mft-unref`); if that walk finds nothing, each
+//! header beams over the next `--fragmented-budget` clusters (`header-window`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
-use crate::attr::types;
+use crate::attr::{types, AttrData};
 use crate::events::{ClusterState, ProgressEvent, ProgressSink};
 #[cfg(test)]
 use crate::events::NullSink;
@@ -579,6 +580,113 @@ fn bit_allocated(bits: &[u8], lcn: u64) -> bool {
     byte < bits.len() && bits[byte] & (1 << bit) != 0
 }
 
+/// Printed when `--fragmented` has no `$Bitmap` and in-use runs still decode.
+const NOTE_MFT_UNREF: &str =
+    "note: $Bitmap unavailable; --fragmented candidate pool is mft-unref";
+/// Printed when `--fragmented` has no `$Bitmap` and no in-use run decodes.
+const NOTE_HEADER_WINDOW: &str =
+    "note: $Bitmap unavailable; --fragmented candidate pool is header-window";
+
+#[cfg(test)]
+thread_local! {
+    static FRAG_POOL_NOTE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn note_frag_pool(note: &'static str) {
+    eprintln!("{note}");
+    #[cfg(test)]
+    FRAG_POOL_NOTE.with(|cell| cell.set(Some(note)));
+}
+
+fn note_pool_stopped() {
+    eprintln!(
+        "carve stopped during candidate-pool build \
+         (manifest kept; cluster cursor unchanged)"
+    );
+}
+
+/// Ordered candidate LCNs. `None` means a stop landed during the build; the
+/// caller must return without moving `carve_resume_lcn`.
+fn collect_candidate_lcns(
+    total_clusters: u64,
+    start_lcn: u64,
+    stop: Option<&AtomicBool>,
+    mut is_candidate: impl FnMut(u64) -> bool,
+) -> Option<Vec<u64>> {
+    // Manual loop so a stop request during the (potentially huge, one
+    // entry per free cluster) pool build is honored without scanning a
+    // single data cluster.
+    let mut list = Vec::new();
+    for lcn in 1..total_clusters {
+        if lcn.is_multiple_of(1 << 20) && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            note_pool_stopped();
+            return None;
+        }
+        if lcn >= start_lcn && is_candidate(lcn) {
+            list.push(lcn);
+        }
+    }
+    Some(list)
+}
+
+enum MftRefs {
+    /// At least one in-range cluster is named by an in-use non-resident run.
+    Hits(HashSet<u64>),
+    /// The walk decoded nothing it can trust. Do not treat the disk as free.
+    Empty,
+    Stopped,
+}
+
+/// Clusters referenced by in-use non-resident runs, collected the same way
+/// `check_mft_scan` builds `used_ranges`. Out-of-range runs are skipped.
+/// An empty set means the walk found nothing.
+fn mft_referenced_clusters<R: SectorReader>(
+    vol: &RecoverVolume<R>,
+    total_clusters: u64,
+    stop: Option<&AtomicBool>,
+) -> MftRefs {
+    let total_records = vol.mft_record_count();
+    if total_records == 0 || total_clusters == 0 {
+        return MftRefs::Empty;
+    }
+    let mut referenced = HashSet::new();
+    for n in 0..total_records {
+        if n.is_multiple_of(256) && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            note_pool_stopped();
+            return MftRefs::Stopped;
+        }
+        let rec = match vol.read_record(n) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if rec.is_baad || !rec.is_in_use() {
+            continue;
+        }
+        for attr in rec.attributes() {
+            let Ok(attr) = attr else { continue };
+            let AttrData::NonResident { runlist, .. } = &attr.data else {
+                continue;
+            };
+            for run in runlist {
+                let Some(start) = run.lcn else { continue };
+                let Some(end) = start.checked_add(run.length) else {
+                    continue;
+                };
+                if run.length == 0 || end > total_clusters {
+                    continue;
+                }
+                referenced.extend(start..end);
+            }
+        }
+    }
+    if referenced.is_empty() {
+        MftRefs::Empty
+    } else {
+        MftRefs::Hits(referenced)
+    }
+}
+
 fn find_in(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -908,7 +1016,9 @@ pub fn carve_free_clusters_with<R: SectorReader>(
 
 /// Like [`carve_free_clusters_with`], but the caller supplies the `$Bitmap`
 /// bits (mft-carve mode loads them from the carved record 6 instead of
-/// walking the destroyed MFT). `None` carves all clusters.
+/// walking the destroyed MFT). `None` scans every cluster on the contiguous
+/// path. With `--fragmented` and no bitmap, the beam uses `mft-unref` or
+/// `header-window`.
 pub fn carve_clusters_with<R: SectorReader>(
     vol: &RecoverVolume<R>,
     opts: &RecoverOptions,
@@ -918,6 +1028,8 @@ pub fn carve_clusters_with<R: SectorReader>(
     stop: Option<&AtomicBool>,
     resume: &CarveResume,
 ) -> anyhow::Result<u64> {
+    #[cfg(test)]
+    FRAG_POOL_NOTE.with(|cell| cell.set(None));
     sink.emit(ProgressEvent::PhaseStart { name: "carve" });
     super::session::record_phase(opts, "carve");
     let cluster = vol.bytes_per_cluster.max(512);
@@ -937,36 +1049,42 @@ pub fn carve_clusters_with<R: SectorReader>(
     // Prefer the caller-supplied $Bitmap (mft-carve mode loads it from the
     // carved record 6); otherwise fall back to reading it via the MFT.
     let bitmap = bitmap.or_else(|| load_bitmap_bits(vol));
-    // Fragmented reassembly needs an ordered candidate pool from $Bitmap;
-    // without it, fall back to the contiguous carve (documented limitation).
-    let frag_active = opts.fragmented && bitmap.is_some();
-    if opts.fragmented && bitmap.is_none() {
-        eprintln!(
-            "note: $Bitmap unavailable; --fragmented falls back to contiguous carve"
-        );
-    }
-    let free_list: Vec<u64> = if frag_active {
-        let bits = bitmap.as_ref().expect("checked above");
-        // Manual loop so a stop request during the (potentially huge, one
-        // entry per free cluster) pool build is honored without scanning a
-        // single data cluster.
-        let mut list = Vec::new();
-        for lcn in 1..total_clusters {
-            if lcn.is_multiple_of(1 << 20) && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                eprintln!(
-                    "carve stopped during candidate-pool build \
-                     (manifest kept; cluster cursor unchanged)"
-                );
-                return Ok(0);
-            }
-            if !bit_allocated(bits, lcn) && lcn >= start_lcn {
-                list.push(lcn);
-            }
-        }
+    // `--fragmented` always beams. `$Bitmap` keeps the free-list path.
+    // Without it, in-use runs name the clusters to skip (`mft-unref`); an
+    // empty referenced set must not mark the whole disk free, so the beam
+    // looks only at a per-header window (`header-window`).
+    let mut referenced: Option<HashSet<u64>> = None;
+    let mut header_window = false;
+    let free_list: Vec<u64> = if !opts.fragmented {
+        Vec::new()
+    } else if let Some(bits) = bitmap.as_ref() {
+        let Some(list) = collect_candidate_lcns(total_clusters, start_lcn, stop, |lcn| {
+            !bit_allocated(bits, lcn)
+        }) else {
+            return Ok(0);
+        };
         list
     } else {
-        Vec::new()
+        match mft_referenced_clusters(vol, total_clusters, stop) {
+            MftRefs::Stopped => return Ok(0),
+            MftRefs::Empty => {
+                note_frag_pool(NOTE_HEADER_WINDOW);
+                header_window = true;
+                Vec::new()
+            }
+            MftRefs::Hits(set) => {
+                note_frag_pool(NOTE_MFT_UNREF);
+                let Some(list) =
+                    collect_candidate_lcns(total_clusters, start_lcn, stop, |lcn| !set.contains(&lcn))
+                else {
+                    return Ok(0);
+                };
+                referenced = Some(set);
+                list
+            }
+        }
     };
+    let frag_active = opts.fragmented;
     let budget = opts
         .fragmented_budget
         .unwrap_or(DEFAULT_FRAGMENT_BUDGET)
@@ -1013,7 +1131,11 @@ pub fn carve_clusters_with<R: SectorReader>(
         }
         let free = match &bitmap {
             Some(bits) => !bit_allocated(bits, lcn),
-            None => true,
+            None => match &referenced {
+                // mft-unref: referenced clusters are not carve candidates.
+                Some(set) => !set.contains(&lcn),
+                None => true,
+            },
         };
         if !free {
             lcn += 1;
@@ -1034,8 +1156,20 @@ pub fn carve_clusters_with<R: SectorReader>(
         };
         let sig_idx = SIGS.iter().position(|s| s.name == sig.name).unwrap_or(0);
 
-        // --- Fragmented path (v0.8.0): beam-search reassembly. ---
+        // --- Fragmented path: beam-search reassembly. ---
         if frag_active {
+            let mut window = Vec::new();
+            let candidates: &[u64] = if header_window {
+                // Only the next `budget` clusters after this header. Clusters
+                // before the header are not candidates, and the list is not
+                // volume-sized.
+                let start = lcn.saturating_add(1);
+                let end = start.saturating_add(budget as u64).min(total_clusters);
+                window.extend(start..end);
+                &window
+            } else {
+                &free_list
+            };
             let fetch = |cand: u64| -> Option<Vec<u8>> {
                 let mut cache = cache.borrow_mut();
                 if let Some(hit) = cache.get(&cand) {
@@ -1059,7 +1193,7 @@ pub fn carve_clusters_with<R: SectorReader>(
                 sig,
                 lcn,
                 &cluster_buf,
-                &free_list,
+                candidates,
                 BEAM_WIDTH,
                 budget,
                 &fetch,
@@ -1597,49 +1731,248 @@ mod tests {
         }
     }
 
+    fn pool_note() -> Option<&'static str> {
+        FRAG_POOL_NOTE.with(|cell| cell.get())
+    }
+
+    /// In-use FILE record whose `$DATA` runlist is `runs`. Fixups match
+    /// `MftRecord::parse`.
+    fn in_use_data_record(runs: &[crate::runlist::Run]) -> Vec<u8> {
+        let encoded = crate::runlist::encode(runs).unwrap();
+        let run_ofs = 64usize;
+        let attr_len = (run_ofs + encoded.len() + 7) & !7;
+        let mut attr = vec![0u8; attr_len];
+        attr[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        attr[4..8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+        attr[8] = 1; // non-resident
+        attr[32..34].copy_from_slice(&(run_ofs as u16).to_le_bytes());
+        attr[run_ofs..run_ofs + encoded.len()].copy_from_slice(&encoded);
+
+        let size = 1024usize;
+        let sector = 512usize;
+        let usa_count = size / sector + 1;
+        let usa_ofs = 48usize;
+        let first = (usa_ofs + 2 * usa_count + 7) & !7;
+        let mut rec = vec![0u8; size];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&(usa_ofs as u16).to_le_bytes());
+        rec[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+        rec[16..18].copy_from_slice(&1u16.to_le_bytes());
+        rec[20..22].copy_from_slice(&(first as u16).to_le_bytes());
+        rec[22..24].copy_from_slice(&1u16.to_le_bytes()); // in use
+        rec[28..32].copy_from_slice(&(size as u32).to_le_bytes());
+        rec[first..first + attr.len()].copy_from_slice(&attr);
+        let mut pos = first + attr.len();
+        rec[pos..pos + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        pos += 4;
+        rec[24..28].copy_from_slice(&(pos as u32).to_le_bytes());
+        let usn: u16 = 0x0001;
+        rec[usa_ofs..usa_ofs + 2].copy_from_slice(&usn.to_le_bytes());
+        for i in 0..usa_count - 1 {
+            let tail = i * sector + sector - 2;
+            let saved = u16::from_le_bytes(rec[tail..tail + 2].try_into().unwrap());
+            rec[usa_ofs + 2 * (i + 1)..usa_ofs + 2 * (i + 1) + 2]
+                .copy_from_slice(&saved.to_le_bytes());
+            rec[tail..tail + 2].copy_from_slice(&usn.to_le_bytes());
+        }
+        rec
+    }
+
+    /// Counts which LCNs `read_exact_at` touches.
+    struct LcnReadMask {
+        inner: MemImage,
+        cluster: u64,
+        mask: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl SectorReader for LcnReadMask {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+            let lcn = offset / self.cluster;
+            if lcn < 64 {
+                self.mask.fetch_or(1u64 << lcn, Ordering::Relaxed);
+            }
+            self.inner.read_exact_at(buf, offset)
+        }
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
     #[test]
-    fn fragmented_without_bitmap_falls_back_to_contiguous() {
-        // No usable MFT → no $Bitmap → --fragmented must use the contiguous
-        // path (documented limitation) and stay byte-identical to the default.
+    fn fragmented_without_bitmap_reassembles_from_mft_unref() {
+        // Two in-use runs cover every scanned cluster except a 3-cluster
+        // split JPEG. No $Bitmap. The beam must reassemble `carved-frag`
+        // and must not read the referenced clusters.
         let cluster = 4096usize;
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
-        jpeg.extend_from_slice(&rand_bytes(64, 111));
-        jpeg.extend_from_slice(&rand_bytes(cluster + 512 - jpeg.len() - 2, 113));
+        jpeg.extend_from_slice(&rand_bytes(64, 121));
+        let tail_len = 2 * cluster + 96 - jpeg.len() - 2;
+        let mut mid = rand_bytes(tail_len, 123);
+        mid[0] = 0x42;
+        jpeg.extend_from_slice(&mid);
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(jpeg.len(), 2 * cluster + 96);
+        let (p0, rest) = jpeg.split_at(cluster);
+        let (p1, p2) = rest.split_at(cluster);
+
         let mut img = vec![0u8; cluster * 8];
-        img[cluster..cluster + jpeg.len()].copy_from_slice(&jpeg); // LCN 1..2+
+        let rec = in_use_data_record(&[
+            crate::runlist::Run { vcn: 0, lcn: Some(2), length: 2 },
+            crate::runlist::Run { vcn: 2, lcn: Some(5), length: 2 },
+            // Past the volume: skipped, must not abort the carve.
+            crate::runlist::Run { vcn: 4, lcn: Some(1000), length: 2 },
+        ]);
+        img[..rec.len()].copy_from_slice(&rec);
+        for (lcn, part) in [(1usize, p0), (4, p1), (7, p2)] {
+            let off = lcn * cluster;
+            img[off..off + part.len()].copy_from_slice(part);
+        }
 
-        let out1 = std::env::temp_dir().join("chkntfs_frag_fallback1");
-        let out2 = std::env::temp_dir().join("chkntfs_frag_fallback2");
-        let _ = fs::remove_dir_all(&out1);
-        let _ = fs::remove_dir_all(&out2);
+        let mask = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let vol = RecoverVolume::from_discovered(
+            LcnReadMask {
+                inner: MemImage::new(img),
+                cluster: cluster as u64,
+                mask: std::sync::Arc::clone(&mask),
+            },
+            DiscoveredLayout {
+                bytes_per_sector: 512,
+                bytes_per_cluster: cluster as u64,
+                mft_record_size: 1024,
+                mft_byte_offset: 0,
+                mft_runs: vec![crate::runlist::Run {
+                    vcn: 0,
+                    lcn: Some(0),
+                    length: 1,
+                }],
+                total_sectors: 0,
+            },
+        );
+        let out = std::env::temp_dir().join(format!(
+            "chkntfs_frag_mft_unref_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+        let opts = test_opts(&out, true, None);
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        let n = carve_free_clusters(&vol, &opts, &mut manifest).unwrap();
+        let (_, stats) = manifest.finish().unwrap();
+        assert_eq!(pool_note(), Some(NOTE_MFT_UNREF));
+        assert!(n >= 1, "expected the planted JPEG, carved {n}");
+        assert!(
+            stats.carved_frag >= 1,
+            "expected carved-frag, got {stats:?}"
+        );
+        let files = fs::read_dir(out.join("carved/jpeg")).unwrap();
+        let mut found = false;
+        for f in files.flatten() {
+            if fs::read(f.path()).unwrap() == jpeg {
+                found = true;
+            }
+        }
+        assert!(found, "reassembled JPEG not found under carved/jpeg");
+        let seen = mask.load(Ordering::Relaxed);
+        let referenced = (1u64 << 2) | (1u64 << 3) | (1u64 << 5) | (1u64 << 6);
+        assert_eq!(
+            seen & referenced,
+            0,
+            "referenced clusters were read as carve candidates: mask {seen:#x}"
+        );
+        let _ = fs::remove_dir_all(&out);
+    }
 
-        let run = |out: &std::path::Path, fragmented: bool| {
+    #[test]
+    fn fragmented_without_mft_header_window_respects_budget() {
+        // No decodable MFT runs and no $Bitmap. The second JPEG cluster sits
+        // 10 clusters past the header: budget 4 cannot see it, a budget that
+        // covers the gap can.
+        let cluster = 4096usize;
+        let mut part0 = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        part0.extend_from_slice(&rand_bytes(cluster - part0.len(), 131));
+        let mut tail = rand_bytes(512, 133);
+        tail[0] = 0x11;
+        tail.extend_from_slice(&[0xFF, 0xD9]);
+        let header_lcn = 1usize;
+        let second = header_lcn + 10;
+        let mut img = vec![0u8; cluster * (second + 1)];
+        img[header_lcn * cluster..header_lcn * cluster + part0.len()].copy_from_slice(&part0);
+        img[second * cluster..second * cluster + tail.len()].copy_from_slice(&tail);
+        let mut full = part0.clone();
+        full.extend_from_slice(&tail);
+
+        let run = |budget: u64, label: &str| {
+            let out = std::env::temp_dir().join(format!(
+                "chkntfs_frag_window_{label}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&out);
             let vol = RecoverVolume::from_discovered(
                 MemImage::new(img.clone()),
                 empty_layout(cluster as u64),
             );
-            let opts = test_opts(out, fragmented, None);
-            let mut manifest = ManifestWriter::create(out, 512).unwrap();
-            let n = carve_free_clusters(&vol, &opts, &mut manifest).unwrap();
-            let (mpath, stats) = manifest.finish().unwrap();
-            (n, mpath, stats)
+            let opts = test_opts(&out, true, Some(budget));
+            let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+            let _n = carve_free_clusters(&vol, &opts, &mut manifest).unwrap();
+            let (_, stats) = manifest.finish().unwrap();
+            let mut matched = false;
+            if let Ok(files) = fs::read_dir(out.join("carved/jpeg")) {
+                for f in files.flatten() {
+                    if fs::read(f.path()).unwrap() == full {
+                        matched = true;
+                    }
+                }
+            }
+            let note = pool_note();
+            let _ = fs::remove_dir_all(&out);
+            (stats, matched, note)
         };
 
-        let (n1, m1, stats1) = run(&out1, true);
-        let (n2, m2, _stats2) = run(&out2, false);
-        assert_eq!(n1, n2);
-        assert_eq!(n1, 1);
-        assert_eq!(stats1.carved, 1);
-        assert_eq!(stats1.carved_frag, 0); // fell back, no reassembly attempt
-        // Identical output bytes and manifest for both modes.
-        assert_eq!(fs::read(m1).unwrap(), fs::read(m2).unwrap());
-        let carved = out1.join("carved/jpeg/00001.jpg");
-        assert_eq!(fs::read(&carved).unwrap(), jpeg);
-        let man = fs::read_to_string(out1.join("recover-manifest.jsonl")).unwrap();
-        assert!(man.contains("\"carved\""));
-        let _ = fs::remove_dir_all(&out1);
-        let _ = fs::remove_dir_all(&out2);
+        let (narrow, narrow_hit, narrow_note) = run(4, "narrow");
+        assert_eq!(narrow_note, Some(NOTE_HEADER_WINDOW));
+        assert_eq!(narrow.carved_frag, 0, "budget 4 must not reassemble across a 10-cluster gap");
+        assert!(!narrow_hit, "budget 4 emitted the full JPEG");
+
+        let (wide, wide_hit, wide_note) = run(10, "wide");
+        assert_eq!(wide_note, Some(NOTE_HEADER_WINDOW));
+        assert!(wide.carved_frag >= 1, "budget 10 should reassemble, got {wide:?}");
+        assert!(wide_hit, "reassembled JPEG bytes mismatch");
+    }
+
+    #[test]
+    fn fragmented_with_bitmap_does_not_print_pool_note() {
+        let cluster = 4096usize;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        jpeg.extend_from_slice(&rand_bytes(64, 141));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let mut img = vec![0u8; cluster * 4];
+        img[cluster..cluster + jpeg.len()].copy_from_slice(&jpeg);
+        let out = std::env::temp_dir().join(format!(
+            "chkntfs_frag_bitmap_note_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+        let vol = RecoverVolume::from_discovered(
+            MemImage::new(img),
+            empty_layout(cluster as u64),
+        );
+        let opts = test_opts(&out, true, None);
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        // All clusters free. The bitmap path must not announce mft-unref
+        // or header-window.
+        let bits = vec![0u8; 8];
+        let n = carve_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            Some(bits),
+            &NullSink,
+            None,
+            &CarveResume::start(),
+        )
+        .unwrap();
+        assert!(n >= 1);
+        assert_eq!(pool_note(), None);
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]
@@ -1989,6 +2322,11 @@ mod tests {
         let mut manifest = ManifestWriter::create(&out, 512).unwrap();
         let n = carve_free_clusters(&vol, &opts, &mut manifest).unwrap();
         let (mpath, stats) = manifest.finish().unwrap();
+        assert_eq!(
+            pool_note(),
+            None,
+            "a readable $Bitmap must not print the mft-unref / header-window note"
+        );
         assert!(n >= 1, "expected at least the planted JPEG, carved {n}");
         assert!(
             stats.carved_frag >= 1,

@@ -64,7 +64,7 @@ structure matrix below; intentional non-goals unchanged.
 | U1 | MFT-based deleted-file recover (`--deleted`) | COVERED (v0.3.0) |
 | U2 | Reused-cluster skip / `--deleted-partial` | COVERED (v0.3.0) |
 | U3 | `$UsnJrnl`/`$LogFile` hint undeletion (`--deleted-hints`) | COVERED (v0.5.0) |
-| R4 | Signature carving without MFT (`--carve`) | COVERED (v0.5.0 contiguous) + fragmented v0.8.0 (`--carve --fragmented` block-scoring reassembly; `carved-frag` / `carved-partial` statuses; contiguous carve unchanged) |
+| R4 | Signature carving without MFT (`--carve`) | COVERED (v0.5.0 contiguous) + fragmented v0.8.0 (`--carve --fragmented` block-scoring reassembly; `carved-frag` / `carved-partial` statuses; contiguous carve unchanged). Without `$Bitmap`, `--fragmented` uses unreferenced in-use runs (`mft-unref`) or a per-header window (`header-window`) |
 | R5 | MFT carving / synthetic tree rebuild (`--mft-carve`) when the `$MFT` runlist itself is destroyed | COVERED (v0.7.0) |
 
 ## Remaining gaps (intentional)

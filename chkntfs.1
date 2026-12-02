@@ -125,9 +125,16 @@ validation gate; manifest statuses
 .B carved-frag
 for reassembled files and
 .B carved-partial
-for best-effort chains that did not fully validate). Requires a readable
-.BR $Bitmap ;
-without one it falls back to the contiguous carve. Tie-breaks prefer
+for best-effort chains that did not fully validate). When
+.B $Bitmap
+is readable, candidates are its free clusters. When it is not, candidates
+are clusters no in-use run references
+.RB ( mft-unref ),
+or, if no such runs decode, the next
+.B \-\-fragmented\-budget
+clusters after each header
+.RB ( header-window ).
+Tie-breaks prefer
 physically contiguous clusters.
 .B \-\-fragmented\-budget \fIN\fR
 (with

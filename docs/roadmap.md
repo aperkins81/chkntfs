@@ -91,7 +91,9 @@ sparse. Included with the v1 polish. No version bump yet.
 Check and fix are frozen. Rescue may still grow as more ways to copy bytes
 off an old or dying disk. The command list, the non-goals, and the closed
 polish queue (cross-link, man page, spec row 14, 28-scenario fixture
-baseline) are in `docs/v1-boundary.md`. No version bump in this change.
+baseline) are in `docs/v1-boundary.md`. Rescue expansion is
+`docs/rescue-expand-plan.md`: phase 1 (fragmented carve without `$Bitmap`)
+is done, and phases 2–4 are not started. No version bump in this change.
 
 ---
 

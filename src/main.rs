@@ -118,7 +118,7 @@ enum Cmd {
         /// Signature-carve free clusters into carved/ (JPEG/PNG/GIF/PDF/ZIP/ELF/PE)
         #[arg(long)]
         carve: bool,
-        /// With --carve: reassemble fragmented files via block-scoring (needs $Bitmap; falls back to contiguous without it)
+        /// With --carve: reassemble fragmented files via block-scoring ($Bitmap free clusters, or mft-unref / header-window when $Bitmap is missing)
         #[arg(long, requires = "carve")]
         fragmented: bool,
         /// With --fragmented: per-file cluster budget for reassembly (default 256)

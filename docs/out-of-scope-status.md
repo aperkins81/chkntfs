@@ -73,8 +73,9 @@ Replay conflicts philosophically with reset-empty strategy.
   continuation) and `validate_final` gates, greedy beam search (width 4)
   over ordered `$Bitmap` free runs with a contiguity tie-break, per-file
   cluster budget (`--fragmented-budget`, default 256). New statuses
-  `carved-frag` / `carved-partial`. Falls back to contiguous carve when
-  `$Bitmap` is absent (documented limitation).
+  `carved-frag` / `carved-partial`. When `$Bitmap` is absent, the beam uses
+  clusters no in-use run references (`mft-unref`), or a per-header window
+  when those runs do not decode (`header-window`).
 - `recover/carve.rs`; wired at end of `extract_all`.
 
 **(b) Done means**: cluster/signature scan without usable MFT; emit carved
