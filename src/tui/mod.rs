@@ -419,23 +419,69 @@ fn error_is_permission_denied(err: &dyn std::error::Error) -> bool {
     false
 }
 
+/// Classify the first `std::io::Error` in an error chain (including the top
+/// error itself) with the shared classifier in [`crate::ioerr`]. Walks
+/// `source()` so `NtfsError::Io` / anyhow chains classify like bare io errors.
+fn classify_error_chain(err: &(dyn std::error::Error + 'static)) -> Option<crate::ioerr::IoClass> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return Some(crate::ioerr::classify_io_error(io));
+        }
+        cur = e.source();
+    }
+    None
+}
+
 /// Ticker/log text for a failed device open or I/O action.
 ///
 /// Permission denied gets an explicit `sudo` hint — the most common first-run
 /// TUI failure when probing real `/dev` partitions as a normal user. Non-NTFS
 /// boots (exFAT/FAT) are called out so users don't chase NTFS repair on the
-/// wrong filesystem.
-fn explain_device_error(action: &str, path: &Path, err: &dyn std::error::Error) -> String {
-    if error_is_permission_denied(err) {
-        format!(
+/// wrong filesystem. Raw io errors are classified via [`crate::ioerr`] so a
+/// vanished drive (ENODEV/ENXIO/ENOMEDIUM) or a read-only target (EROFS) gets
+/// an actionable message instead of a bare errno.
+fn explain_device_error(
+    action: &str,
+    path: &Path,
+    err: &(dyn std::error::Error + 'static),
+) -> String {
+    match classify_error_chain(err) {
+        // EACCES/EPERM: keep the first-run sudo hint verbatim.
+        Some(crate::ioerr::IoClass::Permission) => format!(
             "{action} failed: permission denied opening {} — re-run as root (e.g. sudo chkntfs tui {})",
             path.display(),
             path.display()
-        )
-    } else if error_is_non_ntfs(err) {
-        format!("{action} failed: {} is not NTFS ({err})", path.display())
-    } else {
-        format!("{action} failed: {}: {err}", path.display())
+        ),
+        // Classes with a clear cause: user-facing text + actionable hint.
+        Some(class @ (crate::ioerr::IoClass::DeviceGone
+        | crate::ioerr::IoClass::DestinationFull
+        | crate::ioerr::IoClass::ReadOnly
+        | crate::ioerr::IoClass::NotFound
+        | crate::ioerr::IoClass::TimedOut)) => {
+            let msg = class.user_message();
+            let mut out = format!("{action} failed: {msg} on {}: {err}", path.display());
+            if let Some(hint) = class.hint() {
+                out.push_str(" — ");
+                out.push_str(&hint);
+            }
+            out
+        }
+        // Generic / no io::Error in the chain: original wording (including
+        // the Display-based permission fallback for exotic chains).
+        Some(crate::ioerr::IoClass::Generic) | None => {
+            if error_is_permission_denied(err) {
+                format!(
+                    "{action} failed: permission denied opening {} — re-run as root (e.g. sudo chkntfs tui {})",
+                    path.display(),
+                    path.display()
+                )
+            } else if error_is_non_ntfs(err) {
+                format!("{action} failed: {} is not NTFS ({err})", path.display())
+            } else {
+                format!("{action} failed: {}: {err}", path.display())
+            }
+        }
     }
 }
 
@@ -462,7 +508,15 @@ fn surface_action_error(app: &mut AppState, msg: String) {
 /// Entry point for `chkntfs tui`.
 pub fn run(devices: Vec<PathBuf>) -> Result<()> {
     let drives = if devices.is_empty() {
-        crate::rescue::discover_ntfs_candidates()?
+        // Classified error text here too — a /dev scan denied by permissions
+        // or a vanished device should explain itself, not dump a raw errno.
+        crate::rescue::discover_ntfs_candidates().map_err(|e| {
+            anyhow::anyhow!(explain_device_error(
+                "device discovery",
+                Path::new("/dev"),
+                e.as_ref()
+            ))
+        })?
     } else {
         devices
     };
@@ -1677,5 +1731,99 @@ mod tests {
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explain_device_error_maps_enxio_enodev_enomedium_to_device_gone() {
+        // ENXIO (6) / ENODEV (19) / ENOMEDIUM (123): the drive vanished —
+        // ENODEV even surfaces as ErrorKind::NotFound, which is why the raw
+        // errno is classified before the kind.
+        for errno in [6, 19, 123] {
+            let err = NtfsError::Io {
+                offset: 0,
+                source: std::io::Error::from_raw_os_error(errno),
+            };
+            let msg = explain_device_error("image", Path::new("/dev/sdb"), &err);
+            assert!(
+                msg.contains("device disappeared"),
+                "errno {errno}: {msg}"
+            );
+            assert!(msg.contains("unplugged"), "errno {errno}: {msg}");
+            assert!(msg.contains("reconnect"), "errno {errno}: {msg}");
+            assert!(!msg.contains("sudo"), "errno {errno}: {msg}");
+        }
+    }
+
+    #[test]
+    fn explain_device_error_maps_errofs_to_read_only() {
+        let err = NtfsError::Io {
+            offset: 0,
+            source: std::io::Error::from_raw_os_error(30), // EROFS
+        };
+        let msg = explain_device_error("fix apply", Path::new("/dev/sdb"), &err);
+        assert!(msg.contains("read-only"), "{msg}");
+        assert!(!msg.contains("sudo"), "{msg}");
+    }
+
+    #[test]
+    fn explain_device_error_maps_enospc_to_destination_full() {
+        let err = NtfsError::Io {
+            offset: 0,
+            source: std::io::Error::from_raw_os_error(28), // ENOSPC
+        };
+        let msg = explain_device_error("image", Path::new("/mnt/out/disk.img"), &err);
+        assert!(msg.contains("full"), "{msg}");
+        assert!(!msg.contains("sudo"), "{msg}");
+    }
+
+    #[test]
+    fn explain_device_error_keeps_sudo_hint_on_eperm() {
+        // EPERM (1) is ErrorKind::PermissionDenied but its Display text is
+        // "Operation not permitted", so the old string match missed it; the
+        // classifier must still produce the sudo hint.
+        let io = std::io::Error::from_raw_os_error(1);
+        assert_eq!(io.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!io.to_string().contains("Permission denied"));
+        let err = NtfsError::Io { offset: 0, source: io };
+        let msg = explain_device_error("check", Path::new("/dev/sda1"), &err);
+        assert!(msg.contains("permission denied"), "{msg}");
+        assert!(msg.contains("sudo chkntfs tui /dev/sda1"), "{msg}");
+    }
+
+    #[test]
+    fn classified_io_errors_reach_error_window_and_app_survives() {
+        // errno → substring the classified message must contain. Every case
+        // goes through surface_action_error (the error surface that keeps the
+        // TUI alive): busy must clear and the message must land in ticker +
+        // log verbatim — no panic, no abort.
+        let cases: &[(i32, &str)] = &[
+            (19, "device disappeared"),            // ENODEV
+            (6, "unplugged"),                      // ENXIO
+            (30, "read-only"),                     // EROFS
+            (1, "sudo chkntfs tui /dev/sdb"),      // EPERM
+        ];
+        for &(errno, needle) in cases {
+            let mut app = test_app(10, 4, 100);
+            app.busy = true;
+            surface_action_error(
+                &mut app,
+                explain_device_error(
+                    "check",
+                    Path::new("/dev/sdb"),
+                    &NtfsError::Io {
+                        offset: 0,
+                        source: std::io::Error::from_raw_os_error(errno),
+                    },
+                ),
+            );
+            assert!(!app.busy, "errno {errno}: TUI must stay usable");
+            assert!(
+                app.ticker.contains(needle),
+                "errno {errno}: ticker was: {}",
+                app.ticker
+            );
+            assert_eq!(app.log.len(), 1, "errno {errno}");
+            assert_eq!(app.log[0], app.ticker, "errno {errno}");
+        }
     }
 }

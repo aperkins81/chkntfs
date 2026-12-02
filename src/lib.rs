@@ -21,6 +21,7 @@ pub mod fix;
 pub mod hiber;
 mod health;
 pub mod index;
+pub mod ioerr;
 pub mod logfile;
 pub mod mft;
 pub mod mst;
