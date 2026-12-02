@@ -1,10 +1,13 @@
-//! Static chrome: drive bar, legend, actions, toggles, ticker.
+//! Static chrome inside one Win98-style window frame: header/status line,
+//! cluster grid, divider, and a compact legend/actions/toggles/ticker status
+//! area. No nested boxes — sections are separated by blank space or a single
+//! thin divider.
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph},
     Frame,
 };
 
@@ -14,33 +17,72 @@ use super::AppState;
 
 pub fn draw(frame: &mut Frame, app: &AppState) {
     let area = frame.area();
-    let chunks = Layout::default()
+    let drive = app
+        .drives
+        .get(app.drive_idx)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(no device)".into());
+    // The one and only box: a Win98 double-line window frame titled with the
+    // selected volume/device. Everything else renders inside `inner`.
+    let outer = Block::default()
+        .title(format!(" chkntfs — Disk Doctor — {drive} "))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double);
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),  // title + drive
-            Constraint::Min(6),     // grid
-            Constraint::Length(4),  // legend
-            Constraint::Length(4),  // actions
-            Constraint::Length(4),  // toggles
-            Constraint::Length(2),  // ticker
+            Constraint::Length(1), // header / status line
+            Constraint::Min(4),   // cluster map (split when tree browser is open)
+            Constraint::Length(1), // thin divider + cluster-map label
+            Constraint::Length(6), // compact status area
         ])
-        .split(area);
+        .split(inner);
 
-    draw_header(frame, chunks[0], app);
-    draw_grid(frame, chunks[1], &app.grid);
-    draw_legend(frame, chunks[2]);
-    draw_actions(frame, chunks[3]);
-    draw_toggles(frame, chunks[4], app);
-    draw_ticker(frame, chunks[5], app);
+    draw_header(frame, rows[0], app);
 
+    // Main area: grid alone, or grid | vertical divider | tree browser.
     if app.tree_view {
-        draw_tree_browser(frame, area, app);
-    } else if app.log_expanded {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(60),
+                Constraint::Length(1),
+                Constraint::Min(20),
+            ])
+            .split(rows[1]);
+        draw_grid(frame, cols[0], &app.grid);
+        draw_vdivider(frame, cols[1]);
+        draw_tree_browser(frame, cols[2], app);
+    } else {
+        draw_grid(frame, rows[1], &app.grid);
+    }
+
+    draw_hdivider(frame, rows[2], &app.grid);
+
+    let status = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // legend
+            Constraint::Length(2), // actions / shortcuts
+            Constraint::Length(2), // toggles
+            Constraint::Length(1), // ticker
+        ])
+        .split(rows[3]);
+    draw_legend(frame, status[0]);
+    draw_actions(frame, status[1]);
+    draw_toggles(frame, status[2], app);
+    draw_ticker(frame, status[3], app);
+
+    if app.log_expanded {
+        // Floating log window: a popup, so it keeps its own retro frame.
         let log_area = Rect {
-            x: area.x + 2,
-            y: area.y + 2,
-            width: area.width.saturating_sub(4),
-            height: area.height.saturating_sub(4),
+            x: inner.x + 1,
+            y: inner.y + 1,
+            width: inner.width.saturating_sub(2),
+            height: inner.height.saturating_sub(2),
         };
         let lines: Vec<Line> = app
             .log
@@ -53,6 +95,7 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
         let block = Block::default()
             .title(" Log (L to close) ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Double)
             .style(Style::default().bg(Color::Black));
         frame.render_widget(Paragraph::new(lines).block(block), log_area);
     }
@@ -68,41 +111,48 @@ pub fn tree_window(cursor: usize, len: usize, visible: usize) -> (usize, usize) 
     (start, (start + visible).min(len))
 }
 
+/// Side pane next to the grid (no box of its own; a thin vertical divider
+/// separates it). One bold header row, the browsable list, and — when a row
+/// is expanded — a bottom detail row.
 fn draw_tree_browser(frame: &mut Frame, area: Rect, app: &AppState) {
-    let pane = Rect {
-        x: area.x + 1,
-        y: area.y + 1,
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
-    };
-    // Reserve the last inner row for the detail line when one is open.
+    if area.width < 3 || area.height < 2 {
+        return;
+    }
     let detail_rows = usize::from(app.tree_detail.is_some());
-    let visible = (pane.height.saturating_sub(2) as usize).saturating_sub(detail_rows);
     let cursor = app.tree_cursor.min(app.tree.len().saturating_sub(1));
+    // Header row plus the optional bottom detail row are not list rows.
+    let visible = (area.height as usize).saturating_sub(1 + detail_rows);
     let (start, end) = tree_window(cursor, app.tree.len(), visible);
-    let width = pane.width.saturating_sub(2) as usize;
-    let mut lines: Vec<Line> = app.tree[start..end]
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let mut text: String = e.line().chars().take(width.max(1)).collect();
-            let selected = start + i == cursor;
-            if selected {
-                text = format!("{text:<width$}");
-            }
-            let fg = match e.status {
-                Some(ref st) if st.is_terminal_success() => Color::Cyan,
-                Some(_) => Color::Red,
-                None => Color::Gray,
-            };
-            let style = if selected {
-                Style::default().fg(Color::Black).bg(fg)
-            } else {
-                Style::default().fg(fg)
-            };
-            Line::from(Span::styled(text, style))
-        })
-        .collect();
+    let width = area.width as usize;
+    let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
+    lines.push(Line::from(Span::styled(
+        format!(
+            " Recovered {}/{} ",
+            if app.tree.is_empty() { 0 } else { cursor + 1 },
+            app.tree.len()
+        ),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for (i, e) in app.tree[start..end].iter().enumerate() {
+        let mut text: String = e.line().chars().take(width.max(1)).collect();
+        let selected = start + i == cursor;
+        if selected {
+            text = format!("{text:<width$}");
+        }
+        let fg = match e.status {
+            Some(ref st) if st.is_terminal_success() => Color::Cyan,
+            Some(_) => Color::Red,
+            None => Color::Gray,
+        };
+        let style = if selected {
+            Style::default().fg(Color::Black).bg(fg)
+        } else {
+            Style::default().fg(fg)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
     if let Some(d) = &app.tree_detail {
         lines.push(Line::from(Span::styled(
             d.chars().take(width.max(1)).collect::<String>(),
@@ -111,17 +161,7 @@ fn draw_tree_browser(frame: &mut Frame, area: Rect, app: &AppState) {
                 .add_modifier(Modifier::BOLD),
         )));
     }
-    let title = format!(
-        " Recovered {}/{} · {} (↑↓ move · Enter detail · V/Esc close) ",
-        if app.tree.is_empty() { 0 } else { cursor + 1 },
-        app.tree.len(),
-        app.output.display()
-    );
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .style(Style::default().bg(Color::Black).fg(Color::Cyan));
-    frame.render_widget(Paragraph::new(lines).block(block), pane);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Compact volume flags for the header (`DIRTY · HIBER · BAD:n`, or `clean`).
@@ -150,35 +190,24 @@ pub(crate) fn format_status_flags(
     }
 }
 
+/// Header/status line directly under the frame title: drive N of M plus the
+/// volume state and the drive-switch/quit hints.
 fn draw_header(frame: &mut Frame, area: Rect, app: &AppState) {
-    let drive = app
-        .drives
-        .get(app.drive_idx)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(no device)".into());
-    let title = format!(
-        " chkntfs — Disk Doctor   drive {} of {} ",
-        app.drive_idx + 1,
-        app.drives.len().max(1)
-    );
     // Bad-cluster count needs $BadClus runlist parse; skip for now (not cheap
     // enough to block header paint / drive switch).
     let status = format_status_flags(app.dirty, app.hibernated, None);
     let src = if app.using_image() { "image" } else { "device" };
     let line = Line::from(vec![
         Span::styled(
-            title,
+            format!("drive {} of {}", app.drive_idx + 1, app.drives.len().max(1)),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!("  {drive} · NTFS · {status} · src: {src}")),
+        Span::raw(format!(" · NTFS · {status} · src: {src}")),
         Span::raw("  [Tab] next  [B] prev  [Q] quit"),
     ]);
-    frame.render_widget(
-        Paragraph::new(line).block(Block::default().borders(Borders::ALL)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn cell_style(state: CellState) -> Style {
@@ -192,9 +221,11 @@ fn cell_style(state: CellState) -> Style {
     }
 }
 
+/// Cluster map filling its whole area (no box; the divider below carries the
+/// old grid title as its label).
 fn draw_grid(frame: &mut Frame, area: Rect, grid: &ClusterGrid) {
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let inner_h = area.height.saturating_sub(2) as usize;
+    let inner_w = area.width as usize;
+    let inner_h = area.height as usize;
     let mut text: Vec<Line> = Vec::with_capacity(inner_h);
     for r in 0..inner_h {
         let src_r = if grid.rows == inner_h {
@@ -216,40 +247,64 @@ fn draw_grid(frame: &mut Frame, area: Rect, grid: &ClusterGrid) {
         }
         text.push(Line::from(spans));
     }
-    let title = format!(
+    frame.render_widget(Paragraph::new(text), area);
+}
+
+/// Thin horizontal divider between the grid and the status area; the
+/// cluster-map scale label sits embedded in it, Win98 status-bar style.
+fn draw_hdivider(frame: &mut Frame, area: Rect, grid: &ClusterGrid) {
+    let label = format!(
         " cluster map · {} clusters/cell · [Z] zoom ",
         grid.clusters_per_bucket
     );
-    frame.render_widget(
-        Paragraph::new(text).block(Block::default().title(title).borders(Borders::ALL)),
-        area,
-    );
+    let fill = area
+        .width
+        .saturating_sub(2 + label.chars().count() as u16);
+    let line = Line::from(vec![
+        Span::raw("──"),
+        Span::styled(label, Style::default().fg(Color::Yellow)),
+        Span::raw("─".repeat(fill as usize)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
+/// One-column vertical divider between the grid and the tree pane.
+fn draw_vdivider(frame: &mut Frame, area: Rect) {
+    let text: Vec<Line> = (0..area.height).map(|_| Line::from("│")).collect();
+    frame.render_widget(Paragraph::new(text), area);
+}
+
+/// Single-line legend inside the status area (glyph colors match the grid).
 fn draw_legend(frame: &mut Frame, area: Rect) {
-    let row1 = Line::from(vec![
-        Span::raw(format!(" {} allocated   {} free        ", CellState::Allocated.glyph(), CellState::Free.glyph())),
+    let spans = vec![
+        Span::raw(format!(
+            "{} allocated {} free ",
+            CellState::Allocated.glyph(),
+            CellState::Free.glyph()
+        )),
         Span::styled(
-            format!("{} reading now   ", CellState::Reading.glyph()),
+            format!("{} reading ", CellState::Reading.glyph()),
             Style::default().fg(Color::Cyan),
         ),
         Span::styled(
-            format!("{} writing/fixing ", CellState::Writing.glyph()),
+            format!("{} writing ", CellState::Writing.glyph()),
             Style::default().fg(Color::Yellow),
         ),
-    ]);
-    let row2 = format!(
-        " {} bad sector  {} fixed       {} recovered     {} carved hit ",
-        CellState::Bad.glyph(),
-        CellState::Fixed.glyph(),
-        CellState::Recovered.glyph(),
-        CellState::Carved.glyph(),
-    );
-    frame.render_widget(
-        Paragraph::new(vec![row1, Line::from(row2)])
-            .block(Block::default().title(" Legend ").borders(Borders::ALL)),
-        area,
-    );
+        Span::raw(format!(
+            "{} bad {} fixed ",
+            CellState::Bad.glyph(),
+            CellState::Fixed.glyph()
+        )),
+        Span::styled(
+            format!(
+                "{} recovered {} carved",
+                CellState::Recovered.glyph(),
+                CellState::Carved.glyph()
+            ),
+            Style::default().fg(Color::Magenta),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_actions(frame: &mut Frame, area: Rect) {
@@ -257,10 +312,7 @@ fn draw_actions(frame: &mut Frame, area: Rect) {
         Line::from("[C]heck  f[I]x --yes  [D] deleted  ca[R]ve  [M]ft-carve  [G] image  [A]uto-rescue"),
         Line::from("[S]/P] stop  [O]utput  [V]iew tree  [L]og  [Z]oom"),
     ];
-    frame.render_widget(
-        Paragraph::new(lines).block(Block::default().title(" Actions ").borders(Borders::ALL)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_toggles(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -283,14 +335,7 @@ fn draw_toggles(frame: &mut Frame, area: Rect, app: &AppState) {
             app.output.display(),
         )),
     ];
-    frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .title(" Toggles (1=on · 0=off) ")
-                .borders(Borders::ALL),
-        ),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Ticker line: message plus `· 12M/s · ETA mm:ss` while a run reports one.
@@ -312,8 +357,7 @@ fn draw_ticker(frame: &mut Frame, area: Rect, app: &AppState) {
         Style::default().fg(Color::Green)
     };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(ticker_text(app), style)))
-            .block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(Line::from(Span::styled(ticker_text(app), style))),
         area,
     );
 }
@@ -360,6 +404,8 @@ pub fn snapshot_80x24(app: &AppState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::tree::TreeEntry;
+    use ratatui::{backend::TestBackend, Terminal};
     use std::path::PathBuf;
 
     fn test_app() -> AppState {
@@ -373,6 +419,96 @@ mod tests {
         app.ticker = "idle".into();
         app.log = vec!["hello".into()];
         app
+    }
+
+    /// Render one 80×24 frame and return it as a char matrix.
+    fn render_chars(app: &AppState) -> Vec<Vec<char>> {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut rows = Vec::new();
+        for y in 0..24 {
+            let mut row = Vec::new();
+            for x in 0..80 {
+                row.push(buf[(x, y)].symbol().chars().next().unwrap_or(' '));
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn one_line(rows: &[Vec<char>], y: usize) -> String {
+        rows[y].iter().collect()
+    }
+
+    #[test]
+    fn base_console_has_exactly_one_outer_frame() {
+        let mut app = test_app();
+        app.grid.paint_range(0, 50, CellState::Allocated);
+        let rows = render_chars(&app);
+        // Win98 double-line frame on the whole console.
+        assert_eq!(rows[0][0], '╔');
+        assert_eq!(rows[23][0], '╚');
+        assert_eq!(rows[0][79], '╗');
+        assert_eq!(rows[23][79], '╝');
+        // Drive name lives in the frame title.
+        assert!(one_line(&rows, 0).contains("/dev/sdb"));
+        // No nested single-line boxes anywhere in the base console.
+        let flat: String = rows.iter().flatten().collect();
+        assert!(!flat.contains('┌') && !flat.contains('└'));
+        assert_eq!(flat.matches('╔').count(), 1);
+        // Content inside the frame: header, grid glyphs, thin divider,
+        // shortcuts, toggles, ticker.
+        assert!(one_line(&rows, 1).contains("drive 1 of 1"));
+        assert!(rows.iter().any(|r| r.contains(&'▓') && r.contains(&'░')));
+        assert!(rows.iter().any(|r| {
+            let s: String = r.iter().collect();
+            s.contains("clusters/cell") && s.matches('─').count() >= 30
+        }));
+        assert!(one_line(&rows, 17).contains("allocated"));
+        assert!(one_line(&rows, 18).contains("[C]heck"));
+        assert!(one_line(&rows, 19).contains("[S]/P] stop"));
+        assert!(one_line(&rows, 20).contains("[1]rescue:"));
+        assert!(one_line(&rows, 22).contains("idle"));
+    }
+
+    #[test]
+    fn tree_browser_is_a_side_pane_with_one_divider() {
+        let mut app = test_app();
+        app.tree = vec![TreeEntry {
+            path: "a.txt".into(),
+            status: None,
+            size: 3,
+            on_disk: true,
+            mft_record: None,
+            sha256: None,
+            unreadable: 0,
+            reason: None,
+        }];
+        app.tree_view = true;
+        let rows = render_chars(&app);
+        let flat: String = rows.iter().flatten().collect();
+        // Side pane, not a popup: no second window frame.
+        assert_eq!(flat.matches('╔').count(), 1);
+        assert!(flat.contains("Recovered 1/1"));
+        // Exactly one vertical divider column next to the pane.
+        let divider_cols: Vec<usize> = (0..80)
+            .filter(|&x| rows.iter().any(|r| r[x] == '│'))
+            .collect();
+        assert_eq!(divider_cols.len(), 1, "expected one vertical divider");
+        // The tree pane is to the right of the divider.
+        let x = divider_cols[0];
+        assert!(x > 40);
+        assert!(rows.iter().any(|r| r[x..].contains(&'a')));
+    }
+
+    #[test]
+    fn log_popup_keeps_its_own_floating_frame() {
+        let mut app = test_app();
+        app.log_expanded = true;
+        let rows = render_chars(&app);
+        assert_eq!(rows[2][2], '╔'); // inset popup frame
+        assert!(one_line(&rows, 2).contains("Log (L to close)"));
     }
 
     #[test]
