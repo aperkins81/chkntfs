@@ -17,10 +17,11 @@
 | v0.15.0 | TUI auto-rescue (`A`) + DIRTY/HIBER header flags | DONE |
 | v0.16.0 | whole-disk partition scan + `recover --partition-scan` multi-volume | DONE |
 | v0.17.0 | SMART health via smartctl + rescue I/O escalation on worsening image | DONE |
+| v0.18.0 | polish: classified I/O errors, single-frame TUI, cooperative stop, cargo-fuzz targets | DONE |
 
 ---
 
-## v0.18.0 — polish & hygiene (next)
+## v0.18.0 — polish & hygiene (shipped)
 
 No new user-facing capability; reliability / docs / code-hygiene gate after
 the v0.13–v0.17 feature dump. Goal: product map matches master tip
