@@ -109,6 +109,9 @@ and merges name/parent hints from
 .B \-\-carve
 scans free clusters for JPEG/PNG/GIF/PDF/ZIP/ELF/PE signatures into
 .BR carved/ .
+A stopped scan continues from the last cluster recorded in
+.B session.json
+instead of re-reading the prefix.
 .B \-\-fragmented
 (with
 .BR \-\-carve )

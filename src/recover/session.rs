@@ -36,6 +36,15 @@ pub struct RecoverSession {
     /// Drive-class label recorded by `chkntfs rescue` (`Stable`/`Degraded`/`Dying`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<String>,
+    /// Next cluster a stopped signature carve should scan. Absent, or `1`,
+    /// means start at the beginning. `#[serde(default)]` keeps pre-v0.19
+    /// session files loadable without a version bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carve_resume_lcn: Option<u64>,
+    /// Per-signature file counters aligned with the carve signature table,
+    /// captured together with [`Self::carve_resume_lcn`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carve_counters: Vec<u64>,
 }
 
 /// How a run relates to any prior session in the output directory.
@@ -63,6 +72,8 @@ impl RecoverSession {
             updated_at: now,
             last_phase: None,
             probe: None,
+            carve_resume_lcn: None,
+            carve_counters: Vec::new(),
         }
     }
 
@@ -224,6 +235,56 @@ pub fn record_phase(opts: &RecoverOptions, phase: &str) {
     }
 }
 
+/// Next signature-carve position. `lcn == 1` and empty counters mean a full
+/// scan: no cursor, `--dry-run`, or no session file.
+pub fn load_carve_cursor(opts: &RecoverOptions) -> (u64, Vec<u64>) {
+    if opts.dry_run {
+        return (1, Vec::new());
+    }
+    let Ok(Some(s)) = RecoverSession::load(&session_path(&opts.output)) else {
+        return (1, Vec::new());
+    };
+    match s.carve_resume_lcn {
+        Some(lcn) if lcn > 1 => (lcn, s.carve_counters),
+        _ => (1, Vec::new()),
+    }
+}
+
+/// Persist the next cluster a signature carve should scan, plus the
+/// per-signature counters at that moment. No-op without a session file, on
+/// `--dry-run`, or when `lcn <= 1` (the same as no cursor; does not wipe a
+/// cursor already stored).
+pub fn record_carve_cursor(opts: &RecoverOptions, lcn: u64, counters: &[u64]) {
+    if opts.dry_run || lcn <= 1 {
+        return;
+    }
+    let sp = session_path(&opts.output);
+    if let Ok(Some(mut s)) = RecoverSession::load(&sp) {
+        s.carve_resume_lcn = Some(lcn);
+        s.carve_counters = counters.to_vec();
+        s.updated_at = rfc3339_now();
+        let _ = s.save(&sp);
+    }
+}
+
+/// Drop a signature-carve cursor after the scan reaches the end of the volume.
+/// No-op without a session file or on `--dry-run`.
+pub fn clear_carve_cursor(opts: &RecoverOptions) {
+    if opts.dry_run {
+        return;
+    }
+    let sp = session_path(&opts.output);
+    if let Ok(Some(mut s)) = RecoverSession::load(&sp) {
+        if s.carve_resume_lcn.is_none() && s.carve_counters.is_empty() {
+            return;
+        }
+        s.carve_resume_lcn = None;
+        s.carve_counters.clear();
+        s.updated_at = rfc3339_now();
+        let _ = s.save(&sp);
+    }
+}
+
 pub fn rfc3339_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -327,9 +388,13 @@ mod tests {
         let sp = session_path(&dir);
         let mut s = RecoverSession::new(Path::new("/dev/sdx"), 4096, "fp".into());
         s.last_phase = Some("carve".into());
+        s.carve_resume_lcn = Some(42);
+        s.carve_counters = vec![1, 0, 3];
         s.save(&sp).unwrap();
         let back = RecoverSession::load(&sp).unwrap().unwrap();
         assert_eq!(s, back);
+        assert_eq!(back.carve_resume_lcn, Some(42));
+        assert_eq!(back.carve_counters, vec![1, 0, 3]);
         assert!(RecoverSession::load(&dir.join("nope.json")).unwrap().is_none());
         let json = fs::read_to_string(&sp).unwrap();
         assert!(json.contains("\"version\": 1"));
@@ -442,6 +507,73 @@ mod tests {
         // Manifest writer in resume mode starts empty afterwards.
         let w = ManifestWriter::for_run(&out, 512, &base_opts(&out)).unwrap();
         assert_eq!(w.completed_len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_session_json_has_no_carve_cursor() {
+        let dir = tmp("legacy-json");
+        let sp = session_path(&dir);
+        fs::write(
+            &sp,
+            r#"{
+  "version": 1,
+  "source": "/dev/sdx",
+  "source_size": 4096,
+  "options_fingerprint": "fp",
+  "started_at": "1970-01-01T00:00:00Z",
+  "updated_at": "1970-01-01T00:00:00Z",
+  "last_phase": "carve"
+}
+"#,
+        )
+        .unwrap();
+        let s = RecoverSession::load(&sp).unwrap().unwrap();
+        assert_eq!(s.carve_resume_lcn, None);
+        assert!(s.carve_counters.is_empty());
+        assert_eq!(s.last_phase.as_deref(), Some("carve"));
+        let opts = base_opts(&dir);
+        assert_eq!(load_carve_cursor(&opts), (1, Vec::new()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn carve_cursor_records_and_clears_only_with_a_session() {
+        let dir = tmp("cursor");
+        let src = src_file(&dir, 1024);
+        let out = dir.join("out");
+        let opts = base_opts(&out);
+
+        record_carve_cursor(&opts, 80, &[4]);
+        assert!(RecoverSession::load(&session_path(&out)).unwrap().is_none());
+
+        begin(&src, &opts).unwrap();
+        record_carve_cursor(&opts, 1, &[9]);
+        let fresh = RecoverSession::load(&session_path(&out)).unwrap().unwrap();
+        assert_eq!(fresh.carve_resume_lcn, None);
+
+        record_carve_cursor(&opts, 80, &[4, 1]);
+        let saved = RecoverSession::load(&session_path(&out)).unwrap().unwrap();
+        assert_eq!(saved.carve_resume_lcn, Some(80));
+        assert_eq!(saved.carve_counters, vec![4, 1]);
+        assert_eq!(load_carve_cursor(&opts), (80, vec![4, 1]));
+
+        clear_carve_cursor(&opts);
+        let cleared = RecoverSession::load(&session_path(&out)).unwrap().unwrap();
+        assert_eq!(cleared.carve_resume_lcn, None);
+        assert!(cleared.carve_counters.is_empty());
+        assert_eq!(load_carve_cursor(&opts), (1, Vec::new()));
+
+        let mut dry = base_opts(&out);
+        dry.dry_run = true;
+        record_carve_cursor(&dry, 90, &[7]);
+        assert_eq!(
+            RecoverSession::load(&session_path(&out))
+                .unwrap()
+                .unwrap()
+                .carve_resume_lcn,
+            None
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

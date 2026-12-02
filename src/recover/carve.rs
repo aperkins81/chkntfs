@@ -865,6 +865,25 @@ fn emit_carved(
     Ok(())
 }
 
+/// Where a signature carve should start, and the per-signature counters
+/// already consumed. `lcn <= 1` is a full scan from LCN 1 with counters at 0
+/// when `counters` is empty.
+#[derive(Debug, Clone)]
+pub struct CarveResume {
+    pub lcn: u64,
+    pub counters: Vec<u64>,
+}
+
+impl CarveResume {
+    #[cfg(test)]
+    pub fn start() -> Self {
+        Self {
+            lcn: 1,
+            counters: Vec::new(),
+        }
+    }
+}
+
 /// Carve free (or all, when bitmap missing) clusters for known signatures.
 #[cfg(test)]
 pub fn carve_free_clusters<R: SectorReader>(
@@ -872,7 +891,7 @@ pub fn carve_free_clusters<R: SectorReader>(
     opts: &RecoverOptions,
     manifest: &mut ManifestWriter,
 ) -> anyhow::Result<u64> {
-    carve_free_clusters_with(vol, opts, manifest, &NullSink, None)
+    carve_free_clusters_with(vol, opts, manifest, &NullSink, None, &CarveResume::start())
 }
 
 pub fn carve_free_clusters_with<R: SectorReader>(
@@ -881,9 +900,10 @@ pub fn carve_free_clusters_with<R: SectorReader>(
     manifest: &mut ManifestWriter,
     sink: &dyn ProgressSink,
     stop: Option<&AtomicBool>,
+    resume: &CarveResume,
 ) -> anyhow::Result<u64> {
     let bitmap = load_bitmap_bits(vol);
-    carve_clusters_with(vol, opts, manifest, bitmap, sink, stop)
+    carve_clusters_with(vol, opts, manifest, bitmap, sink, stop, resume)
 }
 
 /// Like [`carve_free_clusters_with`], but the caller supplies the `$Bitmap`
@@ -896,12 +916,24 @@ pub fn carve_clusters_with<R: SectorReader>(
     bitmap: Option<Vec<u8>>,
     sink: &dyn ProgressSink,
     stop: Option<&AtomicBool>,
+    resume: &CarveResume,
 ) -> anyhow::Result<u64> {
     sink.emit(ProgressEvent::PhaseStart { name: "carve" });
     super::session::record_phase(opts, "carve");
     let cluster = vol.bytes_per_cluster.max(512);
     let disk_size = vol.reader.size();
     let total_clusters = disk_size / cluster;
+    let start_lcn = resume.lcn.max(1);
+    if start_lcn > 1 && start_lcn < total_clusters {
+        eprintln!(
+            "note: resuming carve at LCN {start_lcn} of {total_clusters} \
+             (not re-reading clusters before this LCN)"
+        );
+        sink.emit(ProgressEvent::Stats {
+            label: "carve_resume_lcn",
+            value: start_lcn,
+        });
+    }
     // Prefer the caller-supplied $Bitmap (mft-carve mode loads it from the
     // carved record 6); otherwise fall back to reading it via the MFT.
     let bitmap = bitmap.or_else(|| load_bitmap_bits(vol));
@@ -923,11 +955,11 @@ pub fn carve_clusters_with<R: SectorReader>(
             if lcn.is_multiple_of(1 << 20) && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 eprintln!(
                     "carve stopped during candidate-pool build \
-                     (manifest kept; re-run to resume)"
+                     (manifest kept; cluster cursor unchanged)"
                 );
                 return Ok(0);
             }
-            if !bit_allocated(bits, lcn) {
+            if !bit_allocated(bits, lcn) && lcn >= start_lcn {
                 list.push(lcn);
             }
         }
@@ -950,9 +982,13 @@ pub fn carve_clusters_with<R: SectorReader>(
     }
 
     let mut counters = [0u64; SIGS.len()];
+    for (i, c) in resume.counters.iter().take(SIGS.len()).enumerate() {
+        counters[i] = *c;
+    }
     let mut carved = 0u64;
-    let mut lcn = 1u64; // skip boot
+    let mut lcn = start_lcn; // skip boot; a saved cursor jumps ahead
     let mut cluster_buf = vec![0u8; cluster as usize];
+    let mut stopped = false;
 
     while lcn < total_clusters {
         // Cooperative stop: a relaxed atomic load per cluster is negligible
@@ -961,8 +997,11 @@ pub fn carve_clusters_with<R: SectorReader>(
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             eprintln!(
                 "carve stopped at LCN {lcn} of {total_clusters} \
-                 (manifest kept; re-run to resume)"
+                 (manifest kept; re-run continues from this cluster \
+                  without re-reading the prefix)"
             );
+            super::session::record_carve_cursor(opts, lcn, &counters);
+            stopped = true;
             break;
         }
         if lcn.is_multiple_of(4096) {
@@ -1134,6 +1173,9 @@ pub fn carve_clusters_with<R: SectorReader>(
         )?;
         carved += 1;
         lcn = end_lcn + 1;
+    }
+    if !stopped {
+        super::session::clear_carve_cursor(opts);
     }
     Ok(carved)
 }
@@ -1621,8 +1663,15 @@ mod tests {
         let opts = test_opts(&out, false, None);
         let mut manifest = ManifestWriter::create(&out, 512).unwrap();
         let stop = AtomicBool::new(true);
-        let n =
-            carve_free_clusters_with(&vol, &opts, &mut manifest, &NullSink, Some(&stop)).unwrap();
+        let n = carve_free_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            &NullSink,
+            Some(&stop),
+            &CarveResume::start(),
+        )
+        .unwrap();
         assert_eq!(n, 0);
         let (_, stats) = manifest.finish().unwrap();
         assert_eq!(stats.carved, 0);
@@ -1662,13 +1711,221 @@ mod tests {
         }
         let stop = AtomicBool::new(false);
         let sink = StopOnProgress(&stop);
-        let n =
-            carve_free_clusters_with(&vol, &opts, &mut manifest, &sink, Some(&stop)).unwrap();
+        let n = carve_free_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            &sink,
+            Some(&stop),
+            &CarveResume::start(),
+        )
+        .unwrap();
         assert_eq!(n, 1, "first JPEG carved before the stop took effect");
         let (_, stats) = manifest.finish().unwrap();
         assert_eq!(stats.carved, 1);
         assert!(out.join("carved/jpeg/00001.jpg").exists());
         assert!(!out.join("carved/jpeg/00002.jpg").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    fn sample_jpeg(cluster: usize, seed: u64) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        jpeg.extend_from_slice(&rand_bytes(64, seed));
+        jpeg.extend_from_slice(&rand_bytes(cluster + 512 - jpeg.len() - 2, seed.wrapping_add(2)));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    /// Counts `read_exact_at` calls whose offset is strictly below `limit`.
+    struct PrefixReadCounter {
+        inner: MemImage,
+        limit: u64,
+        low: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SectorReader for PrefixReadCounter {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+            if offset < self.limit {
+                self.low
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.inner.read_exact_at(buf, offset)
+        }
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn carve_resume_skips_prefix_and_keeps_numbering() {
+        let cluster = 4096usize;
+        let jpeg = sample_jpeg(cluster, 111);
+        let mut jpeg2 = jpeg.clone();
+        jpeg2[32] ^= 0x5A;
+        let mut img = vec![0u8; cluster * 8192];
+        img[cluster..cluster + jpeg.len()].copy_from_slice(&jpeg);
+        img[cluster * 6000..cluster * 6000 + jpeg2.len()].copy_from_slice(&jpeg2);
+
+        let out = std::env::temp_dir().join(format!(
+            "chkntfs_carve_resume_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        let src = out.join("src.img");
+        fs::write(&src, &img).unwrap();
+        let mut opts = test_opts(&out, false, None);
+        opts.resume = true;
+        super::super::session::begin(&src, &opts).unwrap();
+
+        let vol = RecoverVolume::from_discovered(
+            MemImage::new(img.clone()),
+            empty_layout(cluster as u64),
+        );
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        struct StopOnProgress<'a>(&'a AtomicBool);
+        impl ProgressSink for StopOnProgress<'_> {
+            fn emit(&self, event: ProgressEvent) {
+                if let ProgressEvent::ClusterRange { .. } = event {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let sink = StopOnProgress(&stop);
+        let n = carve_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            None,
+            &sink,
+            Some(&stop),
+            &CarveResume::start(),
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        manifest.finish().unwrap();
+        assert_eq!(fs::read(out.join("carved/jpeg/00001.jpg")).unwrap(), jpeg);
+
+        let saved = super::super::session::RecoverSession::load(
+            &super::super::session::session_path(&out),
+        )
+        .unwrap()
+        .unwrap();
+        let cursor = saved.carve_resume_lcn.expect("stop persists a cursor");
+        assert!(cursor > 1 && cursor < 6000, "cursor {cursor} should sit between the two files");
+        assert_eq!(saved.carve_counters.first().copied(), Some(1));
+
+        let low = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = PrefixReadCounter {
+            inner: MemImage::new(img),
+            limit: cursor * cluster as u64,
+            low: std::sync::Arc::clone(&low),
+        };
+        let vol2 = RecoverVolume::from_discovered(reader, empty_layout(cluster as u64));
+        let mut manifest2 = ManifestWriter::create(&out, 512).unwrap();
+        let resume = CarveResume {
+            lcn: cursor,
+            counters: saved.carve_counters.clone(),
+        };
+        let n2 = carve_clusters_with(
+            &vol2,
+            &opts,
+            &mut manifest2,
+            None,
+            &NullSink,
+            None,
+            &resume,
+        )
+        .unwrap();
+        assert_eq!(n2, 1, "signature past the cursor is carved");
+        assert_eq!(low.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            fs::read(out.join("carved/jpeg/00001.jpg")).unwrap(),
+            jpeg,
+            "first file is not rewritten"
+        );
+        assert_eq!(fs::read(out.join("carved/jpeg/00002.jpg")).unwrap(), jpeg2);
+        manifest2.finish().unwrap();
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn carve_completion_clears_cursor_and_next_run_starts_at_lcn_1() {
+        let cluster = 4096usize;
+        let jpeg = sample_jpeg(cluster, 111);
+        let mut img = vec![0u8; cluster * 8];
+        img[cluster..cluster + jpeg.len()].copy_from_slice(&jpeg);
+
+        let out = std::env::temp_dir().join(format!(
+            "chkntfs_carve_resume_done_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        let src = out.join("src.img");
+        fs::write(&src, &img).unwrap();
+        let mut opts = test_opts(&out, false, None);
+        opts.resume = true;
+        super::super::session::begin(&src, &opts).unwrap();
+        super::super::session::record_carve_cursor(&opts, 4, &[3]);
+
+        let vol = RecoverVolume::from_discovered(
+            MemImage::new(img.clone()),
+            empty_layout(cluster as u64),
+        );
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        let n = carve_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            None,
+            &NullSink,
+            None,
+            &CarveResume {
+                lcn: 4,
+                counters: vec![3],
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 0, "cursor is past the only signature");
+        manifest.finish().unwrap();
+        let cleared = super::super::session::RecoverSession::load(
+            &super::super::session::session_path(&out),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cleared.carve_resume_lcn, None);
+        assert!(cleared.carve_counters.is_empty());
+
+        let (lcn, counters) = super::super::session::load_carve_cursor(&opts);
+        assert_eq!(lcn, 1);
+        assert!(counters.is_empty());
+        let low = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = PrefixReadCounter {
+            inner: MemImage::new(img),
+            limit: 4 * cluster as u64,
+            low: std::sync::Arc::clone(&low),
+        };
+        let vol2 = RecoverVolume::from_discovered(reader, empty_layout(cluster as u64));
+        let mut manifest2 = ManifestWriter::create(&out, 512).unwrap();
+        let n2 = carve_clusters_with(
+            &vol2,
+            &opts,
+            &mut manifest2,
+            None,
+            &NullSink,
+            None,
+            &CarveResume { lcn, counters },
+        )
+        .unwrap();
+        assert_eq!(n2, 1);
+        assert!(
+            low.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "the run after a cleared cursor reads the prefix"
+        );
+        assert_eq!(fs::read(out.join("carved/jpeg/00001.jpg")).unwrap(), jpeg);
+        manifest2.finish().unwrap();
         let _ = fs::remove_dir_all(&out);
     }
 

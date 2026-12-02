@@ -66,6 +66,15 @@ targets landed (item 6 **done** — `fuzz/`, not in CI).
 
 ---
 
+## v0.19.0 — carve resume (shipped)
+
+A stopped `recover --carve` continues from the last scanned cluster.
+The next LCN and per-signature counters live in `session.json`; a re-run
+does not re-read the prefix. No version bump in this change. Spec:
+`docs/v019-carve-resume-plan.md`.
+
+---
+
 ## v0.13.0 — one-command auto rescue (shipped)
 
 `chkntfs rescue [DEVICE] --output DIR` — zero-decision recovery for old

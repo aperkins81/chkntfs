@@ -379,6 +379,9 @@ impl ProgressSink for UiSink {
                     ));
                 }
                 "image_bad" => self.bad_bytes.store(*value, Ordering::Relaxed),
+                "carve_resume_lcn" => self.set_ticker(format!(
+                    "resuming carve at LCN {value} (not re-reading the scanned prefix)"
+                )),
                 _ => self.set_ticker(format!("{label}={value}")),
             },
         }

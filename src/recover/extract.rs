@@ -831,7 +831,16 @@ fn extract_all<R: SectorReader>(
     }
 
     if opts.carve && !stop_requested(stop) {
-        let _ = super::carve::carve_free_clusters_with(vol, opts, &mut manifest, sink, stop)?;
+        let (lcn, counters) = super::session::load_carve_cursor(opts);
+        let resume = super::carve::CarveResume { lcn, counters };
+        let _ = super::carve::carve_free_clusters_with(
+            vol,
+            opts,
+            &mut manifest,
+            sink,
+            stop,
+            &resume,
+        )?;
     }
 
     let (path, stats) = manifest.finish()?;
