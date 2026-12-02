@@ -14,6 +14,8 @@ mod fix;
 mod hiber;
 mod health;
 mod index;
+#[cfg(feature = "tui")]
+mod ioerr;
 mod logfile;
 mod mft;
 mod mst;
