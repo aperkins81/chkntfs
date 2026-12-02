@@ -18,6 +18,7 @@
 | v0.16.0 | whole-disk partition scan + `recover --partition-scan` multi-volume | DONE |
 | v0.17.0 | SMART health via smartctl + rescue I/O escalation on worsening image | DONE |
 | v0.18.0 | polish: classified I/O errors, single-frame TUI, cooperative stop, cargo-fuzz targets | DONE |
+| v0.19.0 | signature-carve resume from the last scanned cluster | DONE |
 
 ---
 
@@ -70,8 +71,7 @@ targets landed (item 6 **done** — `fuzz/`, not in CI).
 
 A stopped `recover --carve` continues from the last scanned cluster.
 The next LCN and per-signature counters live in `session.json`; a re-run
-does not re-read the prefix. No version bump in this change. Spec:
-`docs/v019-carve-resume-plan.md`.
+does not re-read the prefix. Spec: `docs/v019-carve-resume-plan.md`.
 
 ---
 
