@@ -19,6 +19,7 @@
 | v0.17.0 | SMART health via smartctl + rescue I/O escalation on worsening image | DONE |
 | v0.18.0 | polish: classified I/O errors, single-frame TUI, cooperative stop, cargo-fuzz targets | DONE |
 | v0.19.0 | signature-carve resume from the last scanned cluster | DONE |
+| v0.20.0 | cross-link split; bitmap-less fragmented carve; OLE/MP4/MP3/SQLite signatures; `recover --map` gaps; fixed VHD payload | DONE |
 
 ---
 
@@ -82,19 +83,18 @@ The lowest MFT record keeps the LCN. Each later owner gets a byte copy in a
 freshly allocated cluster, a rewritten runlist, and a `$Bitmap` bit for the
 copy. The split is skipped when a run extends past the volume, a shared
 cluster is listed in `$BadClus`, or an owner is compressed, encrypted, or
-sparse. Included with the v1 polish. No version bump yet.
+sparse. Shipped in v0.20.0.
 
 ---
 
-## v1 boundary (current)
+## v0.20.0 — rescue expansion (shipped)
 
-Check and fix are frozen. Rescue may still grow as more ways to copy bytes
-off an old or dying disk. The command list, the non-goals, and the closed
-polish queue (cross-link, man page, spec row 14, 28-scenario fixture
-baseline) are in `docs/v1-boundary.md`. Rescue expansion is
-`docs/rescue-expand-plan.md`: phases 1–4 are done (fragmented carve without
-`$Bitmap`, OLE/MP4/MP3/SQLite signatures, `recover --map` gaps, and fixed
-VHD payloads). No version bump in this change.
+Check and fix stay frozen. This release ships `fix --deep` cross-link
+separation and four rescue additions: fragmented carve without `$Bitmap`,
+OLE/MP4/MP3/SQLite signatures, `recover --map` gaps, and fixed VHD payloads.
+The command list and non-goals are in `docs/v1-boundary.md`. Spec:
+`docs/rescue-expand-plan.md`. Fixture baseline on this tip: 28 scenarios,
+66 PASS, 0 FAIL.
 
 ---
 

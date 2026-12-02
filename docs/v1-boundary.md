@@ -2,8 +2,7 @@
 
 The commands below are the product. Check and fix do not gain new repair
 classes. Rescue may still grow, as more ways to copy bytes off an old or
-dying disk. Version stays 0.19.0 until the polish queue at the bottom is
-green. No release tag before that.
+dying disk. Shipped as 0.20.0.
 
 ## Locked surface
 
@@ -26,8 +25,7 @@ or other errors remain), `$MFTMirr` sync, `$LogFile` reset, boot restore,
 index repair, `$SDS` rebuild, quota reaccount, set-only `$Bitmap` repair,
 `$BadClus` rescan, and cross-link separation.
 
-Cross-link separation is part of this surface. The version stays 0.19.0
-until a later release commit.
+Cross-link separation is part of this surface. It shipped in 0.20.0.
 
 Every fix write is a planned before/after byte range. `fix` without `--yes`
 writes nothing. `recover`, `image`, and `rescue` never write the source.
@@ -59,17 +57,16 @@ as frozen above.
 
 ## Polish queue
 
-Closed 2026-12-03. The roadmap release checklist still applies to the next
-version bump.
+Closed 2026-12-03 and shipped in 0.20.0. The roadmap release checklist
+still applies to the next version bump.
 
 1. Cross-link split is in `chkntfs.1` and spec-gaps row 14, with the code
-   and scenario X. This change commits it. The version stays 0.19.0.
-2. `tests/make_fixtures.sh` on this tree: 28 scenarios, 66 PASS, 0 FAIL.
+   and scenario X. Shipped in 0.20.0.
+2. `tests/make_fixtures.sh` on the 0.20.0 tip: 28 scenarios, 66 PASS, 0 FAIL.
    Scenario X passed. E2b passes as a skip (no NODE INDX on that fixture).
    V6 passes as a skip (no `$UsnJrnl` on that fixture).
 3. README lists `image`. README out-of-scope, `docs/spec-gaps.md`,
    `docs/out-of-scope-status.md`, and `chkntfs.1` match the locked surface,
    including the model non-goal.
 
-A later release commit may bump the version. Until that tag, no new check
-or fix feature.
+Check and fix stay frozen. Until the next tag, no new check or fix feature.
