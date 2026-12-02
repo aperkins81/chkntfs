@@ -1,5 +1,35 @@
 use thiserror::Error;
 
+/// Decode an 8-byte OEM field as printable ASCII (non-printables → `.`).
+pub fn oem_ascii(found: &[u8; 8]) -> String {
+    found
+        .iter()
+        .map(|&b| {
+            if (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+fn bad_oem_message(found: &[u8; 8]) -> String {
+    let ascii = oem_ascii(found);
+    let hint = if found.starts_with(b"exFAT") {
+        "; this looks like exFAT — chkntfs only handles NTFS"
+    } else if found.starts_with(b"FAT")
+        || found.starts_with(b"MSDOS")
+        || found.starts_with(b"MSWIN")
+        || found.starts_with(b"mkfs.fat")
+    {
+        "; this looks like FAT — chkntfs only handles NTFS"
+    } else {
+        ""
+    };
+    format!("boot sector is not NTFS: OEM \"{ascii}\" {found:?} (expected \"NTFS    \"){hint}")
+}
+
 #[derive(Debug, Error)]
 pub enum NtfsError {
     #[error("I/O error at offset {offset:#x}: {source}")]
@@ -8,7 +38,7 @@ pub enum NtfsError {
         #[source]
         source: std::io::Error,
     },
-    #[error("boot sector is not NTFS: bad OEM magic {found:?} (expected \"NTFS    \")")]
+    #[error("{}", bad_oem_message(.found))]
     BadOem { found: [u8; 8] },
     #[error("boot sector signature 0x{found:#06x} is not 0xAA55")]
     BadBootSig { found: u16 },

@@ -422,7 +422,9 @@ fn error_is_permission_denied(err: &dyn std::error::Error) -> bool {
 /// Ticker/log text for a failed device open or I/O action.
 ///
 /// Permission denied gets an explicit `sudo` hint — the most common first-run
-/// TUI failure when probing real `/dev` partitions as a normal user.
+/// TUI failure when probing real `/dev` partitions as a normal user. Non-NTFS
+/// boots (exFAT/FAT) are called out so users don't chase NTFS repair on the
+/// wrong filesystem.
 fn explain_device_error(action: &str, path: &Path, err: &dyn std::error::Error) -> String {
     if error_is_permission_denied(err) {
         format!(
@@ -430,9 +432,23 @@ fn explain_device_error(action: &str, path: &Path, err: &dyn std::error::Error) 
             path.display(),
             path.display()
         )
+    } else if error_is_non_ntfs(err) {
+        format!("{action} failed: {} is not NTFS ({err})", path.display())
     } else {
         format!("{action} failed: {}: {err}", path.display())
     }
+}
+
+fn error_is_non_ntfs(err: &dyn std::error::Error) -> bool {
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = cur {
+        let msg = e.to_string();
+        if msg.contains("not NTFS") || msg.contains("bad OEM") || msg.contains("OEM \"") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 /// Keep the TUI alive: show the failure in ticker + log and clear busy.
@@ -1598,6 +1614,17 @@ mod tests {
         let msg = explain_device_error("check", Path::new("/tmp/x.img"), &err);
         assert!(msg.contains("boot destroyed"), "{msg}");
         assert!(!msg.contains("sudo"), "{msg}");
+    }
+
+    #[test]
+    fn explain_device_error_calls_out_exfat() {
+        let err = NtfsError::BadOem {
+            found: *b"exFAT   ",
+        };
+        let msg = explain_device_error("check", Path::new("/dev/sda1"), &err);
+        assert!(msg.contains("not NTFS"), "{msg}");
+        assert!(msg.contains("exFAT"), "{msg}");
+        assert!(msg.contains("/dev/sda1"), "{msg}");
     }
 
     #[test]

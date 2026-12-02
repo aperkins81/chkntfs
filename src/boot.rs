@@ -161,6 +161,18 @@ mod tests {
     fn rejects_bad_oem() {
         let e = mk_boot(|b| b[3..11].copy_from_slice(b"FAT32   ")).unwrap_err();
         assert!(matches!(e, NtfsError::BadOem { .. }));
+        let msg = e.to_string();
+        assert!(msg.contains("FAT32"), "{msg}");
+        assert!(msg.contains("looks like FAT"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_exfat_oem_with_hint() {
+        let e = mk_boot(|b| b[3..11].copy_from_slice(b"exFAT   ")).unwrap_err();
+        assert!(matches!(e, NtfsError::BadOem { found } if &found == b"exFAT   "));
+        let msg = e.to_string();
+        assert!(msg.contains("exFAT"), "{msg}");
+        assert!(msg.contains("only handles NTFS"), "{msg}");
     }
 
     #[test]
