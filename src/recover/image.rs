@@ -332,7 +332,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// is full. Retrying can never succeed, so the run aborts immediately
 /// (after saving the map for a later resume).
 fn dest_full(e: &std::io::Error) -> bool {
-    e.raw_os_error() == Some(28) || e.kind() == std::io::ErrorKind::StorageFull
+    crate::ioerr::classify_io_error(e) == crate::ioerr::IoClass::DestinationFull
 }
 
 /// ENODEV (19) / ENXIO (6) on the source: the device disappeared mid-copy.
@@ -342,7 +342,7 @@ fn source_device_gone(e: &crate::error::NtfsError) -> bool {
     matches!(
         e,
         crate::error::NtfsError::Io { source, .. }
-            if matches!(source.raw_os_error(), Some(6) | Some(19))
+            if crate::ioerr::classify_io_error(source) == crate::ioerr::IoClass::DeviceGone
     )
 }
 

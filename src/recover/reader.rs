@@ -48,7 +48,7 @@ fn is_device_gone(e: &NtfsError) -> bool {
     matches!(
         e,
         NtfsError::Io { source, .. }
-            if matches!(source.raw_os_error(), Some(6) | Some(19))
+            if crate::ioerr::classify_io_error(source) == crate::ioerr::IoClass::DeviceGone
     )
 }
 

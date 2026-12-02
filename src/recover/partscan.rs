@@ -103,7 +103,7 @@ fn device_gone(e: &NtfsError) -> bool {
     matches!(
         e,
         NtfsError::Io { source, .. }
-            if matches!(source.raw_os_error(), Some(6) | Some(19))
+            if crate::ioerr::classify_io_error(source) == crate::ioerr::IoClass::DeviceGone
     )
 }
 
@@ -112,7 +112,7 @@ fn permission_denied(e: &NtfsError) -> bool {
     matches!(
         e,
         NtfsError::Io { source, .. }
-            if source.kind() == std::io::ErrorKind::PermissionDenied
+            if crate::ioerr::classify_io_error(source) == crate::ioerr::IoClass::Permission
     )
 }
 

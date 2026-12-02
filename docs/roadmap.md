@@ -48,10 +48,17 @@ claim-by-claim, and leftover merge debris is gone.
 6. **cargo-fuzz target expansion** — optional developer fuzz targets for
    `mst`, `runlist`, `boot`, `mft`, `index`, `sds`, `logfile`, `attrlist`,
    `compress` (completes the v0.11 fuzzing commitment; still open).
+7. **Error-path sweep (done this round)** — shared `src/ioerr.rs`
+   classifier (`classify_io_error`, errno-first, `IoClass` enum) wired into
+   the TUI device-error surface and every rescue site: ENOSPC destination
+   full aborts imaging with a resumable map, ENODEV/ENXIO device-gone is
+   distinct from EIO/stalls across reader/probe/partscan/imaging, EPERM
+   gains the sudo hint, smartctl failures (missing/permission/failed/
+   unparseable) each report distinctly. Regression tests per class.
 
 Done when: zero docs drift vs tip, zero merged leftover branches, allow-list
-triaged (**done**), and fuzz targets land or are explicitly deferred (item 6
-still open).
+triaged (**done**), error-path sweep shipped (item 7 **done**), and fuzz
+targets land or are explicitly deferred (item 6 still open).
 
 ---
 

@@ -29,6 +29,11 @@ pub enum IoClass {
     Generic,
 }
 
+/// Generic user-facing wording for the TUI's device-error surface. The
+/// non-TUI binary crafts context-specific messages per site instead, so
+/// these helpers are compiled only for the `tui` feature (and the unit
+/// tests that pin their wording).
+#[cfg(any(feature = "tui", test))]
 impl IoClass {
     /// Short, distinct, non-empty user-facing description of the failure.
     pub fn user_message(&self) -> String {
@@ -87,6 +92,7 @@ pub fn classify_io_error(err: &std::io::Error) -> IoClass {
     match err.kind() {
         std::io::ErrorKind::PermissionDenied => IoClass::Permission,
         std::io::ErrorKind::NotFound => IoClass::NotFound,
+        std::io::ErrorKind::StorageFull => IoClass::DestinationFull,
         std::io::ErrorKind::TimedOut => IoClass::TimedOut,
         // EIO (5), UnexpectedEof, BrokenPipe, Interrupted and everything
         // else stay generic — the raw error text adds the details.
@@ -121,6 +127,13 @@ mod tests {
         let io = std::io::Error::from_raw_os_error(2);
         assert_eq!(io.kind(), ErrorKind::NotFound);
         assert_eq!(classify_io_error(&io), IoClass::NotFound);
+    }
+
+    #[test]
+    fn errno_less_storage_full_kind_is_destination_full() {
+        let io = std::io::Error::new(ErrorKind::StorageFull, "no space");
+        assert_eq!(io.raw_os_error(), None);
+        assert_eq!(classify_io_error(&io), IoClass::DestinationFull);
     }
 
     #[test]

@@ -91,12 +91,13 @@ pub struct ProbeOutcome {
 
 /// ENODEV (19) / ENXIO (6): the device disappeared mid-probe (unplug /
 /// USB yank) — a distinct device-gone reason, not a stall and not an
-/// ordinary EIO hard error.
+/// ordinary EIO hard error. Classification is shared with the rest of the
+/// crate via `crate::ioerr::IoClass::DeviceGone`.
 fn is_device_gone(e: &crate::error::NtfsError) -> bool {
     matches!(
         e,
         crate::error::NtfsError::Io { source, .. }
-            if matches!(source.raw_os_error(), Some(6) | Some(19))
+            if crate::ioerr::classify_io_error(source) == crate::ioerr::IoClass::DeviceGone
     )
 }
 
