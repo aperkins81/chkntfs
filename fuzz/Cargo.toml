@@ -1,0 +1,82 @@
+[package]
+name = "chkntfs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+chkntfs = { path = "..", default-features = false }
+
+# Separate workspace so `cargo test` / CI at the repo root never build these
+# (they need the libFuzzer runtime and are a developer tool, not a gate).
+[workspace]
+
+[[bin]]
+name = "mst"
+path = "fuzz_targets/mst.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "runlist"
+path = "fuzz_targets/runlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "boot"
+path = "fuzz_targets/boot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mft"
+path = "fuzz_targets/mft.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index"
+path = "fuzz_targets/index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sds"
+path = "fuzz_targets/sds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "logfile"
+path = "fuzz_targets/logfile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attrlist"
+path = "fuzz_targets/attrlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compress"
+path = "fuzz_targets/compress.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

@@ -45,9 +45,12 @@ claim-by-claim, and leftover merge debris is gone.
    NullSink carve/mft-carve wrappers); remaining allows are present-tense
    (parsed NTFS fields, well-known constants, planner diagnostics,
    `RescueReader` test/library layer).
-6. **cargo-fuzz target expansion** — optional developer fuzz targets for
-   `mst`, `runlist`, `boot`, `mft`, `index`, `sds`, `logfile`, `attrlist`,
-   `compress` (completes the v0.11 fuzzing commitment; still open).
+6. **cargo-fuzz target expansion (done this round)** — optional developer
+   fuzz targets in `fuzz/` (not in CI; needs clang + libFuzzer) for `mst`,
+   `runlist`, `boot`, `mft`, `index`, `sds`, `logfile`, `attrlist`,
+   `compress`. Build with `cargo build --bins` inside `fuzz/` (needs
+   `clang`); run `./target/debug/<target> -runs=N`. Coverage-guided
+   mutation needs nightly. The always-on net remains `tests/fuzz_smoke.rs`.
 7. **Error-path sweep (done this round)** — shared `src/ioerr.rs`
    classifier (`classify_io_error`, errno-first, `IoClass` enum) wired into
    the TUI device-error surface and every rescue site: ENOSPC destination
@@ -58,7 +61,7 @@ claim-by-claim, and leftover merge debris is gone.
 
 Done when: zero docs drift vs tip, zero merged leftover branches, allow-list
 triaged (**done**), error-path sweep shipped (item 7 **done**), and fuzz
-targets land or are explicitly deferred (item 6 still open).
+targets landed (item 6 **done** — `fuzz/`, not in CI).
 
 ---
 
@@ -125,11 +128,11 @@ exactly the input chkntfs exists for. Two layers:
   corruption, absurd offset/length fields, fixup-count overflow), and feeds
   every mutated buffer to the parsers. Gate: no panics, no unwinding past
   error returns. Runs on every `cargo test`, no new dependencies.
-- **Optional cargo-fuzz targets** (not in CI; developer tool): separate
-  fuzz targets for the raw-input parsers — `mst`, `runlist`, `boot`, `mft`,
-  `index` (INDX/INDEX_ROOT), `sds`, `logfile`, `attrlist`, `compress`
-  (decompression). Findings from either layer become **regression tests +
-  a fix in the same commit**; panics found are fixed, not filtered.
+- **Optional cargo-fuzz targets** (not in CI; developer tool): `fuzz/`
+  holds libFuzzer bins for `mst`, `runlist`, `boot`, `mft`, `index`
+  (INDX/INDEX_ROOT), `sds`, `logfile`, `attrlist`, `compress`. Landed in
+  the v0.18 polish round. Findings from either layer become **regression
+  tests + a fix in the same commit**; panics found are fixed, not filtered.
 - Fix all found panics before release; each fix ships with a minimized
   regression input in the test suite.
 

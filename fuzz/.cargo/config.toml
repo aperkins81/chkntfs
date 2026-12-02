@@ -1,0 +1,10 @@
+# libFuzzer coverage flags. Stable rustc accepts these and links the
+# fuzzer runtime; edge instrumentation itself needs a nightly compiler
+# (`-Zsanitizer` is nightly-only). The targets still execute on stable —
+# `tests/fuzz_smoke.rs` remains the always-on panic gate.
+[build]
+rustflags = [
+    "-Cllvm-args=-sanitizer-coverage-level=4",
+    "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+    "-Cllvm-args=-sanitizer-coverage-pc-table",
+]

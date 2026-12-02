@@ -18,3 +18,8 @@ tests/fixtures/ads_zone.expected
 
 # TUI/CLI rescue output (user data — never publish)
 recover-out/
+
+# libFuzzer build tree, corpora, and crash artifacts (fuzz/ is source)
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/

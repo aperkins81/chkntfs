@@ -251,7 +251,15 @@ cargo test
 
 Hacking / quality gates: `cargo clippy --all-targets -- -D warnings` must
 be clean (zero-warnings rule) and the full `tests/make_fixtures.sh` fixture
-suite must pass before any change lands.
+suite must pass before any change lands. Parser fuzzing has two layers: `cargo test` runs `tests/fuzz_smoke.rs`
+(no extra deps, this is the CI gate). `fuzz/` holds libFuzzer targets for
+the same parsers and is not part of CI. They build on stable (needs
+`clang`); coverage-guided mutation needs a nightly compiler.
+
+```sh
+cd fuzz && cargo build --bins
+./target/debug/mft -runs=10000
+```
 
 ## Out of scope (for now)
 
