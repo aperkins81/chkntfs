@@ -191,10 +191,14 @@ Win98-defrag-style single screen: cluster map, permanent legend, action bar,
 toggle row, and ticker. No menus; every option is a visible single-key shortcut.
 
 ```sh
+sudo chkntfs tui /dev/sda1   # real disks need root (or disk-group) access
 chkntfs tui                  # discover /dev/sd* / nvme* partitions
-chkntfs tui /dev/sdb1        # or pass devices explicitly
+chkntfs tui ./broken.img     # file images work without sudo
 cargo build --no-default-features   # build without the optional tui feature
 ```
+
+Permission denied on open no longer exits the TUI: the ticker shows a
+`sudo chkntfs tui …` hint and you can quit with `Q`.
 
 | Key | Action |
 |---|---|

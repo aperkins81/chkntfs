@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -403,6 +403,46 @@ fn trim_log(log: &mut Vec<String>) {
     }
 }
 
+/// True when any error in the chain looks like `PermissionDenied` (EACCES).
+///
+/// Walks `Display` + `source()` rather than `downcast_ref` so this works on
+/// borrowed `dyn Error` without a `'static` bound (NtfsError / anyhow chains).
+fn error_is_permission_denied(err: &dyn std::error::Error) -> bool {
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = cur {
+        let msg = e.to_string();
+        if msg.contains("Permission denied") || msg.contains("os error 13") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Ticker/log text for a failed device open or I/O action.
+///
+/// Permission denied gets an explicit `sudo` hint — the most common first-run
+/// TUI failure when probing real `/dev` partitions as a normal user.
+fn explain_device_error(action: &str, path: &Path, err: &dyn std::error::Error) -> String {
+    if error_is_permission_denied(err) {
+        format!(
+            "{action} failed: permission denied opening {} — re-run as root (e.g. sudo chkntfs tui {})",
+            path.display(),
+            path.display()
+        )
+    } else {
+        format!("{action} failed: {}: {err}", path.display())
+    }
+}
+
+/// Keep the TUI alive: show the failure in ticker + log and clear busy.
+fn surface_action_error(app: &mut AppState, msg: String) {
+    app.ticker = msg.clone();
+    app.log.push(msg);
+    trim_log(&mut app.log);
+    app.busy = false;
+}
+
 /// Entry point for `chkntfs tui`.
 pub fn run(devices: Vec<PathBuf>) -> Result<()> {
     let drives = if devices.is_empty() {
@@ -639,8 +679,20 @@ fn run_check_ui(
     let live = Live::new(app, None);
     let sink = live.sink(app.cluster_bytes, app.cluster_bytes, false, None);
 
-    let vol = NtfsVolume::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let report = run_check_with(&vol, &sink)?;
+    let vol = match NtfsVolume::open(&path) {
+        Ok(v) => v,
+        Err(e) => {
+            surface_action_error(app, explain_device_error("check", &path, &e));
+            return Ok(());
+        }
+    };
+    let report = match run_check_with(&vol, &sink) {
+        Ok(r) => r,
+        Err(e) => {
+            surface_action_error(app, explain_device_error("check", &path, &e));
+            return Ok(());
+        }
+    };
     live.sync(app);
     let errors = report
         .findings
@@ -832,9 +884,8 @@ fn run_recover_ui(
             trim_log(&mut app.log);
         }
         Err(e) => {
-            app.ticker = format!("{label} failed: {e}");
-            app.log.push(app.ticker.clone());
-            trim_log(&mut app.log);
+            surface_action_error(app, explain_device_error(label, &path, e.as_ref()));
+            return Ok(());
         }
     }
     app.busy = false;
@@ -897,9 +948,8 @@ fn run_auto_rescue_ui(
             trim_log(&mut app.log);
         }
         Err(e) => {
-            app.ticker = format!("auto-rescue failed: {e}");
-            app.log.push(app.ticker.clone());
-            trim_log(&mut app.log);
+            surface_action_error(app, explain_device_error("auto-rescue", &device, e.as_ref()));
+            return Ok(());
         }
     }
     app.busy = false;
@@ -915,8 +965,13 @@ fn run_image_ui(
     let source = app.drives[app.drive_idx].clone();
     let dest = app.output.join(IMAGE_FILE);
     let map = app.output.join(MAP_FILE);
-    std::fs::create_dir_all(&app.output)
-        .with_context(|| format!("create {}", app.output.display()))?;
+    if let Err(e) = std::fs::create_dir_all(&app.output) {
+        surface_action_error(
+            app,
+            format!("image failed: create {}: {e}", app.output.display()),
+        );
+        return Ok(());
+    }
 
     app.busy = true;
     app.tree_view = false;
@@ -929,7 +984,7 @@ fn run_image_ui(
 
     let total = crate::disk::Disk::open_ro(&source).map(|d| d.size).ok();
     let iopts = ImageOptions {
-        source,
+        source: source.clone(),
         dest: dest.clone(),
         map,
         sector_size: IMAGE_SECTOR,
@@ -973,9 +1028,8 @@ fn run_image_ui(
             trim_log(&mut app.log);
         }
         Err(e) => {
-            app.ticker = format!("image failed: {e}");
-            app.log.push(app.ticker.clone());
-            trim_log(&mut app.log);
+            surface_action_error(app, explain_device_error("image", &source, e.as_ref()));
+            return Ok(());
         }
     }
     app.busy = false;
@@ -991,10 +1045,25 @@ fn run_plan_fix_ui(
     app.ticker = format!("planning fixes for {} …", path.display());
     terminal.draw(|f| views::draw(f, app))?;
 
-    let vol = NtfsVolume::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let mut plan = fix::plan_fixes(&vol, /* clear_dirty: */ true, /* force: */ false)?;
+    let vol = match NtfsVolume::open(&path) {
+        Ok(v) => v,
+        Err(e) => {
+            surface_action_error(app, explain_device_error("fix", &path, &e));
+            return Ok(());
+        }
+    };
+    let mut plan = match fix::plan_fixes(&vol, /* clear_dirty: */ true, /* force: */ false) {
+        Ok(p) => p,
+        Err(e) => {
+            surface_action_error(app, explain_device_error("fix", &path, &e));
+            return Ok(());
+        }
+    };
     if app.toggles.deep {
-        fix::plan_deep_fixes(&vol, &mut plan, /* rescan_bad: */ false)?;
+        if let Err(e) = fix::plan_deep_fixes(&vol, &mut plan, /* rescan_bad: */ false) {
+            surface_action_error(app, explain_device_error("fix", &path, &e));
+            return Ok(());
+        }
     }
 
     app.log.clear();
@@ -1060,8 +1129,23 @@ fn run_apply_fix_ui(
     let live = Live::new(app, None);
     let sink = live.sink(app.cluster_bytes, app.cluster_bytes, false, None);
 
-    let vol_rw = NtfsVolume::open_rw(&path).with_context(|| format!("open_rw {}", path.display()))?;
-    let written = fix::apply_plan_with(&vol_rw, &plan, &sink, Some(app.stop.as_ref()))?;
+    let vol_rw = match NtfsVolume::open_rw(&path) {
+        Ok(v) => v,
+        Err(e) => {
+            // Keep the plan so the user can retry after fixing permissions.
+            app.pending_fix_plan = Some(plan);
+            app.fix_pending_confirm = true;
+            surface_action_error(app, explain_device_error("fix apply", &path, &e));
+            return Ok(());
+        }
+    };
+    let written = match fix::apply_plan_with(&vol_rw, &plan, &sink, Some(app.stop.as_ref())) {
+        Ok(n) => n,
+        Err(e) => {
+            surface_action_error(app, explain_device_error("fix apply", &path, &e));
+            return Ok(());
+        }
+    };
     live.sync(app);
 
     let stopped = app.stop.load(Ordering::Relaxed);
@@ -1229,6 +1313,7 @@ fn probe_geometry(path: &Path) -> (u64, bool, u64, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::NtfsError;
     use crate::events::NullSink;
 
     fn test_app(cols: usize, rows: usize, clusters: u64) -> AppState {
@@ -1479,5 +1564,91 @@ mod tests {
         assert!(s.contains("carved:9")); // carved + mft_carved
         assert!(s.contains("errors:1"));
         assert!(s.contains("recover-manifest.jsonl"));
+    }
+
+    #[test]
+    fn permission_denied_is_detected_in_error_chain() {
+        let io = std::io::Error::from_raw_os_error(13); // EACCES
+        assert_eq!(io.kind(), std::io::ErrorKind::PermissionDenied);
+        let nested = NtfsError::Io {
+            offset: 0,
+            source: io,
+        };
+        assert!(error_is_permission_denied(&nested));
+
+        let other = NtfsError::Parse("not a permission issue".into());
+        assert!(!error_is_permission_denied(&other));
+    }
+
+    #[test]
+    fn explain_device_error_mentions_sudo_on_eacces() {
+        let err = NtfsError::Io {
+            offset: 0,
+            source: std::io::Error::from_raw_os_error(13),
+        };
+        let msg = explain_device_error("check", Path::new("/dev/sda1"), &err);
+        assert!(msg.contains("permission denied"), "{msg}");
+        assert!(msg.contains("sudo chkntfs tui /dev/sda1"), "{msg}");
+        assert!(msg.starts_with("check failed:"), "{msg}");
+    }
+
+    #[test]
+    fn explain_device_error_keeps_generic_message_otherwise() {
+        let err = NtfsError::Parse("boot destroyed".into());
+        let msg = explain_device_error("check", Path::new("/tmp/x.img"), &err);
+        assert!(msg.contains("boot destroyed"), "{msg}");
+        assert!(!msg.contains("sudo"), "{msg}");
+    }
+
+    #[test]
+    fn surface_action_error_keeps_tui_alive_and_clears_busy() {
+        let mut app = test_app(10, 4, 100);
+        app.busy = true;
+        surface_action_error(
+            &mut app,
+            explain_device_error(
+                "check",
+                Path::new("/dev/sda1"),
+                &NtfsError::Io {
+                    offset: 0,
+                    source: std::io::Error::from_raw_os_error(13),
+                },
+            ),
+        );
+        assert!(!app.busy);
+        assert!(app.ticker.contains("permission denied"));
+        assert!(app.ticker.contains("sudo"));
+        assert_eq!(app.log.len(), 1);
+        assert_eq!(app.log[0], app.ticker);
+    }
+
+    #[test]
+    fn open_ro_permission_denied_on_chmod_000_file() {
+        // Mirrors the first-run TUI failure: open fails with EACCES before any
+        // NTFS parse happens. Uses a regular file (block devices need root).
+        let dir = scratch("eacces");
+        let path = dir.join("locked.img");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        // On Unix, mode 0o000 denies even the owner.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let err = crate::disk::Disk::open_ro(&path).unwrap_err();
+        assert!(
+            error_is_permission_denied(&err),
+            "expected EACCES, got {err}"
+        );
+        let msg = explain_device_error("check", &path, &err);
+        assert!(msg.contains("permission denied"), "{msg}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
