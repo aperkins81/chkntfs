@@ -105,7 +105,7 @@ fn is_device_gone(e: &crate::error::NtfsError) -> bool {
 /// The outcome distinguishes a vanished device (ENODEV/ENXIO) from
 /// ordinary EIO errors and timeout stalls.
 pub fn probe_drive(path: &Path) -> anyhow::Result<ProbeOutcome> {
-    let disk = Disk::open_ro(path)?;
+    let disk = Disk::open_ro_payload(path)?;
     Ok(probe_reader_outcome(disk, PROBE_TIMEOUT_MS))
 }
 

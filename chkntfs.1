@@ -14,6 +14,16 @@ kernel driver refuse to mount, sync
 repair indexes, image failing drives with a resumable mapfile, and extract
 files from unmountable volumes (read-only on the source device).
 .PP
+A fixed VHD (512-byte
+.B conectix
+footer, disk type 2, original size plus 512 equals the file size) is read by
+.BR info ,
+.BR recover ,
+and
+.B rescue
+as that payload, so partition scan and bootless MFT discovery ignore the
+footer, and a dynamic or differencing VHD stays a raw image.
+.PP
 .B Warning:
 .B fix \-\-yes
 writes to the device. Always run a dry-run first and keep backups.

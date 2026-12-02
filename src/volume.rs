@@ -38,6 +38,11 @@ impl NtfsVolume {
         Self::with_disk(Disk::open_ro(path)?)
     }
 
+    /// Like [`Self::open`], but a fixed VHD footer is not part of the payload.
+    pub fn open_payload(path: impl AsRef<Path>) -> Result<Self> {
+        Self::with_disk(Disk::open_ro_payload(path)?)
+    }
+
     /// Open read-write (fix mode only).
     pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
         Self::with_disk(Disk::open_rw(path)?)

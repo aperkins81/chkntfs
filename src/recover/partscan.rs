@@ -197,7 +197,7 @@ pub fn extract_volume_slice(
 ) -> anyhow::Result<()> {
     use crate::disk::Disk;
     use std::io::Write;
-    let disk = Disk::open_ro(src)?;
+    let disk = Disk::open_ro_payload(src)?;
     if offset.saturating_add(size) > disk.size {
         anyhow::bail!(
             "volume slice [{offset}, {}) exceeds device size {}",

@@ -193,6 +193,7 @@ pub fn run_rescue_on(
     stop: Option<&AtomicBool>,
 ) -> Result<RescueSummary> {
     fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
+    crate::disk::print_vhd_note(device);
 
     let health_start = match crate::health::probe_detailed(device) {
         Ok(h) => {

@@ -511,7 +511,7 @@ pub fn run_recover_disk_stopped(
     // R5: MFT carving is a standalone mode — the whole-device FILE-record
     // scan replaces every MFT-based path below.
     if opts.mft_carve {
-        let disk = crate::disk::Disk::open_ro(path)?;
+        let disk = crate::disk::Disk::open_ro_payload(path)?;
         if opts.rescue {
             // Sector size is unknown until records validate; rescue at the
             // universal 512-byte granularity (never larger than the truth).
@@ -522,10 +522,10 @@ pub fn run_recover_disk_stopped(
         let disk = apply_gap_map(disk, gap_map.as_ref());
         return super::mftcarve::carve_mft_with_stop(disk, opts, sink, stop);
     }
-    let disk = crate::disk::Disk::open_ro(path)?;
+    let disk = crate::disk::Disk::open_ro_payload(path)?;
     // Try boot-based open first.
     let boot_result = (|| {
-        let d = crate::disk::Disk::open_ro(path)?;
+        let d = crate::disk::Disk::open_ro_payload(path)?;
         RecoverVolume::from_disk_boot(d)
     })();
 
@@ -537,7 +537,7 @@ pub fn run_recover_disk_stopped(
                 let bps = vol.bytes_per_sector;
                 let bpc = vol.bytes_per_cluster;
                 let mrs = vol.mft_record_size;
-                let disk = crate::disk::Disk::open_ro(path)?;
+                let disk = crate::disk::Disk::open_ro_payload(path)?;
                 let rescue =
                     AdaptiveReader::new(disk, u64::from(sector), opts.adaptive.clone());
                 let rescue = apply_gap_map(rescue, gap_map.as_ref());
@@ -1506,9 +1506,9 @@ mod tests {
             eprintln!("skip: pop.img not built");
             return;
         }
-        let disk = crate::disk::Disk::open_ro(path).unwrap();
+        let disk = crate::disk::Disk::open_ro_payload(path).unwrap();
         let vol = RecoverVolume::from_disk_boot(
-            crate::disk::Disk::open_ro(path).unwrap(),
+            crate::disk::Disk::open_ro_payload(path).unwrap(),
         )
         .unwrap();
         // Find first user file with non-resident data and fault its first cluster.

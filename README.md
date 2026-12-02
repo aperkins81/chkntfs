@@ -146,6 +146,7 @@ chkntfs recover broken.img --output /tmp/out --mft-carve  # $MFT runlist itself 
 **Partition scan.** `chkntfs info` on a whole-disk image with no boot at LBA 0
 lists NTFS volume candidates (offset/size/serial/score). Use
 `recover --partition-scan [--vol N]` to extract and recover each volume.
+A fixed VHD (`conectix` footer, disk type 2, original size plus 512 equals the file size) is read by `info`, `recover`, and `rescue` as that payload, so partition scan and bootless MFT discovery ignore the footer, and a dynamic or differencing VHD stays a raw image.
 
 For a dying drive, **image first** and recover from the copy. `image` is
 ddrescue-style: skim → forward/reverse → sector retry, tracked in a resumable

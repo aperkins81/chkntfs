@@ -36,4 +36,5 @@ pub mod tui;
 pub mod upcase;
 pub mod viewindex;
 pub mod volume;
+pub mod vhd;
 pub mod winnames;

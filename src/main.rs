@@ -29,6 +29,7 @@ mod tui;
 mod upcase;
 mod viewindex;
 mod volume;
+mod vhd;
 mod winnames;
 
 use anyhow::Result;
@@ -297,6 +298,7 @@ fn cmd_recover(
     partition_scan: bool,
     vol: Option<usize>,
 ) -> Result<()> {
+    crate::disk::print_vhd_note(path);
     let deleted = deleted || deleted_partial || deleted_hints;
     let make_opts = |output: PathBuf| recover::RecoverOptions {
         output,
@@ -322,7 +324,7 @@ fn cmd_recover(
     // Explicit --partition-scan only (do not auto-steal bootless recover paths
     // when LBA 0 is shredded — R2 bootless discovery must still run).
     if partition_scan {
-        let disk = crate::disk::Disk::open_ro(path)?;
+        let disk = crate::disk::Disk::open_ro_payload(path)?;
         let cands: Vec<_> = recover::scan_ntfs_volumes(&disk)?
             .into_iter()
             .filter(|c| c.boot_score >= 2)
@@ -446,14 +448,15 @@ fn cmd_image(
 }
 
 fn cmd_info(path: &std::path::Path) -> Result<()> {
-    let vol = match NtfsVolume::open(path) {
+    crate::disk::print_vhd_note(path);
+    let vol = match NtfsVolume::open_payload(path) {
         Ok(v) => v,
         Err(e) => {
             // Whole-disk image with no NTFS at LBA 0: list candidate volumes.
             // Require boot_score >= 2 (primary+backup agree) so random OEM
             // strings inside file data are not treated as real volumes —
             // that would make shredded-boot fixtures look "openable".
-            let disk = crate::disk::Disk::open_ro(path)?;
+            let disk = crate::disk::Disk::open_ro_payload(path)?;
             let cands: Vec<_> = recover::scan_ntfs_volumes(&disk)?
                 .into_iter()
                 .filter(|c| c.boot_score >= 2)
