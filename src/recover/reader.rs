@@ -40,6 +40,18 @@ impl SectorReader for Disk {
     }
 }
 
+/// ENODEV (19) / ENXIO (6): the source device disappeared (unplug, USB
+/// yank, driver teardown). Retrying, demoting to sector reads, or skipping
+/// ahead can never succeed, so every reader layer propagates these
+/// immediately instead of treating them like ordinary bad sectors.
+fn is_device_gone(e: &NtfsError) -> bool {
+    matches!(
+        e,
+        NtfsError::Io { source, .. }
+            if matches!(source.raw_os_error(), Some(6) | Some(19))
+    )
+}
+
 /// Wraps a reader and, on I/O error for a multi-sector request, retries
 /// sector-by-sector. Failed sectors are zero-filled and recorded — mirrors
 /// ntfsclone's `rescue_sector` / `read_rescue` behaviour.
@@ -90,6 +102,8 @@ impl<R: SectorReader> SectorReader for RescueReader<R> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         match self.inner.read_exact_at(buf, offset) {
             Ok(()) => Ok(()),
+            // Vanished device: never fall back to sector rescue reads.
+            Err(e) if is_device_gone(&e) => Err(e),
             Err(NtfsError::Io { .. }) => self.rescue_read(buf, offset),
             Err(e) => Err(e),
         }
@@ -119,6 +133,8 @@ impl<R: SectorReader> RescueReader<R> {
             let chunk = ((sector as usize) - within).min(buf.len() - done);
             match self.inner.read_exact_at(&mut buf[done..done + chunk], abs) {
                 Ok(()) => {}
+                // Vanished device: stop instead of zero-filling the rest.
+                Err(e) if is_device_gone(&e) => return Err(e),
                 Err(_) => {
                     buf[done..done + chunk].fill(0);
                     self.record_unreadable(abs, chunk as u64);
@@ -382,9 +398,14 @@ impl<R: SectorReader + Send + Sync + 'static> AdaptiveReader<R> {
             let slice = &mut buf[done..done + chunk as usize];
             let mut ok = false;
             for _ in 0..=self.opts.max_retries {
-                if self.raw_read(slice, abs).is_ok() {
-                    ok = true;
-                    break;
+                match self.raw_read(slice, abs) {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    // Vanished device: stop immediately, never retry.
+                    Err(e) if is_device_gone(&e) => return Err(e),
+                    Err(_) => {}
                 }
             }
             if ok {
@@ -410,6 +431,9 @@ impl<R: SectorReader + Send + Sync + 'static> SectorReader for AdaptiveReader<R>
         if !in_skip && self.consecutive() == 0 {
             match self.raw_read(buf, offset) {
                 Ok(()) => return Ok(()),
+                // Vanished device: propagate instead of demoting to a
+                // sector-retry pass that can never succeed.
+                Err(e) if is_device_gone(&e) => return Err(e),
                 Err(NtfsError::Io { .. }) => {}
                 Err(e) => return Err(e),
             }
@@ -654,5 +678,92 @@ mod tests {
         assert_eq!(&buf[4 * 512..], &vec![0xAAu8; 4 * 512][..]);
         let ur = rd.take_unreadable();
         assert_eq!(ur, vec![UnreadableRange { offset: 3 * 512, len: 512 }]);
+    }
+
+    /// Fails every read with the given errno (ENODEV 19 / ENXIO 6): the
+    /// device vanished.
+    struct GoneReader {
+        errno: i32,
+    }
+
+    impl SectorReader for GoneReader {
+        fn read_exact_at(&self, _buf: &mut [u8], offset: u64) -> Result<()> {
+            Err(NtfsError::Io {
+                offset,
+                source: std::io::Error::from_raw_os_error(self.errno),
+            })
+        }
+
+        fn size(&self) -> u64 {
+            16 * 512
+        }
+    }
+
+    /// Wraps [`GoneReader`] and counts reads through a shared counter (the
+    /// reader is moved into AdaptiveReader's Arc).
+    struct CountingGoneReader {
+        inner: GoneReader,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SectorReader for CountingGoneReader {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.read_exact_at(buf, offset)
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn adaptive_propagates_device_gone_without_retry_storm() {
+        for errno in [19, 6] {
+            // The counter is shared (Arc) because the reader is moved into
+            // AdaptiveReader's worker Arc.
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = CountingGoneReader {
+                inner: GoneReader { errno },
+                reads: Arc::clone(&reads),
+            };
+            let rd = AdaptiveReader::new(
+                counted,
+                512,
+                AdaptiveOptions {
+                    io_timeout_ms: 0,
+                    max_retries: 3,
+                    skip_after: 4,
+                    skip_bytes: 8 * 512,
+                    min_read: 0,
+                },
+            );
+            let mut buf = [0u8; 512];
+            let err = rd.read_exact_at(&mut buf, 0).unwrap_err();
+            match err {
+                NtfsError::Io { source, .. } => {
+                    assert_eq!(source.raw_os_error(), Some(errno));
+                }
+                other => panic!("errno {errno}: expected Io, got {other:?}"),
+            }
+            // One attempt only: a vanished device must not burn the retry
+            // ladder (an EIO fault here would cost 1 + max_retries reads).
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "errno {errno}"
+            );
+        }
+    }
+
+    #[test]
+    fn rescue_propagates_device_gone_instead_of_zero_filling() {
+        for errno in [19, 6] {
+            let rescue = RescueReader::new(GoneReader { errno }, 512);
+            let mut buf = [0u8; 512];
+            rescue.read_exact_at(&mut buf, 0).unwrap_err();
+            // Nothing was silently zero-filled and recorded as unreadable.
+            assert!(rescue.take_unreadable().is_empty(), "errno {errno}");
+        }
     }
 }

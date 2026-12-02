@@ -4,7 +4,7 @@
 //! and pairs them with matching backup boot sectors when possible.
 
 use crate::boot::BootSector;
-use crate::error::Result;
+use crate::error::{NtfsError, Result};
 
 use super::reader::SectorReader;
 
@@ -23,6 +23,11 @@ pub struct VolumeCandidate {
 
 /// Scan `reader` for NTFS boot sectors. Dedupes by (size, serial), keeping
 /// the highest `boot_score`.
+///
+/// Fatal read failures are classified distinctly: a vanished disk
+/// (ENODEV/ENXIO) or a permission refusal aborts the scan with a clear
+/// message that still reports what was found before the failure; a merely
+/// unreadable sector on a dying disk is skipped so the scan can continue.
 pub fn scan_ntfs_volumes(reader: &dyn SectorReader) -> Result<Vec<VolumeCandidate>> {
     let size = reader.size();
     let sector = 512u64;
@@ -51,10 +56,9 @@ pub fn scan_ntfs_volumes(reader: &dyn SectorReader) -> Result<Vec<VolumeCandidat
     }
 
     for &off in &offsets {
-        let mut buf = vec![0u8; sector as usize];
-        if reader.read_exact_at(&mut buf, off).is_err() {
+        let Some(buf) = read_sector(reader, off, sector, &found)? else {
             continue;
-        }
+        };
         let Ok(boot) = BootSector::parse(buf) else {
             continue;
         };
@@ -71,8 +75,7 @@ pub fn scan_ntfs_volumes(reader: &dyn SectorReader) -> Result<Vec<VolumeCandidat
         // Backup boot at end of this volume.
         let backup_off = off.saturating_add(boot.backup_boot_offset());
         if backup_off + sector <= size && backup_off != off {
-            let mut bbuf = vec![0u8; sector as usize];
-            if reader.read_exact_at(&mut bbuf, backup_off).is_ok() {
+            if let Some(bbuf) = read_sector(reader, backup_off, sector, &found)? {
                 if let Ok(bboot) = BootSector::parse(bbuf) {
                     if bboot.serial == boot.serial
                         && bboot.total_sectors == boot.total_sectors
@@ -92,6 +95,75 @@ pub fn scan_ntfs_volumes(reader: &dyn SectorReader) -> Result<Vec<VolumeCandidat
     }
 
     dedupe_candidates(found)
+}
+
+/// ENODEV (19) / ENXIO (6): the device disappeared mid-scan (unplug /
+/// USB yank).
+fn device_gone(e: &NtfsError) -> bool {
+    matches!(
+        e,
+        NtfsError::Io { source, .. }
+            if matches!(source.raw_os_error(), Some(6) | Some(19))
+    )
+}
+
+/// EACCES / EPERM: no permission to read the device.
+fn permission_denied(e: &NtfsError) -> bool {
+    matches!(
+        e,
+        NtfsError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// What the scan had already found when a fatal error struck, appended to
+/// the error message so the partial results are still reported.
+fn found_note(found: &[VolumeCandidate]) -> String {
+    if found.is_empty() {
+        return String::new();
+    }
+    let n = found.len();
+    let (volumes, offsets) = if n == 1 {
+        ("volume", "offset")
+    } else {
+        ("volumes", "offsets")
+    };
+    let offs = found
+        .iter()
+        .map(|c| format!("{:#x}", c.offset))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("; {n} NTFS {volumes} already found at {offsets} {offs} before the failure")
+}
+
+/// Read one scan sector, classifying fatal errors distinctly:
+///
+/// * ENODEV (19) / ENXIO (6) — the disk vanished mid-scan;
+/// * permission denied — the device needs root (e.g. `sudo`).
+///
+/// A merely unreadable sector on a dying disk yields `Ok(None)` and the
+/// scan carries on (existing tolerate-and-continue behaviour).
+fn read_sector(
+    reader: &dyn SectorReader,
+    off: u64,
+    sector: u64,
+    found: &[VolumeCandidate],
+) -> Result<Option<Vec<u8>>> {
+    let mut buf = vec![0u8; sector as usize];
+    match reader.read_exact_at(&mut buf, off) {
+        Ok(()) => Ok(Some(buf)),
+        Err(e) if device_gone(&e) => Err(NtfsError::IoClassified(format!(
+            "device disappeared during the partition scan at offset {off:#x} \
+             (ENODEV/ENXIO — drive unplugged or lost){}",
+            found_note(found)
+        ))),
+        Err(e) if permission_denied(&e) => Err(NtfsError::IoClassified(format!(
+            "permission denied reading the device at offset {off:#x}; open it \
+             as root (e.g. run with sudo) and re-scan{}",
+            found_note(found)
+        ))),
+        Err(_) => Ok(None), // bad sector on a dying disk: keep scanning
+    }
 }
 
 fn dedupe_candidates(mut found: Vec<VolumeCandidate>) -> Result<Vec<VolumeCandidate>> {
@@ -143,7 +215,23 @@ pub fn extract_volume_slice(
     let mut buf = vec![0u8; CHUNK];
     while left > 0 {
         let n = CHUNK.min(left as usize);
-        disk.read_exact_at(&mut buf[..n], pos)?;
+        if let Err(e) = disk.read_exact_at(&mut buf[..n], pos) {
+            if device_gone(&e) {
+                anyhow::bail!(
+                    "device disappeared while copying at offset {pos:#x} \
+                     (ENODEV/ENXIO); the partial image at {} is incomplete — \
+                     re-run once the device is back",
+                    dest.display()
+                );
+            }
+            if permission_denied(&e) {
+                anyhow::bail!(
+                    "permission denied reading at offset {pos:#x}; open the \
+                     device as root (e.g. run with sudo)"
+                );
+            }
+            return Err(e.into());
+        }
         out.write_all(&buf[..n])?;
         pos += n as u64;
         left -= n as u64;
@@ -155,7 +243,8 @@ pub fn extract_volume_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recover::reader::MemImage;
+    use crate::error::NtfsError;
+    use crate::recover::reader::{FaultReader, MemImage};
 
     fn plant_boot(buf: &mut [u8], offset: usize, serial: u64, total_sectors: u64) {
         let b = &mut buf[offset..offset + 512];
@@ -225,5 +314,85 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].offset, 0);
         assert_eq!(v[0].boot_score, 2);
+    }
+
+    /// Fails reads at/after `from` with `errno`, otherwise reads `inner`.
+    struct ErrnoFrom {
+        inner: MemImage,
+        from: u64,
+        errno: i32,
+    }
+
+    impl SectorReader for ErrnoFrom {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+            if offset >= self.from {
+                return Err(NtfsError::Io {
+                    offset,
+                    source: std::io::Error::from_raw_os_error(self.errno),
+                });
+            }
+            self.inner.read_exact_at(buf, offset)
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn vanished_disk_mid_scan_classifies_and_reports_found() {
+        for errno in [19, 6] {
+            let size = 4 * 1024 * 1024usize;
+            let mut data = vec![0u8; size];
+            // Volume A occupies the first MiB (primary at 0, backup at its
+            // last sector) and is fully found before the device vanishes.
+            plant_boot(&mut data, 0, 0x1111, 2048);
+            plant_boot(&mut data, (2048 - 1) * 512, 0x1111, 2048);
+            let gone = ErrnoFrom {
+                inner: MemImage::new(data),
+                from: 2 * 1024 * 1024,
+                errno,
+            };
+            let err = scan_ntfs_volumes(&gone).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("disappeared"), "errno {errno}: {msg}");
+            // The scan still reports what it found before the failure.
+            assert!(msg.contains("already found"), "errno {errno}: {msg}");
+            assert!(msg.contains("0x0"), "errno {errno}: {msg}");
+        }
+    }
+
+    #[test]
+    fn permission_denied_scan_classifies_with_root_hint() {
+        let denied = ErrnoFrom {
+            inner: MemImage::new(vec![0u8; 1024 * 1024]),
+            from: 0,
+            errno: 13,
+        };
+        let err = scan_ntfs_volumes(&denied).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("permission denied"), "{msg}");
+        assert!(msg.contains("sudo"), "{msg}");
+        assert!(!msg.contains("already found"), "{msg}");
+    }
+
+    #[test]
+    fn generic_bad_sectors_keep_scanning() {
+        let size = 8 * 1024 * 1024usize;
+        let mut data = vec![0u8; size];
+        plant_boot(&mut data, 0, 0x1111, 2048);
+        plant_boot(&mut data, (2048 - 1) * 512, 0x1111, 2048);
+        let b_off = 4 * 1024 * 1024;
+        plant_boot(&mut data, b_off, 0x2222, 4096);
+        plant_boot(&mut data, b_off + (4096 - 1) * 512, 0x2222, 4096);
+        // One unreadable sector (EIO) at the 2 MiB sample point: the scan
+        // skips it and still finds both volumes.
+        let faulty = FaultReader::new(
+            MemImage::new(data),
+            vec![(2 * 1024 * 1024, 2 * 1024 * 1024 + 512)],
+        );
+        let found = scan_ntfs_volumes(&faulty).unwrap();
+        assert!(found.iter().any(|c| c.serial == 0x1111), "{found:?}");
+        assert!(found.iter().any(|c| c.serial == 0x2222), "{found:?}");
     }
 }

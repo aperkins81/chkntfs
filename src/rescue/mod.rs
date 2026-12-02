@@ -184,15 +184,21 @@ pub fn run_rescue(device: Option<PathBuf>, output: PathBuf) -> Result<RescueSumm
 pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
     fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
 
-    let health_start = crate::health::probe(device);
-    if let Some(ref h) = health_start {
-        println!(
-            "health: start overall={} reallocated={:?} pending={:?}",
-            h.overall.as_str(),
-            h.reallocated,
-            h.pending
-        );
-    }
+    let health_start = match crate::health::probe_detailed(device) {
+        Ok(h) => {
+            println!(
+                "health: start overall={} reallocated={:?} pending={:?}",
+                h.overall.as_str(),
+                h.reallocated,
+                h.pending
+            );
+            Some(h)
+        }
+        Err(f) => {
+            println!("health: unavailable — {}", f.as_str());
+            None
+        }
+    };
 
     // Session / recover options are anchored on the live device; imaging may
     // later switch the recover *source* to disk.img.
@@ -206,10 +212,15 @@ pub fn run_rescue_on(device: &Path, output: PathBuf) -> Result<RescueSummary> {
         (c, 0u64)
     } else {
         println!("probe: classifying {} …", device.display());
-        let class = probe_drive(device)?;
-        record_probe(&opts, class);
-        println!("probe: {class:?}");
-        (class, 0u64)
+        let outcome = probe_drive(device)?;
+        record_probe(&opts, outcome.class);
+        if outcome.device_gone {
+            println!(
+                "probe: device disappeared mid-probe (ENODEV/ENXIO) — treating the drive as dying"
+            );
+        }
+        println!("probe: {:?}", outcome.class);
+        (outcome.class, 0u64)
     };
     let probe_ms = probe_t0.elapsed().as_millis();
 
