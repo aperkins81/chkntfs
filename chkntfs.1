@@ -111,8 +111,11 @@ and merges name/parent hints from
 /
 .BR $LogFile .
 .B \-\-carve
-scans free clusters for JPEG/PNG/GIF/PDF/ZIP/ELF/PE signatures into
+scans free clusters for JPEG/PNG/GIF/PDF/ZIP/ELF/PE/OLE/MP4/MP3/SQLite
+signatures into
 .BR carved/ .
+OLE, MP4, ID3 MP3, and SQLite are accepted by a header rule (compound-file
+sector shift, ftyp atom size, syncsafe ID3 size, or SQLite page size).
 A stopped scan continues from the last cluster recorded in
 .B session.json
 instead of re-reading the prefix.

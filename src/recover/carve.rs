@@ -50,6 +50,14 @@ enum Validator {
     Zip,
     /// Footer presence (always true for footer-less signatures).
     Footer,
+    /// OLE compound file: sector shift at `0x1E` is 9 or 12.
+    Ole,
+    /// ISO BMFF: first atom size is in `8..=max_len`.
+    Mp4,
+    /// ID3: the four size bytes at offset 6 are syncsafe.
+    Mp3,
+    /// SQLite: page size at offset 16 is a power of two from 512 to 65536.
+    Sqlite,
 }
 
 /// One built-in file signature.
@@ -57,6 +65,8 @@ struct Sig {
     name: &'static str,
     ext: &'static str,
     header: &'static [u8],
+    /// Byte offset of `header`. Offset 0 wins over a later offset.
+    header_at: usize,
     /// Optional footer; when present, carve ends at footer (inclusive).
     footer: Option<&'static [u8]>,
     /// Max bytes to emit when no footer is found.
@@ -72,6 +82,7 @@ const SIGS: &[Sig] = &[
         name: "jpeg",
         ext: "jpg",
         header: &[0xFF, 0xD8, 0xFF],
+        header_at: 0,
         footer: Some(&[0xFF, 0xD9]),
         max_len: 32 * 1024 * 1024,
         scorer: Scorer::Jpeg,
@@ -81,6 +92,7 @@ const SIGS: &[Sig] = &[
         name: "png",
         ext: "png",
         header: &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        header_at: 0,
         footer: Some(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]),
         max_len: 64 * 1024 * 1024,
         scorer: Scorer::Png,
@@ -90,6 +102,7 @@ const SIGS: &[Sig] = &[
         name: "gif",
         ext: "gif",
         header: b"GIF8",
+        header_at: 0,
         footer: Some(&[0x00, 0x3B]),
         max_len: 16 * 1024 * 1024,
         scorer: Scorer::Entropy,
@@ -99,6 +112,7 @@ const SIGS: &[Sig] = &[
         name: "pdf",
         ext: "pdf",
         header: b"%PDF-",
+        header_at: 0,
         footer: Some(b"%%EOF"),
         max_len: 64 * 1024 * 1024,
         scorer: Scorer::Entropy,
@@ -108,6 +122,7 @@ const SIGS: &[Sig] = &[
         name: "zip",
         ext: "zip",
         header: &[0x50, 0x4B, 0x03, 0x04],
+        header_at: 0,
         footer: Some(&[0x50, 0x4B, 0x05, 0x06]),
         max_len: 64 * 1024 * 1024,
         scorer: Scorer::Zip,
@@ -117,6 +132,7 @@ const SIGS: &[Sig] = &[
         name: "elf",
         ext: "elf",
         header: &[0x7F, 0x45, 0x4C, 0x46],
+        header_at: 0,
         footer: None,
         max_len: 16 * 1024 * 1024,
         scorer: Scorer::Entropy,
@@ -126,15 +142,71 @@ const SIGS: &[Sig] = &[
         name: "pe",
         ext: "exe",
         header: &[0x4D, 0x5A],
+        header_at: 0,
         footer: None,
         max_len: 16 * 1024 * 1024,
         scorer: Scorer::Entropy,
         validator: Validator::Footer,
     },
+    Sig {
+        name: "ole",
+        ext: "ole",
+        header: &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1],
+        header_at: 0,
+        footer: None,
+        max_len: 32 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Ole,
+    },
+    Sig {
+        name: "mp4",
+        ext: "mp4",
+        header: b"ftyp",
+        header_at: 4,
+        footer: None,
+        max_len: 64 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Mp4,
+    },
+    Sig {
+        name: "mp3",
+        ext: "mp3",
+        header: b"ID3",
+        header_at: 0,
+        footer: None,
+        max_len: 16 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Mp3,
+    },
+    Sig {
+        name: "sqlite",
+        ext: "sqlite",
+        header: b"SQLite format 3\0",
+        header_at: 0,
+        footer: None,
+        max_len: 64 * 1024 * 1024,
+        scorer: Scorer::Entropy,
+        validator: Validator::Sqlite,
+    },
 ];
 
+/// Longest header at offset 0 wins. A later `header_at` matches only when
+/// nothing at offset 0 did.
 fn match_sig(buf: &[u8]) -> Option<&'static Sig> {
-    SIGS.iter().find(|s| buf.starts_with(s.header))
+    let mut best_at_zero: Option<&'static Sig> = None;
+    for sig in SIGS {
+        if sig.header_at != 0 || !sig.header_matches(buf) {
+            continue;
+        }
+        if best_at_zero.is_none_or(|best| sig.header.len() > best.header.len()) {
+            best_at_zero = Some(sig);
+        }
+    }
+    if let Some(sig) = best_at_zero {
+        return Some(sig);
+    }
+    SIGS.iter()
+        .find(|sig| sig.header_at != 0 && sig.header_matches(buf))
 }
 
 impl Sig {
@@ -159,7 +231,37 @@ impl Sig {
                 Some(f) => find_in(data, f).is_some(),
                 None => true,
             },
+            Validator::Ole => ole_accept(data),
+            Validator::Mp4 => mp4_accept(data, self.max_len),
+            Validator::Mp3 => mp3_accept(data),
+            Validator::Sqlite => sqlite_accept(data),
         }
+    }
+
+    /// Header bytes at `header_at`, plus the match constraints that are not
+    /// a single fixed string (MP4 brand, ID3 version bytes).
+    fn header_matches(&self, buf: &[u8]) -> bool {
+        let Some(end) = self.header_at.checked_add(self.header.len()) else {
+            return false;
+        };
+        if buf.len() < end || &buf[self.header_at..end] != self.header {
+            return false;
+        }
+        match self.validator {
+            Validator::Mp4 => {
+                buf.len() >= 12 && matches!(&buf[8..12], b"isom" | b"mp42" | b"avc1" | b"qt  ")
+            }
+            Validator::Mp3 => buf.len() >= 5 && buf[3] != 0xFF && buf[4] != 0xFF,
+            _ => true,
+        }
+    }
+
+    /// Accept rule stands in for a footer. ELF/PE stay on `Validator::Footer`.
+    fn accepts_by_rule(&self) -> bool {
+        matches!(
+            self.validator,
+            Validator::Ole | Validator::Mp4 | Validator::Mp3 | Validator::Sqlite
+        )
     }
 
     /// True when `block_score` depends on the chain contents (no per-cluster
@@ -167,6 +269,41 @@ impl Sig {
     fn chain_dependent(&self) -> bool {
         matches!(self.scorer, Scorer::Png)
     }
+}
+
+fn ole_accept(data: &[u8]) -> bool {
+    let Some(bytes) = data.get(0x1E..0x20) else {
+        return false;
+    };
+    let shift = u16::from_le_bytes([bytes[0], bytes[1]]);
+    shift == 9 || shift == 12
+}
+
+fn mp4_accept(data: &[u8], max_len: u64) -> bool {
+    let Some(bytes) = data.get(..4) else {
+        return false;
+    };
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(bytes);
+    let size = u64::from(u32::from_be_bytes(raw));
+    (8..=max_len).contains(&size)
+}
+
+fn mp3_accept(data: &[u8]) -> bool {
+    let Some(size) = data.get(6..10) else {
+        return false;
+    };
+    size.iter().all(|b| b & 0x80 == 0)
+}
+
+fn sqlite_accept(data: &[u8]) -> bool {
+    let Some(bytes) = data.get(16..18) else {
+        return false;
+    };
+    let raw = u16::from_be_bytes([bytes[0], bytes[1]]);
+    // SQLite stores a 65536-byte page as the u16 value 1.
+    let page = if raw == 1 { 65536u32 } else { u32::from(raw) };
+    (512..=65536).contains(&page) && page.is_power_of_two()
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +1040,17 @@ fn beam_search(
             break;
         }
     }
+    // OLE/MP4/MP3/SQLite have no footer. The accept rule is the gate, so a
+    // header that passes is reassembled rather than left partial.
+    if !validated && sig.accepts_by_rule() {
+        for f in &finals {
+            if sig.validate_final(&f.data) {
+                best = Some(f);
+                validated = true;
+                break;
+            }
+        }
+    }
     let chain = best
         .or_else(|| finals.first())
         .expect("beam always yields at least the header chain")
@@ -1156,6 +1304,14 @@ pub fn carve_clusters_with<R: SectorReader>(
         };
         let sig_idx = SIGS.iter().position(|s| s.name == sig.name).unwrap_or(0);
 
+        // Header accept rules reject a contiguous match before the read
+        // extends across later free clusters. Fragmented mode still beams
+        // and records a partial when the rule fails.
+        if !frag_active && sig.accepts_by_rule() && !sig.validate_final(&cluster_buf) {
+            lcn += 1;
+            continue;
+        }
+
         // --- Fragmented path: beam-search reassembly. ---
         if frag_active {
             let mut window = Vec::new();
@@ -1363,6 +1519,83 @@ mod tests {
         );
         assert_eq!(match_sig(b"%PDF-1.4").map(|s| s.name), Some("pdf"));
         assert!(match_sig(b"notasignature").is_none());
+    }
+
+    fn ole_bytes(shift: u16) -> Vec<u8> {
+        let mut h = vec![0u8; 0x20];
+        h[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        h[0x1E..0x20].copy_from_slice(&shift.to_le_bytes());
+        h
+    }
+
+    fn mp4_bytes(size: u32, brand: &[u8; 4]) -> Vec<u8> {
+        let mut h = vec![0u8; 16];
+        h[..4].copy_from_slice(&size.to_be_bytes());
+        h[4..8].copy_from_slice(b"ftyp");
+        h[8..12].copy_from_slice(brand);
+        h
+    }
+
+    fn mp3_bytes(major: u8, revision: u8, size: [u8; 4]) -> Vec<u8> {
+        let mut h = vec![0u8; 10];
+        h[..3].copy_from_slice(b"ID3");
+        h[3] = major;
+        h[4] = revision;
+        h[6..10].copy_from_slice(&size);
+        h
+    }
+
+    fn sqlite_bytes(page: u16) -> Vec<u8> {
+        let mut h = vec![0u8; 18];
+        h[..16].copy_from_slice(b"SQLite format 3\0");
+        h[16..18].copy_from_slice(&page.to_be_bytes());
+        h
+    }
+
+    #[test]
+    fn matches_appended_signatures_and_offset_zero_wins() {
+        assert_eq!(match_sig(&ole_bytes(9)).map(|s| s.name), Some("ole"));
+        assert_eq!(
+            match_sig(&mp3_bytes(3, 0, [0, 0, 1, 0])).map(|s| s.name),
+            Some("mp3")
+        );
+        assert_eq!(match_sig(&sqlite_bytes(4096)).map(|s| s.name), Some("sqlite"));
+        for brand in [b"isom", b"mp42", b"avc1", b"qt  "] {
+            assert_eq!(match_sig(&mp4_bytes(32, brand)).map(|s| s.name), Some("mp4"));
+        }
+        assert!(match_sig(&mp4_bytes(32, b"dash")).is_none());
+        assert!(match_sig(b"ID3\xFF\x00").is_none());
+        assert!(match_sig(&[0xFF, 0xFB, 0x90, 0x00]).is_none());
+
+        // `MZ` at offset 0 beats `ftyp` at offset 4.
+        let mut both = vec![0x4D, 0x5A, 0x00, 0x18];
+        both.extend_from_slice(b"ftypisom");
+        assert_eq!(match_sig(&both).map(|s| s.name), Some("pe"));
+    }
+
+    #[test]
+    fn new_signature_accept_rules() {
+        let ole = sig_by_name("ole");
+        assert!(ole.validate_final(&ole_bytes(9)));
+        assert!(ole.validate_final(&ole_bytes(12)));
+        assert!(!ole.validate_final(&ole_bytes(8)));
+
+        let mp4 = sig_by_name("mp4");
+        assert!(mp4.validate_final(&mp4_bytes(8, b"isom")));
+        assert!(mp4.validate_final(&mp4_bytes(64 * 1024 * 1024, b"isom")));
+        assert!(!mp4.validate_final(&mp4_bytes(7, b"isom")));
+        assert!(!mp4.validate_final(&mp4_bytes(64 * 1024 * 1024 + 1, b"isom")));
+
+        let mp3 = sig_by_name("mp3");
+        assert!(mp3.validate_final(&mp3_bytes(4, 0, [0x00, 0x00, 0x02, 0x00])));
+        assert!(!mp3.validate_final(&mp3_bytes(4, 0, [0x00, 0x80, 0x00, 0x00])));
+
+        let sqlite = sig_by_name("sqlite");
+        assert!(sqlite.validate_final(&sqlite_bytes(512)));
+        assert!(sqlite.validate_final(&sqlite_bytes(4096)));
+        assert!(sqlite.validate_final(&sqlite_bytes(1)));
+        assert!(!sqlite.validate_final(&sqlite_bytes(1000)));
+        assert!(!sqlite.validate_final(&sqlite_bytes(256)));
     }
 
     #[test]
@@ -1694,6 +1927,22 @@ mod tests {
         assert!(out.validated);
         assert_eq!(out.chain.lcns, vec![10]);
         assert_eq!(out.chain.data, hdr);
+    }
+
+    #[test]
+    fn beam_validates_footerless_accept_rule() {
+        let sig = sig_by_name("sqlite");
+        let mut hdr = sqlite_bytes(4096);
+        hdr.resize(64, 0);
+        let fetch = |_lcn: u64| None;
+        let out = beam_search(sig, 3, &hdr, &[], BEAM_WIDTH, 4, &fetch);
+        assert!(out.validated);
+        assert_eq!(out.chain.lcns, vec![3]);
+
+        let bad = sqlite_bytes(1000);
+        let out = beam_search(sig, 3, &bad, &[], BEAM_WIDTH, 4, &fetch);
+        assert!(!out.validated);
+        assert_eq!(out.chain.lcns, vec![3]);
     }
 
     // ---- end-to-end over synthetic volumes ----
@@ -2258,6 +2507,158 @@ mod tests {
             "the run after a cleared cursor reads the prefix"
         );
         assert_eq!(fs::read(out.join("carved/jpeg/00001.jpg")).unwrap(), jpeg);
+        manifest2.finish().unwrap();
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn carve_plants_one_file_per_new_signature() {
+        let cluster = 4096usize;
+        let planted = [
+            (1usize, ole_bytes(9), "ole", "ole"),
+            (3, mp4_bytes(32, b"isom"), "mp4", "mp4"),
+            (5, mp3_bytes(3, 0, [0, 0, 0, 1]), "mp3", "mp3"),
+            (7, sqlite_bytes(4096), "sqlite", "sqlite"),
+        ];
+        let mut img = vec![0u8; cluster * 10];
+        for (lcn, hdr, _, _) in &planted {
+            let off = lcn * cluster;
+            img[off..off + hdr.len()].copy_from_slice(hdr);
+        }
+        let bad = ole_bytes(8);
+        img[9 * cluster..9 * cluster + bad.len()].copy_from_slice(&bad);
+
+        // Only the planted clusters are free, so a footer-less carve stops
+        // at the next allocated cluster instead of swallowing its neighbor.
+        let mut bits = vec![0xFFu8; 2];
+        for lcn in [1u64, 3, 5, 7, 9] {
+            bits[(lcn / 8) as usize] &= !(1 << (lcn % 8));
+        }
+
+        let out = std::env::temp_dir().join(format!(
+            "chkntfs_carve_new_sigs_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+        let vol = RecoverVolume::from_discovered(MemImage::new(img), empty_layout(cluster as u64));
+        let opts = test_opts(&out, false, None);
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        let n = carve_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            Some(bits),
+            &NullSink,
+            None,
+            &CarveResume::start(),
+        )
+        .unwrap();
+        assert_eq!(n, 4);
+        for (lcn, hdr, name, ext) in &planted {
+            let path = out.join(format!("carved/{name}/00001.{ext}"));
+            let got = fs::read(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
+            assert!(
+                got.starts_with(hdr),
+                "LCN {lcn} header was not the start of {}",
+                path.display()
+            );
+            assert!(!out.join(format!("carved/{name}/00002.{ext}")).exists());
+        }
+        manifest.finish().unwrap();
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn seven_counter_session_resumes_with_new_slots_at_zero() {
+        let cluster = 4096usize;
+        let mut img = vec![0u8; cluster * 8];
+        let hdr = sqlite_bytes(4096);
+        img[5 * cluster..5 * cluster + hdr.len()].copy_from_slice(&hdr);
+
+        let out = std::env::temp_dir().join(format!(
+            "chkntfs_carve_seven_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        let src = out.join("src.img");
+        fs::write(&src, &img).unwrap();
+        let mut opts = test_opts(&out, false, None);
+        opts.resume = true;
+        super::super::session::begin(&src, &opts).unwrap();
+
+        struct StopAfterRead {
+            inner: MemImage,
+            stop: std::sync::Arc<AtomicBool>,
+            armed: AtomicBool,
+        }
+        impl SectorReader for StopAfterRead {
+            fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+                self.inner.read_exact_at(buf, offset)?;
+                if self.armed.swap(false, Ordering::Relaxed) {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            fn size(&self) -> u64 {
+                self.inner.size()
+            }
+        }
+
+        let prior = vec![4u64, 0, 0, 0, 1, 0, 2];
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let vol = RecoverVolume::from_discovered(
+            StopAfterRead {
+                inner: MemImage::new(img.clone()),
+                stop: std::sync::Arc::clone(&stop),
+                armed: AtomicBool::new(true),
+            },
+            empty_layout(cluster as u64),
+        );
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        let n = carve_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            None,
+            &NullSink,
+            Some(stop.as_ref()),
+            &CarveResume {
+                lcn: 1,
+                counters: prior.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 0, "stop fires before the SQLite cluster");
+        manifest.finish().unwrap();
+
+        let saved = super::super::session::RecoverSession::load(
+            &super::super::session::session_path(&out),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(saved.carve_resume_lcn.unwrap_or(1) > 1);
+        assert_eq!(saved.carve_counters.len(), SIGS.len());
+        assert_eq!(&saved.carve_counters[..7], prior.as_slice());
+        assert!(saved.carve_counters[7..].iter().all(|c| *c == 0));
+
+        let vol2 = RecoverVolume::from_discovered(MemImage::new(img), empty_layout(cluster as u64));
+        let mut manifest2 = ManifestWriter::create(&out, 512).unwrap();
+        let n2 = carve_clusters_with(
+            &vol2,
+            &opts,
+            &mut manifest2,
+            None,
+            &NullSink,
+            None,
+            &CarveResume {
+                lcn: saved.carve_resume_lcn.expect("cursor"),
+                counters: saved.carve_counters,
+            },
+        )
+        .unwrap();
+        assert_eq!(n2, 1);
+        assert!(out.join("carved/sqlite/00001.sqlite").exists());
         manifest2.finish().unwrap();
         let _ = fs::remove_dir_all(&out);
     }

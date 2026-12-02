@@ -93,7 +93,8 @@ off an old or dying disk. The command list, the non-goals, and the closed
 polish queue (cross-link, man page, spec row 14, 28-scenario fixture
 baseline) are in `docs/v1-boundary.md`. Rescue expansion is
 `docs/rescue-expand-plan.md`: phase 1 (fragmented carve without `$Bitmap`)
-is done, and phases 2–4 are not started. No version bump in this change.
+and phase 2 (OLE, MP4, ID3 MP3, and SQLite signatures) are done, and phases
+3–4 are not started. No version bump in this change.
 
 ---
 

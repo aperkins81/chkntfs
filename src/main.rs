@@ -115,7 +115,7 @@ enum Cmd {
         /// With --deleted: extract even when clusters were reused (status partial)
         #[arg(long)]
         deleted_partial: bool,
-        /// Signature-carve free clusters into carved/ (JPEG/PNG/GIF/PDF/ZIP/ELF/PE)
+        /// Signature-carve free clusters into carved/ (JPEG/PNG/GIF/PDF/ZIP/ELF/PE/OLE/MP4/MP3/SQLite)
         #[arg(long)]
         carve: bool,
         /// With --carve: reassemble fragmented files via block-scoring ($Bitmap free clusters, or mft-unref / header-window when $Bitmap is missing)

@@ -76,6 +76,9 @@ Replay conflicts philosophically with reset-empty strategy.
   `carved-frag` / `carved-partial`. When `$Bitmap` is absent, the beam uses
   clusters no in-use run references (`mft-unref`), or a per-header window
   when those runs do not decode (`header-window`).
+- **Signatures**: JPEG, PNG, GIF, PDF, ZIP, ELF, PE, plus OLE, MP4, ID3 MP3,
+  and SQLite. The four later types use the entropy scorer and a header
+  accept rule (no footer).
 - `recover/carve.rs`; wired at end of `extract_all`.
 
 **(b) Done means**: cluster/signature scan without usable MFT; emit carved
