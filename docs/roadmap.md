@@ -92,9 +92,9 @@ Check and fix are frozen. Rescue may still grow as more ways to copy bytes
 off an old or dying disk. The command list, the non-goals, and the closed
 polish queue (cross-link, man page, spec row 14, 28-scenario fixture
 baseline) are in `docs/v1-boundary.md`. Rescue expansion is
-`docs/rescue-expand-plan.md`: phase 1 (fragmented carve without `$Bitmap`)
-and phase 2 (OLE, MP4, ID3 MP3, and SQLite signatures) are done, and phases
-3–4 are not started. No version bump in this change.
+`docs/rescue-expand-plan.md`: phases 1–3 are done (fragmented carve without
+`$Bitmap`, OLE/MP4/MP3/SQLite signatures, and `recover --map` gaps), and
+phase 4 is not started. No version bump in this change.
 
 ---
 

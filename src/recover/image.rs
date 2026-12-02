@@ -13,6 +13,7 @@
 //! 3. `image-reverse` — backward over what is still `nontried`.
 //! 4. `image-retry`   — sector-by-sector over everything not `finished`.
 
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 
-use super::reader::{AdaptiveOptions, AdaptiveReader, SectorReader};
+use super::reader::{AdaptiveOptions, AdaptiveReader, SectorReader, UnreadableRange};
 use crate::events::{ClusterState, NullSink, ProgressEvent, ProgressSink};
 
 const MAP_MAGIC: &str = "# chkntfs-map 1";
@@ -120,6 +121,24 @@ impl MapFile {
     #[cfg(any(feature = "tui", test))]
     pub fn ranges(&self) -> &[MapRange] {
         &self.ranges
+    }
+
+    /// Status of the byte at `offset`. A byte past `size` is [`Status::Nontried`].
+    pub fn status_at(&self, offset: u64) -> Status {
+        self.extent_at(offset).0
+    }
+
+    /// Status run covering `offset`, as `(status, exclusive end)`.
+    /// Past `size`, the run is `Nontried` through `u64::MAX`.
+    fn extent_at(&self, offset: u64) -> (Status, u64) {
+        if offset >= self.size {
+            return (Status::Nontried, u64::MAX);
+        }
+        let i = self.ranges.partition_point(|r| r.end() <= offset);
+        match self.ranges.get(i) {
+            Some(r) if r.offset <= offset => (r.status, r.end()),
+            _ => (Status::Nontried, self.size),
+        }
     }
 
     /// After the destination was deleted, keep `bad` marks but re-copy
@@ -314,6 +333,130 @@ impl MapFile {
         }
         std::fs::rename(&tmp, path)
             .with_context(|| format!("replacing mapfile {}", path.display()))
+    }
+}
+
+/// Turns mapfile holes into the same gaps a rescue read records.
+///
+/// `Finished` bytes are read from `inner`. `Bad` and `Nontried` bytes are
+/// zero-filled and recorded as one unreadable range per overlapping extent.
+/// Errors from finished reads, including a vanished device, propagate.
+pub struct MapGapReader<R> {
+    inner: R,
+    map: MapFile,
+    unreadable: RefCell<Vec<UnreadableRange>>,
+}
+
+impl<R> MapGapReader<R> {
+    pub fn new(inner: R, map: MapFile) -> Self {
+        Self {
+            inner,
+            map,
+            unreadable: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn record_unreadable(&self, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let mut log = self.unreadable.borrow_mut();
+        if let Some(last) = log.last_mut() {
+            if last.offset + last.len == offset {
+                last.len += len;
+                return;
+            }
+        }
+        log.push(UnreadableRange { offset, len });
+    }
+}
+
+impl<R: SectorReader> SectorReader for MapGapReader<R> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset.saturating_add(buf.len() as u64);
+        let mut pos = offset;
+        while pos < end {
+            let status = self.map.status_at(pos);
+            let (_, extent_end) = self.map.extent_at(pos);
+            let chunk_end = extent_end.min(end);
+            if chunk_end <= pos {
+                return Err(crate::error::NtfsError::Parse(
+                    "mapfile status run did not advance".into(),
+                ));
+            }
+            let start = (pos - offset) as usize;
+            let n = (chunk_end - pos) as usize;
+            if status == Status::Finished {
+                self.inner.read_exact_at(&mut buf[start..start + n], pos)?;
+            } else {
+                buf[start..start + n].fill(0);
+                self.record_unreadable(pos, chunk_end - pos);
+            }
+            pos = chunk_end;
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn take_unreadable(&self) -> Vec<UnreadableRange> {
+        let mut ranges = self.inner.take_unreadable();
+        ranges.append(&mut self.unreadable.borrow_mut());
+        ranges
+    }
+
+    fn clear_unreadable(&self) {
+        self.inner.clear_unreadable();
+        self.unreadable.borrow_mut().clear();
+    }
+}
+
+/// Plain reader, or the same reader with map holes applied.
+/// A recover without `--map` stays on `Plain` and does not consult a mapfile.
+pub(crate) enum GapSource<R> {
+    Plain(R),
+    Mapped(Box<MapGapReader<R>>),
+}
+
+pub(crate) fn apply_gap_map<R: SectorReader>(reader: R, map: Option<&MapFile>) -> GapSource<R> {
+    match map {
+        Some(map) => GapSource::Mapped(Box::new(MapGapReader::new(reader, map.clone()))),
+        None => GapSource::Plain(reader),
+    }
+}
+
+impl<R: SectorReader> SectorReader for GapSource<R> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+        match self {
+            GapSource::Plain(inner) => inner.read_exact_at(buf, offset),
+            GapSource::Mapped(inner) => inner.read_exact_at(buf, offset),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            GapSource::Plain(inner) => inner.size(),
+            GapSource::Mapped(inner) => inner.size(),
+        }
+    }
+
+    fn take_unreadable(&self) -> Vec<UnreadableRange> {
+        match self {
+            GapSource::Plain(inner) => inner.take_unreadable(),
+            GapSource::Mapped(inner) => inner.take_unreadable(),
+        }
+    }
+
+    fn clear_unreadable(&self) {
+        match self {
+            GapSource::Plain(inner) => inner.clear_unreadable(),
+            GapSource::Mapped(inner) => inner.clear_unreadable(),
+        }
     }
 }
 
@@ -1079,5 +1222,116 @@ mod tests {
             assert_eq!(map.bytes(Status::Bad), 0, "errno {errno}");
             assert_eq!(map.bytes(Status::Nontried), size, "errno {errno}");
         }
+    }
+
+    #[test]
+    fn status_at_past_size_is_nontried() {
+        let mut map = MapFile::new(100, 512);
+        map.set(0, 50, Status::Finished);
+        map.set(50, 50, Status::Bad);
+        assert_eq!(map.status_at(0), Status::Finished);
+        assert_eq!(map.status_at(49), Status::Finished);
+        assert_eq!(map.status_at(50), Status::Bad);
+        assert_eq!(map.status_at(99), Status::Bad);
+        assert_eq!(map.status_at(100), Status::Nontried);
+        assert_eq!(map.status_at(1000), Status::Nontried);
+    }
+
+    #[test]
+    fn map_gap_reader_zero_fills_bad_hole() {
+        let mut data = vec![0u8; 300];
+        data[..100].fill(0x11);
+        data[100..200].fill(0x22);
+        data[200..].fill(0x33);
+        let mut map = MapFile::new(300, 512);
+        map.set(0, 300, Status::Finished);
+        map.set(100, 100, Status::Bad);
+        let reader = MapGapReader::new(MemImage::new(data), map);
+        let mut buf = [0u8; 300];
+        reader.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..100], &[0x11u8; 100]);
+        assert_eq!(&buf[100..200], &[0u8; 100]);
+        assert_eq!(&buf[200..], &[0x33u8; 100]);
+        assert_eq!(
+            reader.take_unreadable(),
+            vec![UnreadableRange {
+                offset: 100,
+                len: 100
+            }]
+        );
+    }
+
+    #[test]
+    fn map_gap_reader_nontried_is_a_gap_and_finished_is_raw() {
+        let mut data = vec![0u8; 300];
+        data[..100].fill(0x11);
+        data[100..200].fill(0x22);
+        data[200..].fill(0x33);
+        let mut map = MapFile::new(300, 512);
+        map.set(0, 100, Status::Finished);
+        map.set(100, 100, Status::Nontried);
+        map.set(200, 100, Status::Finished);
+        let reader = MapGapReader::new(MemImage::new(data), map);
+        let mut buf = [0u8; 300];
+        reader.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..100], &[0x11u8; 100]);
+        assert_eq!(&buf[100..200], &[0u8; 100]);
+        assert_eq!(&buf[200..], &[0x33u8; 100]);
+        assert_eq!(
+            reader.take_unreadable(),
+            vec![UnreadableRange {
+                offset: 100,
+                len: 100
+            }]
+        );
+
+        let raw = vec![0x55u8; 300];
+        let mut finished = MapFile::new(300, 512);
+        finished.set(0, 300, Status::Finished);
+        let reader = MapGapReader::new(MemImage::new(raw.clone()), finished);
+        let mut buf = [0u8; 300];
+        reader.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(buf.as_slice(), raw.as_slice());
+        assert!(reader.take_unreadable().is_empty());
+    }
+
+    #[test]
+    fn map_gap_reader_propagates_device_gone_on_finished_bytes() {
+        struct Gone;
+        impl SectorReader for Gone {
+            fn read_exact_at(&self, _buf: &mut [u8], offset: u64) -> crate::error::Result<()> {
+                Err(crate::error::NtfsError::Io {
+                    offset,
+                    source: std::io::Error::from_raw_os_error(19),
+                })
+            }
+            fn size(&self) -> u64 {
+                300
+            }
+        }
+
+        let mut finished = MapFile::new(300, 512);
+        finished.set(0, 300, Status::Finished);
+        let reader = MapGapReader::new(Gone, finished);
+        let mut buf = [0u8; 10];
+        let err = reader.read_exact_at(&mut buf, 0).unwrap_err();
+        match err {
+            crate::error::NtfsError::Io { source, .. } => {
+                assert_eq!(source.raw_os_error(), Some(19));
+            }
+            other => panic!("expected device-gone Io, got {other:?}"),
+        }
+
+        // A hole is not read, so a vanished device under a bad range does not surface.
+        let mut bad = MapFile::new(300, 512);
+        bad.set(0, 300, Status::Bad);
+        let reader = MapGapReader::new(Gone, bad);
+        let mut buf = [1u8; 10];
+        reader.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(buf, [0u8; 10]);
+        assert_eq!(
+            reader.take_unreadable(),
+            vec![UnreadableRange { offset: 0, len: 10 }]
+        );
     }
 }

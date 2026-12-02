@@ -127,6 +127,7 @@ chkntfs recover broken.img --output /tmp/out --mft-carve  # $MFT runlist itself 
 | boot present | walks the MFT, rebuilds paths from `$FILE_NAME` parents |
 | boot destroyed | bootless MFT discovery (FILE scan + self-validating cluster size via `$MFT` runlist) |
 | `--rescue` | on I/O error, sector demotion + zero-fill (ntfsclone-style); optional `--io-timeout-ms` / `--skip-after` / `--skip-bytes` adaptive skip-ahead; mark file `partial` |
+| `--map FILE` | `bad` and `nontried` ranges in an image mapfile are unreadable gaps (zero-filled, status `partial`), not bytes read from the image |
 | shredded MFT | extracts every file whose records still parse; others appear in the JSONL manifest |
 | destroyed `$MFT` runlist | `--mft-carve`: full-device FILE/INDX record scan, record numbers recovered from the `(record, sequence)` reference web, synthetic `mft-<offset>/` ids for unmatched records, `lost+found/` fallback (whole-device sequential scan, so expect throughput-bound runtime) |
 | lost+found | cycles / missing parents land under `lost+found/` with sanitized names |
@@ -161,7 +162,9 @@ A missing destination with a valid map keeps bad marks and re-copies finished ra
 
 **One-shot rescue.** `rescue` probes the drive (Stable / Degraded / Dying), images
 into `output/disk.img` + `disk.map` when needed, then recovers with deleted +
-hints + hash (rescue reader when reading the raw source). Re-run to resume.
+hints + hash (rescue reader when reading the raw source). When that image is
+the recover source, its mapfile is passed through so `bad` and `nontried`
+ranges stay gaps. Re-run to resume.
 Best-effort SMART health via external `smartctl` is probed at start/end when
 available; if the imaging pass shows a worsening error rate, recover I/O is
 tightened automatically.

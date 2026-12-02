@@ -1752,6 +1752,7 @@ mod tests {
             adaptive: Default::default(),
             resume: false,
             force_restart: false,
+            map: None,
         };
         let stats = carve_mft(MemImage::new(img), &opts).unwrap();
 
@@ -1806,6 +1807,7 @@ mod tests {
             adaptive: Default::default(),
             resume: true,
             force_restart: false,
+            map: None,
         };
         let manifest_path = out.join("recover-manifest.jsonl");
 
@@ -1891,6 +1893,7 @@ mod tests {
             adaptive: Default::default(),
             resume: true,
             force_restart: false,
+            map: None,
         };
 
         let sink = RecordingSink::new();

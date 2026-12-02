@@ -140,6 +140,7 @@ fn recover_opts(output: PathBuf, rescue: bool, adaptive: AdaptiveOptions) -> Rec
         adaptive,
         resume: true,
         force_restart: false,
+        map: None,
     }
 }
 
@@ -294,6 +295,9 @@ pub fn run_rescue_on(
     opts.rescue = !from_image;
     if from_image {
         opts.adaptive = AdaptiveOptions::default();
+        // The image file reads successfully through zero-filled holes.
+        // Pass the map so those holes stay unreadable gaps.
+        opts.map = Some(output.join(MAP_FILE));
     } else if class == DriveClass::Dying {
         opts.adaptive = dying_adaptive();
     } else if class == DriveClass::Degraded {

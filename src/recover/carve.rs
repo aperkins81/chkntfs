@@ -22,8 +22,8 @@ use crate::events::NullSink;
 use crate::volume::MFT_BITMAP;
 
 use super::extract::{RecoverOptions, RecoverVolume};
-use super::manifest::{ManifestEntry, ManifestWriter, RecoverStatus};
-use super::reader::SectorReader;
+use super::manifest::{ManifestEntry, ManifestWriter, RecoverStatus, UnreadableRangeSer};
+use super::reader::{SectorReader, UnreadableRange};
 
 // ---------------------------------------------------------------------------
 // Signatures
@@ -1062,6 +1062,23 @@ fn beam_search(
 // Carve driver
 // ---------------------------------------------------------------------------
 
+/// Keep unreadable ranges that overlap any `[offset, offset+len)` span.
+fn overlapping_unreadable(
+    ranges: Vec<UnreadableRange>,
+    spans: &[(u64, u64)],
+) -> Vec<UnreadableRange> {
+    ranges
+        .into_iter()
+        .filter(|r| {
+            let rend = r.offset.saturating_add(r.len);
+            spans.iter().any(|&(off, len)| {
+                let end = off.saturating_add(len);
+                r.offset < end && off < rend
+            })
+        })
+        .collect()
+}
+
 /// Emit one carved file (shared by the contiguous and fragmented paths).
 fn emit_carved(
     opts: &RecoverOptions,
@@ -1070,10 +1087,17 @@ fn emit_carved(
     sig: &Sig,
     sig_idx: usize,
     data: &[u8],
-    status: RecoverStatus,
-    reason: String,
+    mut status: RecoverStatus,
+    mut reason: String,
+    unreadable: Vec<UnreadableRange>,
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<()> {
+    // Map holes and rescue zero-fills are the same partial path extract uses.
+    // Do not report those bytes as a clean carve.
+    if !unreadable.is_empty() {
+        status = RecoverStatus::Partial;
+        reason = "one or more sectors unreadable (zero-filled)".to_string();
+    }
     counters[sig_idx] += 1;
     let n = counters[sig_idx];
     let rel = format!("carved/{}/{:05}.{}", sig.name, n, sig.ext);
@@ -1115,7 +1139,7 @@ fn emit_carved(
         status,
         stream: None,
         sha256: sha,
-        unreadable: vec![],
+        unreadable: unreadable.iter().map(UnreadableRangeSer::from).collect(),
         reason: Some(reason),
     })?;
     Ok(())
@@ -1314,6 +1338,7 @@ pub fn carve_clusters_with<R: SectorReader>(
 
         // --- Fragmented path: beam-search reassembly. ---
         if frag_active {
+            let file_gaps = std::cell::RefCell::new(vol.reader.take_unreadable());
             let mut window = Vec::new();
             let candidates: &[u64] = if header_window {
                 // Only the next `budget` clusters after this header. Clusters
@@ -1326,34 +1351,44 @@ pub fn carve_clusters_with<R: SectorReader>(
             } else {
                 &free_list
             };
-            let fetch = |cand: u64| -> Option<Vec<u8>> {
-                let mut cache = cache.borrow_mut();
-                if let Some(hit) = cache.get(&cand) {
-                    return hit.clone();
-                }
-                let coff = cand * cluster;
-                let v = if coff + cluster > disk_size {
-                    None
-                } else {
-                    let mut b = vec![0u8; cluster as usize];
-                    vol.reader.clear_unreadable();
-                    vol.reader
-                        .read_exact_at(&mut b, coff)
-                        .ok()
-                        .map(|()| b)
+            let out = {
+                let fetch = |cand: u64| -> Option<Vec<u8>> {
+                    let mut cache = cache.borrow_mut();
+                    if let Some(hit) = cache.get(&cand) {
+                        return hit.clone();
+                    }
+                    let coff = cand * cluster;
+                    let v = if coff + cluster > disk_size {
+                        None
+                    } else {
+                        let mut b = vec![0u8; cluster as usize];
+                        vol.reader.clear_unreadable();
+                        match vol.reader.read_exact_at(&mut b, coff) {
+                            Ok(()) => {
+                                file_gaps
+                                    .borrow_mut()
+                                    .extend(vol.reader.take_unreadable());
+                                Some(b)
+                            }
+                            Err(_) => {
+                                vol.reader.clear_unreadable();
+                                None
+                            }
+                        }
+                    };
+                    cache.insert(cand, v.clone());
+                    v
                 };
-                cache.insert(cand, v.clone());
-                v
+                beam_search(
+                    sig,
+                    lcn,
+                    &cluster_buf,
+                    candidates,
+                    BEAM_WIDTH,
+                    budget,
+                    &fetch,
+                )
             };
-            let out = beam_search(
-                sig,
-                lcn,
-                &cluster_buf,
-                candidates,
-                BEAM_WIDTH,
-                budget,
-                &fetch,
-            );
             let status = if out.validated {
                 RecoverStatus::CarvedFrag
             } else {
@@ -1378,6 +1413,13 @@ pub fn carve_clusters_with<R: SectorReader>(
                 out.chain.score,
                 if out.validated { "reassembled" } else { "partial" }
             );
+            let spans: Vec<(u64, u64)> = out
+                .chain
+                .lcns
+                .iter()
+                .map(|l| (l.saturating_mul(cluster), cluster))
+                .collect();
+            let gaps = overlapping_unreadable(file_gaps.into_inner(), &spans);
             emit_carved(
                 opts,
                 manifest,
@@ -1387,6 +1429,7 @@ pub fn carve_clusters_with<R: SectorReader>(
                 &out.chain.data,
                 status,
                 reason,
+                gaps,
                 sink,
             )?;
             carved += 1;
@@ -1450,6 +1493,7 @@ pub fn carve_clusters_with<R: SectorReader>(
             lcn * cluster,
             lcn * cluster + size
         );
+        let gaps = vol.reader.take_unreadable();
         emit_carved(
             opts,
             manifest,
@@ -1459,6 +1503,7 @@ pub fn carve_clusters_with<R: SectorReader>(
             &data,
             RecoverStatus::Carved,
             reason,
+            gaps,
             sink,
         )?;
         carved += 1;
@@ -1473,6 +1518,7 @@ pub fn carve_clusters_with<R: SectorReader>(
 #[cfg(test)]
 mod tests {
     use super::super::discovery::DiscoveredLayout;
+    use super::super::image::{MapFile, MapGapReader, Status};
     use super::super::reader::MemImage;
     use super::*;
 
@@ -1966,6 +2012,7 @@ mod tests {
             adaptive: Default::default(),
             resume: false,
             force_restart: false,
+            map: None,
         }
     }
 
@@ -2746,6 +2793,57 @@ mod tests {
         let man = fs::read_to_string(&mpath).unwrap();
         assert!(man.contains("\"carved-frag\""));
         assert!(!man.contains("\"carved-partial\""));
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn carve_across_map_hole_is_partial_not_clean() {
+        let cluster = 4096usize;
+        let mut first = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        first.extend_from_slice(&rand_bytes(cluster - first.len(), 11));
+        assert!(!first.windows(2).any(|w| w == [0xFF, 0xD9]));
+        let mut second = rand_bytes(cluster - 2, 13);
+        second.extend_from_slice(&[0xFF, 0xD9]);
+        let mut img = vec![0u8; cluster * 3];
+        img[cluster..cluster * 2].copy_from_slice(&first);
+        img[cluster * 2..].copy_from_slice(&second);
+
+        let size = img.len() as u64;
+        let mut map = MapFile::new(size, 512);
+        map.set(0, size, Status::Finished);
+        map.set((cluster * 2) as u64, cluster as u64, Status::Bad);
+        let reader = MapGapReader::new(MemImage::new(img), map);
+
+        let out = std::env::temp_dir().join(format!(
+            "chkntfs_carve_map_hole_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+        let vol = RecoverVolume::from_discovered(reader, empty_layout(cluster as u64));
+        let opts = test_opts(&out, false, None);
+        let mut manifest = ManifestWriter::create(&out, 512).unwrap();
+        let n = carve_free_clusters_with(
+            &vol,
+            &opts,
+            &mut manifest,
+            &NullSink,
+            None,
+            &CarveResume::start(),
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        let (mpath, stats) = manifest.finish().unwrap();
+        assert_eq!(stats.carved, 0);
+        assert_eq!(stats.partial, 1);
+        let man = fs::read_to_string(mpath).unwrap();
+        assert!(man.contains("\"status\":\"partial\""));
+        assert!(man.contains("one or more sectors unreadable (zero-filled)"));
+        assert!(man.contains("\"unreadable\""));
+        assert!(!man.contains("\"status\":\"carved\""));
+        let got = fs::read(out.join("carved/jpeg/00001.jpg")).unwrap();
+        assert!(got.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(got.len() > cluster);
+        assert!(got[cluster..].iter().all(|b| *b == 0));
         let _ = fs::remove_dir_all(&out);
     }
 }

@@ -88,6 +88,9 @@ enum Cmd {
         /// Directory to write recovered files and the JSONL manifest into
         #[arg(long)]
         output: PathBuf,
+        /// Image mapfile: bad and nontried ranges are unreadable gaps, not image bytes
+        #[arg(long)]
+        map: Option<PathBuf>,
         /// On I/O errors, retry sector-by-sector and zero-fill bad sectors
         #[arg(long)]
         rescue: bool,
@@ -204,6 +207,7 @@ fn main() -> Result<()> {
         Cmd::Recover {
             device,
             output,
+            map,
             rescue,
             io_timeout_ms,
             skip_after,
@@ -226,6 +230,7 @@ fn main() -> Result<()> {
         } => cmd_recover(
             &device,
             output,
+            map,
             rescue,
             recover::AdaptiveOptions::with_overrides(io_timeout_ms, skip_after, skip_bytes),
             hash,
@@ -273,6 +278,7 @@ fn main() -> Result<()> {
 fn cmd_recover(
     path: &std::path::Path,
     output: PathBuf,
+    map: Option<PathBuf>,
     rescue: bool,
     adaptive: recover::AdaptiveOptions,
     hash: bool,
@@ -310,6 +316,7 @@ fn cmd_recover(
         adaptive: adaptive.clone(),
         resume: true,
         force_restart,
+        map: map.clone(),
     };
 
     // Explicit --partition-scan only (do not auto-steal bootless recover paths

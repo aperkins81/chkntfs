@@ -809,6 +809,7 @@ fn recover_options_from_toggles(app: &AppState, mode: RecoverMode) -> RecoverOpt
         // so switching D↔R↔M against one output dir does not error.
         resume: true,
         force_restart: false,
+        map: None,
     };
     match mode {
         RecoverMode::Deleted => {
@@ -911,6 +912,9 @@ fn run_recover_ui(
     detect_image(app);
     let path = app.recover_source();
     let mut opts = recover_options_from_toggles(app, mode);
+    if app.using_image() {
+        opts.map = Some(app.output.join(MAP_FILE));
+    }
     if let Ok(Some(prior)) = RecoverSession::load(&session_path(&opts.output)) {
         if prior.options_fingerprint != fingerprint(&opts) {
             opts.force_restart = true;

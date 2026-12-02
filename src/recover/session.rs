@@ -106,8 +106,9 @@ impl RecoverSession {
 
 /// Stable string over the options that change *what* gets recovered.
 ///
-/// Excluded on purpose: `output` (the session lives there), `rescue` (an I/O
-/// strategy, safe to flip on resume), `dry_run`, `resume`, `force_restart`.
+/// Excluded on purpose: `output` (the session lives there), `rescue` and
+/// `map` (I/O overlays; a v1 session must still resume), `dry_run`, `resume`,
+/// `force_restart`.
 pub fn fingerprint(opts: &RecoverOptions) -> String {
     fn opt<T: std::fmt::Display>(v: &Option<T>) -> String {
         v.as_ref().map_or_else(|| "-".to_string(), ToString::to_string)
@@ -333,6 +334,7 @@ mod tests {
             adaptive: Default::default(),
             resume: true,
             force_restart: false,
+            map: None,
         }
     }
 

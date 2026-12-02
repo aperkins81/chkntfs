@@ -90,9 +90,18 @@ with a valid map keeps bad marks and re-copies finished ranges. Prefer this befo
 .B recover
 on dying drives.
 .TP
-.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-auto\-fallback] [\-\-partition\-scan] [\-\-vol \fIN\fR] [\-\-dry\-run] [\-\-force\-restart]
+.B recover \fIDEVICE\fR \-\-output \fIDIR\fR [\-\-rescue] [\-\-map \fIFILE\fR] [\-\-io\-timeout\-ms \fIN\fR] [\-\-skip\-after \fIN\fR] [\-\-skip\-bytes \fIN\fR] [\-\-hash] [\-\-deleted] [\-\-deleted\-partial] [\-\-deleted\-hints] [\-\-carve] [\-\-fragmented] [\-\-mft\-carve] [\-\-auto\-fallback] [\-\-partition\-scan] [\-\-vol \fIN\fR] [\-\-dry\-run] [\-\-force\-restart]
 Extract files from a damaged volume. Never writes to
 .IR DEVICE .
+.B \-\-map
+.I FILE
+treats
+.B bad
+and
+.B nontried
+ranges as unreadable gaps (zero-filled, manifest status
+.BR partial )
+instead of reading those image zeros as real bytes.
 .B \-\-deleted
 also extracts free (deleted) MFT records under
 .B deleted/
@@ -216,7 +225,13 @@ when Degraded (gentle adaptive defaults) or Dying (aggressive timeouts /
 skip-ahead); then recovers with deleted + deleted-hints + hash (rescue reader
 when reading the raw source). Prefers a size-matching completed
 .B disk.img
-for the recover hand-off. Omit
+for the recover hand-off and passes
+.B disk.map
+so
+.B bad
+and
+.B nontried
+ranges stay unreadable gaps. Omit
 .I DEVICE
 to auto-pick when exactly one
 .B /dev

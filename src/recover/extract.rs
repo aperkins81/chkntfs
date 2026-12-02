@@ -21,6 +21,7 @@ use super::discovery::DiscoveredLayout;
 use super::manifest::{
     ManifestEntry, ManifestWriter, RecoverStatus, UnreadableRangeSer,
 };
+use super::image::{apply_gap_map, MapFile};
 use super::reader::{AdaptiveOptions, AdaptiveReader, SectorReader, UnreadableRange};
 
 /// Volume view used only for recovery — always read-only via `SectorReader`.
@@ -367,6 +368,9 @@ pub struct RecoverOptions {
     pub resume: bool,
     /// Discard prior session/manifest progress and start over.
     pub force_restart: bool,
+    /// Image mapfile. `bad` and `nontried` ranges are unreadable gaps.
+    /// `None` reads the source as-is and does not look for a sibling map.
+    pub map: Option<PathBuf>,
 }
 
 /// Volume `$Bitmap` (MFT record 6) used to decide if deleted-file clusters are free.
@@ -470,6 +474,18 @@ fn with_auto_carve(opts: &RecoverOptions) -> RecoverOptions {
     eff
 }
 
+/// Load `--map` when set. A missing or unreadable map is an error.
+/// `None` does not look for a sibling mapfile.
+fn load_gap_map(opts: &RecoverOptions) -> anyhow::Result<Option<MapFile>> {
+    let Some(path) = &opts.map else {
+        return Ok(None);
+    };
+    match MapFile::load(path)? {
+        Some(map) => Ok(Some(map)),
+        None => anyhow::bail!("mapfile {} not found", path.display()),
+    }
+}
+
 /// As [`run_recover_disk_with`], checking `stop` between MFT records / carve
 /// windows so the TUI `S` key can interrupt without discarding the manifest.
 pub fn run_recover_disk_stopped(
@@ -478,6 +494,7 @@ pub fn run_recover_disk_stopped(
     sink: &dyn ProgressSink,
     stop: Option<&AtomicBool>,
 ) -> anyhow::Result<super::manifest::RecoverStats> {
+    let gap_map = load_gap_map(opts)?;
     // Resumable session: validate/refresh session.json before the manifest
     // is opened (errors on option/source mismatch unless --force-restart).
     if super::session::begin(path, opts)? == super::session::SessionStart::Resumed {
@@ -499,8 +516,10 @@ pub fn run_recover_disk_stopped(
             // Sector size is unknown until records validate; rescue at the
             // universal 512-byte granularity (never larger than the truth).
             let rescue = AdaptiveReader::new(disk, 512, opts.adaptive.clone());
+            let rescue = apply_gap_map(rescue, gap_map.as_ref());
             return super::mftcarve::carve_mft_with_stop(rescue, opts, sink, stop);
         }
+        let disk = apply_gap_map(disk, gap_map.as_ref());
         return super::mftcarve::carve_mft_with_stop(disk, opts, sink, stop);
     }
     let disk = crate::disk::Disk::open_ro(path)?;
@@ -521,6 +540,7 @@ pub fn run_recover_disk_stopped(
                 let disk = crate::disk::Disk::open_ro(path)?;
                 let rescue =
                     AdaptiveReader::new(disk, u64::from(sector), opts.adaptive.clone());
+                let rescue = apply_gap_map(rescue, gap_map.as_ref());
                 let mut rvol = RecoverVolume {
                     reader: rescue,
                     bytes_per_sector: bps,
@@ -532,6 +552,22 @@ pub fn run_recover_disk_stopped(
                 let _ = &mut rvol;
                 extract_all(&rvol, opts, sink, stop)
             } else {
+                let RecoverVolume {
+                    reader,
+                    bytes_per_sector,
+                    bytes_per_cluster,
+                    mft_record_size,
+                    mft_runs,
+                    rescue,
+                } = vol;
+                let vol = RecoverVolume {
+                    reader: apply_gap_map(reader, gap_map.as_ref()),
+                    bytes_per_sector,
+                    bytes_per_cluster,
+                    mft_record_size,
+                    mft_runs,
+                    rescue,
+                };
                 extract_all(&vol, opts, sink, stop)
             }
         }
@@ -550,10 +586,12 @@ pub fn run_recover_disk_stopped(
                             // Sector size is unknown until records validate;
                             // rescue at the universal 512-byte granularity.
                             let rescue = AdaptiveReader::new(disk, 512, opts.adaptive.clone());
+                            let rescue = apply_gap_map(rescue, gap_map.as_ref());
                             return super::mftcarve::carve_mft_with_stop(
                                 rescue, opts, sink, stop,
                             );
                         }
+                        let disk = apply_gap_map(disk, gap_map.as_ref());
                         return super::mftcarve::carve_mft_with_stop(disk, opts, sink, stop);
                     }
                     return Err(anyhow::anyhow!(
@@ -574,9 +612,11 @@ pub fn run_recover_disk_stopped(
                     u64::from(layout.bytes_per_sector),
                     opts.adaptive.clone(),
                 );
+                let rescue = apply_gap_map(rescue, gap_map.as_ref());
                 let vol = RecoverVolume::from_discovered(rescue, layout).with_rescue(true);
                 extract_all(&vol, opts, sink, stop)
             } else {
+                let disk = apply_gap_map(disk, gap_map.as_ref());
                 let vol = RecoverVolume::from_discovered(disk, layout);
                 extract_all(&vol, opts, sink, stop)
             }
@@ -1528,6 +1568,7 @@ mod tests {
             adaptive: Default::default(),
             resume: false,
             force_restart: false,
+            map: None,
         };
         let stats = extract_all(&rvol, &opts, &NullSink, None).unwrap();
         assert!(
@@ -1563,6 +1604,7 @@ mod tests {
             adaptive: Default::default(),
             resume: true,
             force_restart: false,
+            map: None,
         }
     }
 
@@ -1697,6 +1739,57 @@ mod tests {
         assert!(
             out.join("carved").is_dir(),
             "auto-fallback must run the carve pass after the tree pass"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_without_map_ignores_a_sibling_mapfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "chkntfs_recover_no_map_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("disk.img");
+        fs::write(&src, vec![0u8; 4096]).unwrap();
+        fs::write(dir.join("disk.map"), b"garbage\n").unwrap();
+        let err = run_recover_disk(&src, &disk_opts(&dir.join("out"), false, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("mapfile"),
+            "recover without --map must not read a sibling map: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_map_missing_or_unreadable_is_an_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "chkntfs_recover_bad_map_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("disk.img");
+        fs::write(&src, vec![0u8; 4096]).unwrap();
+
+        let mut opts = disk_opts(&dir.join("out"), false, false);
+        opts.map = Some(dir.join("missing.map"));
+        let missing = run_recover_disk(&src, &opts).unwrap_err().to_string();
+        assert!(
+            missing.contains("not found"),
+            "missing map must fail: {missing}"
+        );
+
+        let bad = dir.join("bad.map");
+        fs::write(&bad, b"garbage\n").unwrap();
+        opts.map = Some(bad);
+        let unread = run_recover_disk(&src, &opts).unwrap_err().to_string();
+        assert!(
+            unread.contains("mapfile"),
+            "unreadable map must fail: {unread}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

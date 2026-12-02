@@ -494,6 +494,7 @@ mod tests {
             adaptive: Default::default(),
             resume: true,
             force_restart: false,
+            map: None,
         };
         let mut w = ManifestWriter::for_run(&dir, 512, &opts).unwrap();
         assert!(w.already_done("a.txt", None, 20));
