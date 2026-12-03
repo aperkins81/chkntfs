@@ -4790,21 +4790,19 @@ pub fn print_plan(plan: &FixPlan, clear_dirty: bool) {
         return;
     }
     println!("planned repairs{}:", if clear_dirty { " (including dirty-flag clear)" } else { "" });
+    let code_width = plan.actions.iter().map(|a| a.code.len()).max().unwrap_or(0);
     for action in &plan.actions {
+        let bytes: u64 = action.writes.iter().map(|w| w.size()).sum();
         if action.writes.is_empty() {
-            println!("  [{}] {}", action.code, action.description);
+            println!("  [{:<code_width$}] {}", action.code, action.description);
             continue;
         }
         println!(
-            "  [{}] {} ({} write(s), {} bytes)",
+            "  [{:<code_width$}] {} ({} write(s), {} bytes)",
             action.code,
             action.description,
             action.writes.len(),
-            action
-                .writes
-                .iter()
-                .map(|w| w.size())
-                .sum::<u64>()
+            bytes
         );
     }
     println!("total: {} bytes across {} action(s)", plan.total_bytes(), plan.actions.len());

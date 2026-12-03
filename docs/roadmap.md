@@ -20,6 +20,7 @@
 | v0.18.0 | polish: classified I/O errors, single-frame TUI, cooperative stop, cargo-fuzz targets | DONE |
 | v0.19.0 | signature-carve resume from the last scanned cluster | DONE |
 | v0.20.0 | cross-link split; bitmap-less fragmented carve; OLE/MP4/MP3/SQLite signatures; `recover --map` gaps; fixed VHD payload | DONE |
+| v0.20.1 | align `info`, `check`, `recover`, `fix`, and `rescue` output columns | DONE |
 
 ---
 

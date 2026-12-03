@@ -447,6 +447,13 @@ fn cmd_image(
     Ok(())
 }
 
+/// One `info` row. Every label is padded to the same width so the colons
+/// share one column. 19 fits the longest label ("backup boot sector") plus
+/// one space.
+fn info_field(label: &str, value: impl std::fmt::Display) {
+    println!("{label:<19}: {value}");
+}
+
 fn cmd_info(path: &std::path::Path) -> Result<()> {
     crate::disk::print_vhd_note(path);
     let vol = match NtfsVolume::open_payload(path) {
@@ -481,46 +488,87 @@ fn cmd_info(path: &std::path::Path) -> Result<()> {
     let (label, info) = volume_metadata(&vol)?;
     let b = &vol.boot;
     let cluster = b.bytes_per_cluster();
-    println!("device            : {}", vol.disk.path.display());
-    println!("  type            : {}", if vol.disk.is_block_device() { "block device" } else { "image file" });
-    println!("  volume size     : {} bytes ({} sectors x {} B)",
-        b.total_sectors * u64::from(b.bytes_per_sector), b.total_sectors, b.bytes_per_sector);
-    println!("  serial number   : {:016X}", b.serial);
+    info_field("device", vol.disk.path.display());
+    info_field(
+        "  type",
+        if vol.disk.is_block_device() {
+            "block device"
+        } else {
+            "image file"
+        },
+    );
+    info_field(
+        "  volume size",
+        format!(
+            "{} bytes ({} sectors x {} B)",
+            b.total_sectors * u64::from(b.bytes_per_sector),
+            b.total_sectors,
+            b.bytes_per_sector
+        ),
+    );
+    info_field("  serial number", format!("{:016X}", b.serial));
     if let Some(h) = crate::health::probe(path) {
         println!("SMART");
         if let Some(m) = &h.model {
-            println!("  model            : {m}");
+            info_field("  model", m);
         }
-        println!("  overall          : {}", h.overall.as_str());
+        info_field("  overall", h.overall.as_str());
         if let Some(r) = h.reallocated {
-            println!("  reallocated      : {r}");
+            info_field("  reallocated", r);
         }
         if let Some(pnd) = h.pending {
-            println!("  pending          : {pnd}");
+            info_field("  pending", pnd);
         }
         if let Some(temp) = h.temperature_c {
-            println!("  temperature      : {temp} C");
+            info_field("  temperature", format!("{temp} C"));
         }
     }
-    println!("  OEM              : {}", b.oem());
-    println!("  label            : {}", label);
-    println!("  NTFS version     : {}.{}", info.major, info.minor);
-    println!("cluster size      : {} bytes ({} sectors)", cluster, b.sectors_per_cluster);
-    println!("  total clusters   : {}", b.total_clusters());
+    info_field("  OEM", b.oem());
+    info_field("  label", &label);
+    info_field("  NTFS version", format!("{}.{}", info.major, info.minor));
+    info_field(
+        "cluster size",
+        format!("{cluster} bytes ({} sectors)", b.sectors_per_cluster),
+    );
+    info_field("  total clusters", b.total_clusters());
     println!("MFT");
-    println!("  first LCN        : {} (byte offset {})", b.mft_lcn, b.mft_lcn * cluster);
-    println!("  record size      : {} bytes", vol.mft_record_size());
-    println!("  size             : {} bytes ({} records)", vol.mft_size_bytes(), vol.mft_record_count());
-    println!("  mirror LCN       : {} (byte offset {})", b.mft_mirr_lcn, b.mft_mirr_lcn * cluster);
-    println!("index record size : {} bytes", b.index_record_size());
-    println!("backup boot sector : byte offset {}", b.backup_boot_offset());
-    println!("volume flags      : {:04x} ({})", info.flags, if info.is_dirty() {
+    info_field(
+        "  first LCN",
+        format!("{} (byte offset {})", b.mft_lcn, b.mft_lcn * cluster),
+    );
+    info_field("  record size", format!("{} bytes", vol.mft_record_size()));
+    info_field(
+        "  size",
+        format!(
+            "{} bytes ({} records)",
+            vol.mft_size_bytes(),
+            vol.mft_record_count()
+        ),
+    );
+    info_field(
+        "  mirror LCN",
+        format!(
+            "{} (byte offset {})",
+            b.mft_mirr_lcn,
+            b.mft_mirr_lcn * cluster
+        ),
+    );
+    info_field(
+        "index record size",
+        format!("{} bytes", b.index_record_size()),
+    );
+    info_field(
+        "backup boot sector",
+        format!("byte offset {}", b.backup_boot_offset()),
+    );
+    let flags = if info.is_dirty() {
         "DIRTY - volume was not cleanly unmounted; chkdsk recommended"
     } else if info.chkdsk_mount_pending() {
         "chkdsk scheduled to run at next mount"
     } else {
         "clean"
-    });
+    };
+    info_field("volume flags", format!("{:04x} ({flags})", info.flags));
     Ok(())
 }
 
@@ -530,21 +578,30 @@ fn cmd_check(path: &std::path::Path, quiet: bool, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        for f in &report.findings {
-            if quiet && f.severity > check::Severity::Warn {
-                continue;
-            }
-            println!("[{:7}] {}: {}", f.severity.label(), f.code, f.message);
+        let shown: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| !(quiet && f.severity > check::Severity::Warn))
+            .collect();
+        let width = shown.iter().map(|f| f.code.len()).max().unwrap_or(0) + 1;
+        for f in shown {
+            println!(
+                "[{:7}] {:<width$}: {}",
+                f.severity.label(),
+                f.code,
+                f.message
+            );
         }
     }
     let s = &report.stats;
+    println!("---");
     println!(
-        "---\nMFT: {} records ({} in use, {} free) | {} files, {} directories",
-        s.mft_records_total, s.mft_records_in_use, s.mft_records_free, s.files, s.directories
+        "{:<9}: {} records ({} in use, {} free) | {} files, {} directories",
+        "MFT", s.mft_records_total, s.mft_records_in_use, s.mft_records_free, s.files, s.directories
     );
     println!(
-        "clusters: {} total, {} allocated per $Bitmap, {} referenced by files",
-        s.clusters_total, s.clusters_used, s.clusters_referenced
+        "{:<9}: {} total, {} allocated per $Bitmap, {} referenced by files",
+        "clusters", s.clusters_total, s.clusters_used, s.clusters_referenced
     );
     if report.has_errors {
         std::process::exit(1);

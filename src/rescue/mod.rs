@@ -388,24 +388,36 @@ pub fn run_rescue_on(
     Ok(summary)
 }
 
+/// One rescue-summary row. 18 fits the longest label ("  probe bad bytes")
+/// plus one space, so every colon shares a column.
+fn rescue_field(label: &str, value: impl std::fmt::Display) {
+    println!("{label:<18}: {value}");
+}
+
 fn print_summary(s: &RescueSummary) {
     println!();
     println!("rescue summary");
-    println!("  device         : {}", s.device.display());
-    println!("  class          : {:?}", s.class);
-    println!("  imaged         : {}", s.imaged);
-    println!("  recover source : {}", s.recover_source.display());
-    println!(
-        "  timings        : probe {} ms | image {} ms | recover {} ms",
-        s.probe_ms, s.image_ms, s.recover_ms
+    rescue_field("  device", s.device.display());
+    rescue_field("  class", format!("{:?}", s.class));
+    rescue_field("  imaged", s.imaged);
+    rescue_field("  recover source", s.recover_source.display());
+    rescue_field(
+        "  timings",
+        format!(
+            "probe {} ms | image {} ms | recover {} ms",
+            s.probe_ms, s.image_ms, s.recover_ms
+        ),
     );
     if s.imaged {
-        println!(
-            "  image bytes    : finished {} / {} | bad {}",
-            s.image_finished, s.image_size, s.image_bad
+        rescue_field(
+            "  image bytes",
+            format!(
+                "finished {} / {} | bad {}",
+                s.image_finished, s.image_size, s.image_bad
+            ),
         );
     } else if s.image_bad > 0 {
-        println!("  probe bad bytes: {}", s.image_bad);
+        rescue_field("  probe bad bytes", s.image_bad);
     }
 }
 

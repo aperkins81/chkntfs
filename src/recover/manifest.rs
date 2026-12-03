@@ -277,38 +277,56 @@ impl ManifestWriter {
     }
 }
 
+/// One recover-summary row. 14 fits the longest label ("bytes written")
+/// plus one space.
+fn stat_field(label: &str, value: impl std::fmt::Display) {
+    println!("{label:<14}: {value}");
+}
+
 pub fn print_summary(stats: &RecoverStats, manifest_path: &Path) {
     println!("---");
-    println!(
-        "recovered: {} ok, {} deleted, {} carved, {} carved-frag, {} carved-partial, {} mft-carved, {} partial, {} failed, {} skipped, {} encrypted",
-        stats.extracted,
-        stats.deleted,
-        stats.carved,
-        stats.carved_frag,
-        stats.carved_partial,
-        stats.mft_carved,
-        stats.partial,
-        stats.failed,
-        stats.skipped,
-        stats.encrypted
+    stat_field(
+        "recovered",
+        format!(
+            "{} ok, {} deleted, {} carved, {} carved-frag, {} carved-partial, {} mft-carved, {} partial, {} failed, {} skipped, {} encrypted",
+            stats.extracted,
+            stats.deleted,
+            stats.carved,
+            stats.carved_frag,
+            stats.carved_partial,
+            stats.mft_carved,
+            stats.partial,
+            stats.failed,
+            stats.skipped,
+            stats.encrypted
+        ),
     );
     if stats.mft_ref_matched > 0 || stats.mft_synthetic > 0 {
-        println!(
-            "mft-carve: {} records matched by reference (real numbers), {} synthetic ids",
-            stats.mft_ref_matched, stats.mft_synthetic
+        stat_field(
+            "mft-carve",
+            format!(
+                "{} records matched by reference (real numbers), {} synthetic ids",
+                stats.mft_ref_matched, stats.mft_synthetic
+            ),
         );
     }
     if stats.resumed_skipped > 0 {
-        println!(
-            "resumed: {} files already recovered in a prior run were skipped",
-            stats.resumed_skipped
+        stat_field(
+            "resumed",
+            format!(
+                "{} files already recovered in a prior run were skipped",
+                stats.resumed_skipped
+            ),
         );
     }
-    println!(
-        "bytes written: {} | unreadable sectors: {}",
-        stats.bytes_written, stats.unreadable_sectors
+    stat_field(
+        "bytes written",
+        format!(
+            "{} | unreadable sectors: {}",
+            stats.bytes_written, stats.unreadable_sectors
+        ),
     );
-    println!("manifest: {}", manifest_path.display());
+    stat_field("manifest", manifest_path.display());
 }
 
 #[cfg(test)]

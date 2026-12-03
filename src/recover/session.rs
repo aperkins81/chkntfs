@@ -191,11 +191,13 @@ pub fn begin(source: &Path, opts: &RecoverOptions) -> anyhow::Result<SessionStar
     }
     if prior.options_fingerprint != fp {
         return Err(anyhow!(
-            "{} was created with different recover options\n  previous: {}\n  current:  {}\n\
+            "{} was created with different recover options\n{:<11}: {}\n{:<11}: {}\n\
              re-run with the original flags to resume, or pass --force-restart to discard \
              prior progress",
             sp.display(),
+            "  previous",
             prior.options_fingerprint,
+            "  current",
             fp
         ));
     }
