@@ -16,6 +16,7 @@ optdepends=(
   'smartmontools: optional SMART health in info/check/rescue'
 )
 makedepends=('cargo')
+checkdepends=('ntfs-3g')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('b12eff045a3d3a2d4ce844b6036e4052a531b588a2a9003235588c1bc6338a92')
 

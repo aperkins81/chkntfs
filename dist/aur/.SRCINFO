@@ -6,6 +6,7 @@ pkgbase = chkntfs
 	arch = x86_64
 	arch = aarch64
 	license = MIT
+	checkdepends = ntfs-3g
 	makedepends = cargo
 	depends = glibc
 	depends = libgcc
